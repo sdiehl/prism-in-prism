@@ -1,0 +1,148 @@
+-- | Pure, monomorphic Core. A computation's result type is explicit.
+-- Suspensions and callable closures are distinct even at arity zero.
+import Data.Name (Binder, Name, bound_name, fresh_binder)
+import Control.Fresh (Fresh)
+import Data.List (map)
+
+pub type LocalSpace = LocalTag
+
+pub type CoreType
+  = TUnit
+  | TInt
+  | TBool
+  | TThunk(CoreType)
+  | TFunction(List(CoreType), CoreType)
+  deriving (Eq, Show)
+
+pub type Local = Local { binder: Binder(LocalSpace), ty: CoreType }
+
+pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
+  Local { binder = fresh_binder(hint), ty = ty }
+
+pub type Value
+  = UnitVal
+  | IntVal(Int)
+  | BoolVal(Bool)
+  | Var(Name(LocalSpace), CoreType)
+  | Thunk(Comp)
+
+pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty)
+
+pub type Comp = Comp { result: CoreType, node: CompNode }
+
+pub type CompNode
+  = Return(Value)
+  | Bind(Comp, Local, Comp)
+  | Force(Value)
+  | Lam(List(Local), Comp)
+  | App(Comp, List(Value))
+  | IfThenElse(Value, Comp, Comp)
+  | Add(Value, Value)
+
+pub type CoreFn = CoreFn { name: String, params: List(Local), body: Comp }
+
+pub type CoreError
+  = Unbound(Name(LocalSpace))
+  | ReusedBinder(Name(LocalSpace))
+  | WrongType(CoreType, CoreType)
+  | ExpectedThunk(CoreType)
+  | ExpectedFunction(CoreType)
+  | WrongArity
+  deriving (Eq, Show)
+
+effect InvalidCore
+  never reject_core(CoreError) : a
+
+fn lookup(scope : List(Local), key : Name(LocalSpace)) : Option(CoreType) =
+  match scope of
+    [] => None
+    x :: rest =>
+      if bound_name(x.binder) == key then
+        Some(x.ty)
+      else
+        lookup(rest, key)
+
+fn extend(scope : List(Local), x : Local) : List(Local) ! {InvalidCore} =
+  let key = bound_name(x.binder)
+  match lookup(scope, key) of
+    None => Cons(x, scope)
+    Some(_) => reject_core(ReusedBinder(key))
+
+fn parameters(
+  scope : List(Local),
+  xs : List(Local)
+) : List(Local) ! {InvalidCore} =
+  match xs of
+    [] => scope
+    x :: rest => parameters(extend(scope, x), rest)
+
+fn expect_type(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
+  if want == got then
+    ()
+  else
+    reject_core(WrongType(want, got))
+
+fn value_type(scope : List(Local), v : Value) : CoreType ! {InvalidCore} =
+  match v of
+    UnitVal => TUnit
+    IntVal(_) => TInt
+    BoolVal(_) => TBool
+    Var(key, claimed) =>
+      match lookup(scope, key) of
+        None => reject_core(Unbound(key))
+        Some(ty) =>
+          expect_type(ty, claimed)
+          ty
+    Thunk(body) => TThunk(check_comp(scope, body))
+
+fn arguments(
+  scope : List(Local),
+  types : List(CoreType),
+  values : List(Value)
+) : Unit ! {InvalidCore} =
+  match (types, values) of
+    ([], []) => ()
+    (ty :: rest, v :: more) =>
+      expect_type(ty, value_type(scope, v))
+      arguments(scope, rest, more)
+    _ => reject_core(WrongArity)
+
+fn check_comp(scope : List(Local), c : Comp) : CoreType ! {InvalidCore} =
+  let actual = node_type(scope, c.node)
+  expect_type(c.result, actual)
+  actual
+
+fn node_type(scope : List(Local), node : CompNode) : CoreType ! {InvalidCore} =
+  match node of
+    Return(v) => value_type(scope, v)
+    Bind(first, x, body) =>
+      expect_type(x.ty, check_comp(scope, first))
+      check_comp(extend(scope, x), body)
+    Force(v) =>
+      match value_type(scope, v) of
+        TThunk(result) => result
+        other => reject_core(ExpectedThunk(other))
+    Lam(xs, body) =>
+      let result = check_comp(parameters(scope, xs), body)
+      TFunction(map(\(x) -> x.ty, xs), result)
+    App(callee, args) =>
+      match check_comp(scope, callee) of
+        TFunction(params, result) =>
+          arguments(scope, params, args)
+          result
+        other => reject_core(ExpectedFunction(other))
+    IfThenElse(test, yes, no) =>
+      expect_type(TBool, value_type(scope, test))
+      let result = check_comp(scope, yes)
+      expect_type(result, check_comp(scope, no))
+      result
+    Add(a, b) =>
+      expect_type(TInt, value_type(scope, a))
+      expect_type(TInt, value_type(scope, b))
+      TInt
+
+-- | Recheck every nested result annotation, including suspended bodies.
+pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) =
+  handle check_comp(parameters([], f.params), f.body) with
+    never reject_core(problem) => Err(problem)
+    return ty => Ok(ty)

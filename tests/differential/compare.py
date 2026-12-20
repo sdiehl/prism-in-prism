@@ -19,15 +19,15 @@ def run(*args):
                               text=True, capture_output=True)
 
 
-fixtures = Path("tests/fixtures")
-for path in (fixtures / "double.pr", Path("src/Main.pr")):
+fixtures = Path("tests")
+for path in [fixtures / "positive/double.pr", *sorted(Path("src").glob("*.pr"))]:
     result = run(path.resolve())
     if result.returncode or json.loads(result.stdout) != reference("surface-syntax", path):
         sys.exit(f"{path}: surface syntax mismatch {result.stderr}")
     print(f"{path}: surface syntax matches")
 
 for name, expected in [("lex_error", "E7003"), ("parse_error", "E7100")]:
-    path = (fixtures / f"{name}.pr").resolve()
+    path = (fixtures / "negative" / f"{name}.pr.in").resolve()
     first = reference("syntax-diagnostics", path)["diagnostics"][0]
     result = run(path)
     diagnostic = f"{path}: {expected} at byte {first['span'][0]}\n"

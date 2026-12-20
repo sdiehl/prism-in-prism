@@ -9,4 +9,5 @@ build: stage0
     PRISM_SCC_BACKEND=0 "{{compiler}}" build -o target/prism-in-prism
 
 test: build
-    python3 tests/compare.py "{{compiler}}"
+    "{{compiler}}" test --fail-if-no-tests
+    python3 tests/differential/compare.py "{{compiler}}"

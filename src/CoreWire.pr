@@ -1,0 +1,133 @@
+-- | Function tokens for prism.typed-core/1. The pure fragment has empty
+-- rows, no quantifiers, no explicit instantiations and no dictionaries.
+import Core (..)
+import Control.Writer (Writer, tell, exec_writer)
+import Data.Name (Name, bound_name, name_id)
+import Data.Foldable (length)
+import Data.List (map)
+import Json (Json, JInt, JStr, JBool)
+
+fn tag(s : String) = tell(JStr(s))
+
+fn write_items(
+  write_one : (a) -> Unit ! {Writer(Json)},
+  xs : List(a)
+) : Unit ! {Writer(Json)} =
+  match xs of
+    [] => ()
+    x :: rest =>
+      write_one(x)
+      write_items(write_one, rest)
+
+fn vector(
+  write_one : (a) -> Unit ! {Writer(Json)},
+  xs : List(a)
+) : Unit ! {Writer(Json)} =
+  tell(JInt(length(xs)))
+  write_items(write_one, xs)
+
+fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
+  match t of
+    TUnit =>
+      tag("Source")
+      tag("Unit")
+    TInt =>
+      tag("Source")
+      tag("Int")
+    TBool =>
+      tag("Source")
+      tag("Bool")
+    TThunk(result) =>
+      tag("Thunk")
+      signature(result)
+    TFunction(params, result) =>
+      tag("Function")
+      function_sig(params, result)
+
+fn signature(result : CoreType) : Unit ! {Writer(Json)} =
+  write_type(result)
+  tag("Empty")
+
+fn function_sig(
+  params : List(CoreType),
+  result : CoreType
+) : Unit ! {Writer(Json)} =
+  tell(JInt(0))
+  vector(write_type, params)
+  signature(result)
+
+fn write_name(key : Name(LocalSpace)) = tag("local@{name_id(key)}")
+
+fn write_local(x : Local) =
+  write_name(bound_name(x.binder))
+  write_type(x.ty)
+  tag("Identity")
+
+fn write_value(v : Value) : Unit ! {Writer(Json)} =
+  match v of
+    UnitVal =>
+      write_type(TUnit)
+      tag("Unit")
+    IntVal(i) =>
+      write_type(TInt)
+      tag("Int")
+      tell(JInt(i))
+    BoolVal(b) =>
+      write_type(TBool)
+      tag("Bool")
+      tell(JBool(b))
+    Var(key, ty) =>
+      write_type(ty)
+      tag("Var")
+      write_name(key)
+      tell(JInt(0))
+    Thunk(body) =>
+      write_type(TThunk(body.result))
+      tag("Thunk")
+      write_comp(body)
+
+fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
+  signature(c.result)
+  match c.node of
+    Return(v) =>
+      tag("Return")
+      write_value(v)
+    Bind(first, x, body) =>
+      tag("Bind")
+      write_comp(first)
+      write_local(x)
+      write_comp(body)
+    Force(v) =>
+      tag("Force")
+      write_value(v)
+    Lam(params, body) =>
+      tag("Lam")
+      vector(write_local, params)
+      write_comp(body)
+    App(callee, args) =>
+      tag("App")
+      write_comp(callee)
+      tell(JInt(0))
+      vector(write_value, args)
+    IfThenElse(test, yes, no) =>
+      tag("If")
+      write_value(test)
+      write_comp(yes)
+      write_comp(no)
+    Add(a, b) =>
+      tag("Prim")
+      tag("Add")
+      write_value(a)
+      write_value(b)
+
+fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
+  tag(f.name)
+  vector(write_local, f.params)
+  write_comp(f.body)
+  function_sig(map(\(x) -> x.ty, f.params), f.body.result)
+  tell(JInt(0))
+
+pub fn function_tokens(f : CoreFn) : Result(List(Json), CoreError) =
+  match verify_function(f) of
+    Err(problem) => Err(problem)
+    Ok(_) => Ok(exec_writer(\() -> write_function(f)))

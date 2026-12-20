@@ -1,0 +1,29 @@
+import Lexer (tokenize)
+import Syntax.Parse (parse_program_tokens)
+import Syntax.Source (..)
+import Syntax.Codec (..)
+import Syntax.Ast (Item)
+
+fn parse(text : String) : Result(List(Item), String) =
+  match tokenize(text) of
+    Err(message) => Err(message)
+    Ok(tokens) =>
+      match parse_program_tokens(tokens, str_len(text)) of
+        Err(e) => Err("{e.code} at byte {e.span.lo}")
+        Ok(items) => Ok(items)
+
+pub fn surface(text : String) : Result(String, String) =
+  match parse(text) of
+    Err(message) => Err(message)
+    Ok(items) =>
+      let source = SourceFile { text = text, digest = blake3(text) }
+      Ok(
+          encode_surface(
+              SurfaceDoc {
+                schema = surface_schema(),
+                compiler = "0.32.0",
+                source = source,
+                items = items
+              },
+            ),
+        )

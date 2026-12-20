@@ -1,24 +1,4 @@
-import Syntax.Lex (..)
-import Syntax.Parse (..)
-import Syntax.Source (..)
-import Syntax.Codec (..)
-
-fn surface(text : String) : Result(String, String) =
-  match parse_source(text) of
-    Err(ParseLex(e)) => Err("{lex_code(e)} at byte {lex_offset(e)}")
-    Err(ParseSyntax(e)) => Err("{e.code} at byte {e.span.lo}")
-    Ok(items) =>
-      let source = SourceFile { text = text, digest = blake3(text) }
-      Ok(
-          encode_surface(
-              SurfaceDoc {
-                schema = surface_schema(),
-                compiler = "0.32.0",
-                source = source,
-                items = items
-              },
-            ),
-        )
+import Parser (surface)
 
 fn report_failure(message : String) =
   eprintln(message)
