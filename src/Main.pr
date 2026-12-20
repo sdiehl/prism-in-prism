@@ -1,0 +1,36 @@
+import Syntax.Lex (..)
+import Syntax.Parse (..)
+import Syntax.Source (..)
+import Syntax.Codec (..)
+
+fn surface(text : String) : Result(String, String) =
+  match parse_source(text) of
+    Err(ParseLex(e)) => Err("{lex_code(e)} at byte {lex_offset(e)}")
+    Err(ParseSyntax(e)) => Err("{e.code} at byte {e.span.lo}")
+    Ok(items) =>
+      let source = SourceFile { text = text, digest = blake3(text) }
+      Ok(
+          encode_surface(
+              SurfaceDoc {
+                schema = surface_schema(),
+                compiler = "0.32.0",
+                source = source,
+                items = items
+              },
+            ),
+        )
+
+fn report_failure(message : String) =
+  eprintln(message)
+  exit(1)
+
+fn main() =
+  match args() of
+    [path] =>
+      if file_exists(path) then
+        match surface(read_file(path)) of
+          Ok(doc) => println(doc)
+          Err(code) => report_failure("{path}: {code}")
+      else
+        report_failure("{path}: file not found")
+    _ => report_failure("usage: prism-in-prism FILE.pr")
