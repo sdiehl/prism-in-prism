@@ -4,8 +4,9 @@
 -- their declaration, resolved-tree, and rich surface views, checks the supported
 -- declarations with `Solve`, and exports its own quantified type trees.
 
+import Coverage (..)
 import Desugar (desugar_decl, lower_helpers)
-import Resolve (ModuleSource, Sources, Names, resolve_decls, unknown_types)
+import Resolve (ModuleSource, Sources, Names, resolve_one, unknown_types, missing_signature_names)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell, tells)
 import Control.Solve (Solve)
@@ -4669,9 +4670,11 @@ fn finish_input(
 ) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
   (seed.decl.name, finish_decl(seed, evidence, env))
 
+fn refusal(d : Decl, rows : List(String)) : Option((String, Span, String)) =
+  first_some(unsupported_decl(d, rows), first_unsupported(d.body, rows))
+
 fn can_check(p : (Decl, Bool), rows : List(String)) : Bool =
-  let d = fst(p)
-  match (first_some(unsupported_decl(d, rows), first_unsupported(d.body, rows))) of
+  match refusal(fst(p), rows) of
     None => true
     Some(_) => false
 
@@ -5005,7 +5008,13 @@ fn opened_types(
           \(p) -> opens_name(names, glob, fst(p)) && not(string_member(fst(p), local)),
           available,
         )
-      append(opened, map(\(p) -> ("{qualifier}.{fst(p)}", snd(p)), available))
+      let relative = map(\(p) -> ("{qualifier}.{fst(p)}", snd(p)), available)
+      let absolute =
+        if key == qualifier then
+          []
+        else
+          map(\(p) -> ("{key}.{fst(p)}", snd(p)), available)
+      append(opened, append(relative, absolute))
     _ => []
 
 fn open_export(item : Item, export : Export) : List((String, Export)) =
@@ -5287,19 +5296,92 @@ fn infer_modules(
   exports : List(Export),
   dependencies : List(ModuleSource)
 ) : List(Export) ! {Fresh} =
+  fst(library_pass(modules, wired, base, exports, dependencies, None))
+
+fn library_pass(
+  modules : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry),
+  exports : List(Export),
+  dependencies : List(ModuleSource),
+  reports : Option(List(Audit))
+) : (List(Export), List(Audit)) ! {Fresh} =
   match modules of
-    [] => exports
+    [] =>
+      match reports of
+        None => (exports, [])
+        Some(done) => (exports, reverse(done))
     m :: rest =>
       let context = prepare_module(m, dependencies, wired, base, exports)
-      let checked =
-        support_env(item_decls(m.items), context.ctors, context.scope)
-      infer_modules(
+      let decls = item_decls(m.items)
+      let solutions = support_solutions(decls, context.ctors, context.scope)
+      let checked = foldl(publish_solution, context.scope, solutions)
+      let next =
+        match reports of
+          None => None
+          Some(done) =>
+            let errors = concat_map(
+                \(i) -> import_errors(i, dependencies, exports, []),
+                m.items,
+              )
+            Some(
+                Cons(
+                    library_audit(m, decls, solutions, context.ctors, errors),
+                    done,
+                  ),
+              )
+      library_pass(
           rest,
           wired,
           base,
           publish_module(m, context, checked, exports),
           Cons(m, dependencies),
+          next,
         )
+
+fn failure_status(
+  err : TcError,
+  ctors : List(CtorInfo),
+  ops : List((String, String))
+) : Verdict =
+  match (err, unsupported_tc_error(err, ctors, ops)) of
+    (Mismatch(_, name), Some((kind, _))) if kind == "external-binding" =>
+      MissingBinding(name)
+    (_, Some((kind, reason))) => Skipped(kind, reason)
+    (_, None) => Rejected(show(err))
+
+fn library_audit(
+  m : ModuleSource,
+  decls : List((Decl, Bool)),
+  solutions : List((String, Result(Inferred, TcError))),
+  ctors : List(CtorInfo),
+  errors : List(String)
+) : Audit =
+  let index = map_from_list(solutions)
+  let names = map(\(p) -> fst(p).name, decls)
+  let issues =
+    if set_size(set_from_list(names)) == length(names) then
+      errors
+    else
+      Cons("duplicate declaration", errors)
+  let ops = operation_table(m.items)
+  let findings = map(\(p) -> library_finding(fst(p), index, ctors, ops), decls)
+  audit(m.path, m.items, findings, issues)
+
+fn library_finding(
+  d : Decl,
+  index : Map(String, Result(Inferred, TcError)),
+  ctors : List(CtorInfo),
+  ops : List((String, String))
+) : Finding =
+  match refusal(d, []) of
+    Some((kind, _, reason)) => finding(d, Skipped(kind, reason))
+    None =>
+      match map_lookup(d.name, index) of
+        Some(Ok(_)) => finding(d, Checked)
+        Some(Err(err)) => finding(d, failure_status(err, ctors, ops))
+        None =>
+          finding(d, Skipped("missing-result", "solver returned no result"))
 
 type ModuleContext = ModuleContext {
   scope: List(EnvEntry),
@@ -5401,11 +5483,13 @@ fn probe_decls(
 pub fn infer_sources(
   items : List(Item),
   deps : Sources,
-  prelude : List(Item)
-) : Result(String, String) =
+  prelude : List(Item),
+  coverage : Bool
+) : Result(Report, String) =
   match primitive_types(primitive_signatures()) of
     Err(msg) => Err(msg)
-    Ok(types) => run_fresh(\() -> infer_program(items, deps, prelude, types))
+    Ok(types) =>
+      run_fresh(\() -> infer_program(items, deps, prelude, types, coverage))
 
 fn primitive_signatures() : List((String, Json)) =
   [
@@ -5429,8 +5513,9 @@ fn infer_program(
   items : List(Item),
   deps : Sources,
   prelude : List(Item),
-  types : List((String, Ty))
-) : Result(String, String) ! {Fresh} =
+  types : List((String, Ty)),
+  coverage : Bool
+) : Result(Report, String) ! {Fresh} =
   let wired = ctor_infos(
       prelude,
       FieldScope {
@@ -5441,11 +5526,30 @@ fn infer_program(
       [],
     )
   let initial = with_failure(primitive_env(types, []))
-  let base = Cons(
+  let initial_scope = Cons(
       BScope(prelude),
       class_methods(prelude, ctor_env(wired, op_env(prelude, [], initial))),
     )
-  let exports = infer_modules(deps.library, wired, base, [], [])
+  -- The prelude and its implicit imports depend on one another. Seed
+  -- library inference with closed helpers, then retry the remaining bodies
+  -- against imported schemes. Count each body only on its final attempt.
+  let ds = item_decls(prelude)
+  let seeds = support_solutions(ds, wired, initial_scope)
+  let seeded = foldl(publish_solution, initial_scope, seeds)
+  let first = infer_modules(deps.library, wired, seeded, [], [])
+  let (implicit, layouts) = imported_scope(prelude, first)
+  let ctors = append(wired, layouts)
+  let pending = filter(\(p) -> env_get(fst(p).name, seeded) == None, ds)
+  let retry = support_solutions(pending, ctors, append(implicit, seeded))
+  let base = foldl(publish_solution, seeded, retry)
+  let (exports, library) = library_pass(
+      deps.library,
+      wired,
+      base,
+      [],
+      [],
+      if coverage then Some([]) else None,
+    )
   let entry = ModuleSource { path = deps.entry, items = items }
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
@@ -5460,12 +5564,45 @@ fn infer_program(
       exports = append(headers, exports),
       entry = deps.entry
     }
-  match resolve_files(files, project, []) of
+  match resolve_files(files, project, coverage, []) of
     Err(msg) => Err(msg)
-    Ok(inputs) =>
+    Ok(plans) =>
+      let inputs = concat_map(inputs_of, plans)
       let decls = map(\(p) -> (p.decl, p.constant), inputs)
       let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
-      check_project(components(decls), index, [], [])
+      match (check_project(
+            components(decls),
+            index,
+            [],
+            Run { lines = [], statuses = [] },
+            coverage,
+          )) of
+        Err(msg) => Err(msg)
+        Ok(run) =>
+          if coverage then
+            let results = map_from_list(run.statuses)
+            let files_checked =
+              map(\(plan) -> file_report(plan, results), plans)
+            let solutions = append(seeds, retry)
+            let errors = concat_map(
+                \(i) -> import_errors(i, deps.library, exports, []),
+                prelude,
+              )
+            let core = library_audit(
+                ModuleSource { path = "<prelude>", items = prelude },
+                ds,
+                solutions,
+                ctors,
+                errors,
+              )
+            Ok(render_coverage(Cons(core, append(library, files_checked))))
+          else
+            Ok(
+                Report {
+                  text = str_join("\n", reverse(run.lines)),
+                  complete = true
+                },
+              )
 
 type Project = Project {
   files: List(ModuleSource),
@@ -5495,13 +5632,60 @@ type SourceDecl = SourceDecl {
   display: Option(String)
 }
 
+type FilePlan = FilePlan {
+  source: ModuleSource,
+  members: List((Decl, Result(SourceDecl, Verdict))),
+  issues: List(String)
+}
+
+fn inputs_of(plan : FilePlan) : List(SourceDecl) =
+  concat_map(\(p) -> accepted(snd(p)), plan.members)
+
+fn accepted(result : Result(SourceDecl, Verdict)) : List(SourceDecl) =
+  match result of
+    Ok(input) => [input]
+    Err(_) => []
+
+fn file_report(plan : FilePlan, index : Map(String, Verdict)) : Audit =
+  let findings =
+    map(\(p) -> source_finding(fst(p), snd(p), index), plan.members)
+  audit(plan.source.path, plan.source.items, findings, plan.issues)
+
+fn source_finding(
+  d : Decl,
+  result : Result(SourceDecl, Verdict),
+  index : Map(String, Verdict)
+) : Finding =
+  match result of
+    Err(status) => finding(d, status)
+    Ok(input) =>
+      match map_lookup(input.decl.name, index) of
+        Some(status) => finding(d, status)
+        None =>
+          finding(d, Skipped("missing-result", "solver returned no result"))
+
+fn first_issue(plan : FilePlan) : Option(String) =
+  match plan.issues of
+    msg :: _ => Some(msg)
+    [] => member_issue(plan.members)
+
+fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(String) =
+  match members of
+    [] => None
+    (_, Err(MissingBinding(name))) :: _ => Some("missing binding {name}")
+    (_, Err(Rejected(msg))) :: _ => Some(msg)
+    (d, Err(Skipped(_, msg))) :: _ =>
+      Some("unsupported declaration {d.name}: {msg}")
+    _ :: rest => member_issue(rest)
+
 fn resolve_files(
   files : List(ModuleSource),
   project : Project,
-  acc : List(SourceDecl)
-) : Result(List(SourceDecl), String) ! {Fresh} =
+  strict_report : Bool,
+  acc : List(FilePlan)
+) : Result(List(FilePlan), String) ! {Fresh} =
   match files of
-    [] => Ok(acc)
+    [] => Ok(reverse(acc))
     m :: rest =>
       let target = m.path == project.entry
       let context = prepare_module(
@@ -5511,18 +5695,22 @@ fn resolve_files(
           project.base,
           project.exports,
         )
-      match resolve_file(m, context, project) of
-        Err(msg) => Err("{m.path}: {msg}")
-        Ok(ds) => resolve_files(rest, project, append(acc, ds))
+      let plan = resolve_file(m, context, project)
+      match first_issue(plan) of
+        Some(msg) if not(strict_report) => Err("{m.path}: {msg}")
+        _ => resolve_files(rest, project, strict_report, Cons(plan, acc))
+
+type Run = Run { lines: List(String), statuses: List((String, Verdict)) }
 
 fn check_project(
   groups : List(List((Decl, Bool))),
   index : Map(String, SourceDecl),
   solved : List(EnvEntry),
-  lines : List(String)
-) : Result(String, String) ! {Fresh} =
+  run : Run,
+  coverage : Bool
+) : Result(Run, String) ! {Fresh} =
   match groups of
-    [] => Ok(str_join("\n", reverse(lines)))
+    [] => Ok(run)
     group :: rest =>
       let inputs =
         concat_map(\(p) -> source_input(fst(p).name, index, solved), group)
@@ -5531,14 +5719,51 @@ fn check_project(
       else
         match run_tc(\() -> infer_group(inputs)) of
           Err(err) =>
-            let names = str_join(", ", map(\(input) -> input.decl.name, inputs))
-            Err("{names}: {show(err)}")
+            if coverage then
+              let failures = map(
+                  \(d) -> (d.decl.name, failure_status(err, d.ctors, [])),
+                  inputs,
+                )
+              check_project(
+                  rest,
+                  index,
+                  solved,
+                  { run | statuses = append(failures, run.statuses) },
+                  coverage,
+                )
+            else
+              let names =
+                str_join(", ", map(\(input) -> input.decl.name, inputs))
+              Err("{names}: {show(err)}")
           Ok(done) =>
             let next =
               foldl(\(acc, p) -> publish(fst(p), snd(p), acc), solved, done)
-            match report_group(zip(inputs, done), lines) of
-              Err(msg) => Err(msg)
-              Ok(output) => check_project(rest, index, next, output)
+            if coverage then
+              let statuses =
+                map(\(p) -> (fst(p), solution_status(snd(p))), done)
+              check_project(
+                  rest,
+                  index,
+                  next,
+                  { run | statuses = append(statuses, run.statuses) },
+                  coverage,
+                )
+            else
+              match report_group(zip(inputs, done), run.lines) of
+                Err(msg) => Err(msg)
+                Ok(output) =>
+                  check_project(
+                      rest,
+                      index,
+                      next,
+                      { run | lines = output },
+                      coverage,
+                    )
+
+fn solution_status(info : Inferred) : Verdict =
+  match info.predicates of
+    [] => Checked
+    _ => Skipped("constraints", "unsupported constraints")
 
 fn source_input(
   name : String,
@@ -5633,7 +5858,7 @@ fn resolve_file(
   m : ModuleSource,
   context : ModuleContext,
   project : Project
-) : Result(List(SourceDecl), String) ! {Fresh} =
+) : FilePlan ! {Fresh} =
   let decls = item_decls(m.items)
   let rows = row_kind_data_names(m.items)
   let own = concat_map(\(i) -> local_symbols(i, m.path), m.items)
@@ -5648,36 +5873,81 @@ fn resolve_file(
           nominal_names(scope_items(context.scope)),
         ),
     )
-  let missing = unknown_types(m.items, known)
+  let missing = unknown_types(filter(is_header, m.items), known)
   let errors = concat_map(
       \(i) -> import_errors(i, project.modules, project.exports, project.files),
       m.items,
     )
-  if not(is_nil(errors)) then
-    Err(str_join(", ", errors))
-  elif not(is_nil(missing)) then
+  let duplicate = set_size(set_from_list(map(fst, own))) < length(own)
+  let issues = append(errors, file_issues(m.items, missing, duplicate))
+  let scope = Names { own = own, opened = opened, available = globals }
+  let env = indexed_globals(context.scope)
+  let members = map(
+      \(p) -> (fst(p), resolve_member(p, scope, env, context.ctors, rows, m.path == project.entry, duplicate, known)),
+      decls,
+    )
+  FilePlan { source = m, members = members, issues = issues }
+
+fn is_header(i : Item) : Bool =
+  match i of
+    IDecl { .. } => false
+    _ => true
+
+fn file_issues(
+  items : List(Item),
+  missing : List(String),
+  duplicate : Bool
+) : List(String) =
+  let names = str_join(", ", missing)
+  let types =
+    if is_nil(missing) then
+      []
+    else
+      ["unknown type or effect {names}"]
+  let unsupported =
+    if all(source_item, items) then
+      []
+    else
+      ["unsupported module item"]
+  let duplicates =
+    if duplicate then
+      ["duplicate declaration"]
+    else
+      []
+  append(types, append(unsupported, duplicates))
+
+fn resolve_member(
+  p : (Decl, Bool),
+  scope : Names,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo),
+  rows : List(String),
+  entry : Bool,
+  duplicate : Bool,
+  known : List(String)
+) : Result(SourceDecl, Verdict) ! {Fresh} =
+  let d = fst(p)
+  let missing = missing_signature_names(d, known)
+  if not(is_nil(missing)) then
     let names = str_join(", ", missing)
-    Err("unknown type or effect {names}")
-  elif not(all(source_item, m.items)) then
-    Err("unsupported module item")
-  elif set_size(set_from_list(map(fst, own))) < length(own) then
-    Err("duplicate declaration")
+    Err(Rejected("unknown type or effect {names}"))
+  elif duplicate then
+    Err(Skipped("duplicate", "duplicate declaration in module"))
   else
-    match filter(\(p) -> not(can_check(p, rows)), decls) of
-      (d, _) :: _ => Err("unsupported declaration {d.name}")
-      [] =>
-        match (resolve_decls(
-              decls,
-              Names { own = own, opened = opened, available = globals },
-            )) of
-          Err(msg) => Err(msg)
-          Ok(resolved) =>
-            let env = indexed_globals(context.scope)
+    match refusal(d, rows) of
+      Some((kind, _, reason)) => Err(Skipped(kind, reason))
+      None =>
+        match resolve_one(p, scope) of
+          Err(msg) => Err(Rejected(msg))
+          Ok((resolved, constant)) =>
             Ok(
-                map(
-                    \(p) -> SourceDecl { decl = desugar_decl(fst(snd(p))), constant = snd(snd(p)), scope = env, ctors = context.ctors, display = if m.path == project.entry then Some(fst(fst(p)).name) else None },
-                    zip(decls, resolved),
-                  ),
+                SourceDecl {
+                  decl = desugar_decl(resolved),
+                  constant = constant,
+                  scope = env,
+                  ctors = ctors,
+                  display = if entry then Some(d.name) else None
+                },
               )
 
 fn check_artifacts(
@@ -5756,9 +6026,14 @@ fn support_env(
   ctors : List(CtorInfo),
   base : List(EnvEntry)
 ) : List(EnvEntry) ! {Fresh} =
-  let solutions =
-    check_components(components(decls), indexed_globals(base), ctors, [])
-  foldl(publish_solution, base, solutions)
+  foldl(publish_solution, base, support_solutions(decls, ctors, base))
+
+fn support_solutions(
+  decls : List((Decl, Bool)),
+  ctors : List(CtorInfo),
+  base : List(EnvEntry)
+) : List((String, Result(Inferred, TcError))) ! {Fresh} =
+  check_components(components(decls), indexed_globals(base), ctors, [])
 
 fn publish_solution(
   env : List(EnvEntry),

@@ -1,0 +1,111 @@
+"""Cross-check coverage against a source inventory built outside the worker."""
+
+from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def inventory(entry, lib, reference):
+    pending = [("<prelude>", lib / "prelude.pr"), (entry.stem, entry)]
+    modules = set()
+    bodies = Counter()
+    headers = Counter()
+    while pending:
+        owner, path = pending.pop()
+        if owner in modules:
+            continue
+        modules.add(owner)
+        for item in reference("surface-syntax", path)["items"]:
+            kind = item["kind"]
+            if kind == "import":
+                name = ".".join(item["path"])
+                rel = Path(*item["path"]).with_suffix(".pr")
+                local = entry.parent / rel
+                pending.append((name, local if local.exists() else lib / "std" / rel))
+                continue
+            key = (owner, item["name"], item["span"][0])
+            if kind in {"fn", "const", "logic", "pattern"}:
+                bodies[key] += 1
+            else:
+                headers[key] += 1
+            if kind == "instance":
+                for method in item["methods"]:
+                    bodies[owner, item["name"] + "." + method["name"], method["span"][0]] += 1
+    return modules, bodies, headers
+
+
+def check_report(run, reference, entry, lib):
+    arguments = ("coverage", "--lib", lib.resolve(), entry.resolve())
+    result = run(*arguments)
+    if not result.stdout or result.stderr:
+        raise AssertionError(result)
+    again = run(*arguments)
+    assert (again.returncode, again.stdout, again.stderr) == (result.returncode, result.stdout, result.stderr)
+    modules, expected, expected_headers = inventory(entry, lib, reference)
+    details, _, _, summary = result.stdout.strip().split("\n\n")
+    actual, headers = Counter(), Counter()
+    counts = {name: Counter() for name in modules}
+    for line in details.splitlines()[1:]:
+        owner, name, offset, status, *reason = line.split("\t")
+        if status == "header":
+            headers[owner, name, int(offset)] += 1
+            continue
+        assert status in {"checked", "rejected", "skipped", "error"}, line
+        if status != "checked":
+            assert any(reason), line
+        if status != "error":
+            actual[owner, name, int(offset)] += 1
+        counts[owner][status] += 1
+    assert actual == expected, (expected - actual, actual - expected)
+    assert headers == expected_headers, (expected_headers - headers, headers - expected_headers)
+    totals = sum(counts.values(), Counter())
+    counts["TOTAL"] = totals
+    for line in summary.splitlines()[1:]:
+        name, *numbers = line.split("\t")
+        c = counts.pop(name)
+        assert list(map(int, numbers)) == [
+            c["checked"], c["rejected"], c["skipped"],
+            c["checked"] + c["rejected"] + c["skipped"], c["error"],
+        ], line
+    assert not counts, counts
+    incomplete = totals["rejected"] + totals["skipped"] + totals["error"] > 0
+    assert result.returncode == int(incomplete), result.returncode
+    print(f"{entry.name}: accounted for {sum(actual.values())} bodies in {len(modules)} modules")
+    return result
+
+
+def check_coverage(run, reference):
+    with TemporaryDirectory() as root:
+        folder = Path(root)
+        lib = folder / "lib"
+        (lib / "std").mkdir(parents=True)
+        (lib / "prelude.pr").write_text("import Helpers (..)\nfn one() = 1\n")
+        helpers = lib / "std/Helpers.pr"
+        helpers.write_text("pub fn helper() = 1\n")
+        dep = folder / "Dep.pr"
+        dep.write_text("pub fn good() = one()\n")
+        entry = folder / "Entry.pr"
+        entry.write_text("import Dep (good)\nfn start() = good()\n")
+        assert check_report(run, reference, entry, lib).returncode == 0
+        helpers.write_text("pub fn helper() = 1\nfn blocked() = absent()\n")
+        skipped = check_report(run, reference, entry, lib)
+        assert skipped.returncode == 1 and "TOTAL\t4\t0\t1\t5\t0" in skipped.stdout
+        helpers.write_text("pub fn helper() = 1\nfn broken() : Bool = 1\n")
+        failed = check_report(run, reference, entry, lib)
+        assert failed.returncode == 1 and "Helpers\tbroken" in failed.stdout
+        dep.write_text("pub fn good() = one()\nfn bad() : Bool = 0\n")
+        entry.write_text("import Dep (good)\nfn start() = good()\n"
+                         "fn missing() = absent()\nfn after() = 1\n")
+        failed = check_report(run, reference, entry, lib)
+        assert "unbound name absent" in failed.stdout
+        assert "TOTAL\t5\t3\t0\t8\t0" in failed.stdout
+        (folder / "Nested").mkdir()
+        (folder / "Nested/Types.pr").write_text("pub type Box = Box(Int)\n")
+        entry.write_text("import Nested.Types\nfn echo_box(x : Nested.Types.Box) = x\n")
+        helpers.write_text("pub fn helper() = 1\n")
+        assert check_report(run, reference, entry, lib).returncode == 0
+        entry.write_text("import Nested.Types (hidden)\n")
+        invalid = check_report(run, reference, entry, lib)
+        assert invalid.returncode == 1 and "no public export" in invalid.stdout
+    check_report(run, reference, Path("src/Main.pr"), Path("../prism/lib"))
+    check_report(run, reference, Path("src/CoreWire.pr"), Path("../prism/lib"))

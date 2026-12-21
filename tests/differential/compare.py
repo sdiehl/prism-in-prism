@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from accounting import check_coverage
+
 binary = Path("target/prism-in-prism").resolve()
 
 
@@ -102,3 +104,5 @@ reject_project("import A (x)\nfn f() = x()", "A.bad: Solve.Mismatch",
 reject_project("fn f(x : Missing) = x", "unknown type or effect Missing")
 reject_project("import A\nfn f(x : A.Secret) = x", "unknown type or effect A.Secret",
                A="type Secret = Secret(Int)")
+
+check_coverage(run, reference)

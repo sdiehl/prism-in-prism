@@ -33,6 +33,22 @@ schemes with implicit row tails. It checks `Lexer.pr`, but library coverage is
 partial. The library pass publishes supported declarations and can skip
 others. The separate comparison workbench still accepts Rust-prepared inputs.
 
+## Inference coverage
+
+```sh
+target/prism-in-prism coverage src/Main.pr > target/coverage.tsv
+```
+
+`coverage` accepts the same `--lib` option as `infer`. It visits the entry
+file, transitive imports and prelude. Each function, constant and instance
+method has a byte offset and a checked, rejected or skipped result. Headers
+are listed separately. The final tables count direct missing bindings,
+reasons and per-module results. A failed dependency can affect many callers.
+
+The command exits 1 on any rejection, skip or module error. A load or parse
+failure stops the run before a complete inventory is available. Run it on
+`src/CoreWire.pr` too for the Core modules outside Main's import graph.
+
 ## Compare
 
 CI runs `just test` against the latest stable GitHub release of

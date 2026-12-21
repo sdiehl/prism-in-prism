@@ -68,7 +68,8 @@ fn load(
 pub fn read_sources(
   file : String,
   lib : String,
-  items : List(Item)
+  items : List(Item),
+  implicit : List(Item)
 ) : Result(Sources, String) ! {FileSystem} =
   match path(file) of
     Err(_) => Err("invalid source path")
@@ -82,10 +83,14 @@ pub fn read_sources(
           Some(name) => name
           None => file
       let empty = Sources { entry = key, modules = [], library = [] }
+      let roots = append(
+          map(\(child) -> (child, true), imports(implicit)),
+          map(\(child) -> (child, false), imports(items)),
+        )
       handle (foldl(
-            \(acc, child) -> load(child, root, lib, [key], acc, false),
+            \(acc, job) -> load(fst(job), root, lib, if snd(job) then [] else [key], acc, snd(job)),
             empty,
-            imports(items),
+            roots,
           )) with
         never reject(msg) => Err(msg)
         return deps =>
@@ -120,17 +125,22 @@ fn optional_refs(t : Option(Ty)) : List(String) =
     None => []
     Some(ty) => type_refs(ty)
 
+pub fn missing_signature_names(d : Decl, known : List(String)) : List(String) =
+  filter(\(n) -> not(elem(n, known)), signature_names(d))
+
+fn signature_names(d : Decl) : List(String) =
+  let effects =
+    match d.eff of
+      None => []
+      Some(row) => row_refs(row)
+  append(
+      optional_refs(d.ret),
+      append(effects, concat_map(\(p) -> optional_refs(p.ty), d.params)),
+    )
+
 fn item_refs(i : Item) : List(String) =
   match i of
-    IDecl { decl = d, .. } =>
-      let effects =
-        match d.eff of
-          None => []
-          Some(row) => row_refs(row)
-      append(
-          optional_refs(d.ret),
-          append(effects, concat_map(\(p) -> optional_refs(p.ty), d.params)),
-        )
+    IDecl { decl = d, .. } => signature_names(d)
     IData { ctors = cs, .. } => concat_map(ctor_refs, cs)
     IEffect { ops = ops, .. } =>
       concat_map(\(op) -> concat_map(type_refs, Cons(op.ret, op.params)), ops)
@@ -365,12 +375,12 @@ fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Resolution} =
         expr_rebuild(e, map(\(x) -> resolve_expr(x, s), expr_children(e))).node
   { e | node = node }
 
-pub fn resolve_decls(
-  ds : List((Decl, Bool)),
+pub fn resolve_one(
+  pair : (Decl, Bool),
   globals : Names
-) : Result(List((Decl, Bool)), String) ! {Fresh} =
+) : Result((Decl, Bool), String) ! {Fresh} =
   let s = Scope { locals = [], globals = globals }
-  handle map(\(pair) -> resolve_decl(pair, s), ds) with
+  handle resolve_decl(pair, s) with
     never reject(msg) => Err(msg)
     return resolved => Ok(resolved)
 
