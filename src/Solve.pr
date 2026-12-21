@@ -40,7 +40,8 @@ import Control.Fresh (Fresh)
 import Data.String (str_join)
 import Data.Char (is_lower)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
-import Data.List (map, reverse, foldl, append, filter)
+import Data.Foldable (length)
+import Data.List (map, reverse, foldl, append, filter, split_at)
 import Data.Map (map_empty, map_delete, map_lookup, map_insert, map_to_list)
 import Data.Set (set_insert, set_member)
 
@@ -190,7 +191,7 @@ pub fn fresh_row_meta() : Tail ! {Solve(Sol)} = TailMeta(sv_fresh(RowUnsolved))
 -- as a nominal annotation written directly.
 fn applied(head : VTy, args : List(VTy)) : VTy =
   match head of
-    VCon(name, []) => VCon(name, args)
+    VCon(name, prefix) => VCon(name, append(prefix, args))
     _ => VApp(head, args)
 
 -- | Chase every solved metavariable in a value type to its solution.
@@ -592,8 +593,14 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
       unify_v(h, k)
       unify_each(a, b, xs, ys)
     (VApp(h, xs), VCon(name, ys)) | (VCon(name, ys), VApp(h, xs)) =>
-      unify_v(h, VCon(name, []))
-      unify_each(a, b, xs, ys)
+      -- A unary class may fix part of a constructor, as in Functor(Res(e)).
+      let fixed = length(ys) - length(xs)
+      if fixed < 0 then
+        mismatch(a, b)
+      else
+        let (prefix, suffix) = split_at(fixed, ys)
+        unify_v(h, VCon(name, prefix))
+        unify_each(a, b, xs, suffix)
     (VCon(n1, args1), VCon(n2, args2)) =>
       if n1 == n2 then
         unify_each(a, b, args1, args2)

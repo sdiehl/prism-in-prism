@@ -100,7 +100,8 @@ for file, name in [("Entry", "demo"), ("Pipe", "piped"), ("Where", "nested"),
                    ("Capture", "capture"), ("Request", "request")]:
     compare_function(modules / f"{file}.pr", name)
 
-for file in ["TokenEq", "UseTrees", "Aliases", "Local", "WireShape"]:
+for file in ["TokenEq", "UseTrees", "Aliases", "Local", "WireShape",
+             "Instances", "GoodMap", "Ranked"]:
     path = modules / f"{file}.pr"
     functions = [item["name"] for item in reference("surface-syntax", path)["items"]
                  if item["kind"] == "fn"]
@@ -154,6 +155,26 @@ reject_project("import LeftSide as L\nimport RightSide as R\nfn same(x : R.Tag, 
                'Solve.Mismatch("known instance", "Eq")',
                LeftSide="pub type Tag = LTag(Int) deriving (Eq)",
                RightSide="pub type Tag = RTag(Int)")
+reject_project("fn negate(x : U64) = -x", 'Solve.Mismatch("signed operand", "U64")')
+reject_project("type Flag = Flag\ninstance eqFlag : Eq(Flag)\n  fn eq(x, y) = 42",
+               "eqFlag.eq: Solve.Mismatch")
+reject_project("import Dep (Flag)\nfn demo() = 1", "eqFlag.eq: Solve.Mismatch",
+               Dep="pub type Flag = Flag\ninstance eqFlag : Eq(Flag)\n  fn eq(x, y) = 42")
+reject_project("type Flag = Flag\ninstance eqFlag : Eq(Flag)\n"
+               "  fn eq(x, y) = prim_args_count() == 0", "eqFlag.eq: Solve.RowMismatch")
+reject_project("type Box(a) = Box(a)\ninstance eqBox : Eq(Box(a))\n"
+               "  fn eq(x, y) =\n    match (x, y) of\n      (Box(a), Box(b)) => a == b",
+               'eqBox.eq: Solve.Mismatch("known instance", "Eq")')
+reject_project("class Measure(a)\n  size : (a) -> Int\n  cost : (a) -> Int\n"
+               "instance measureInt : Measure(Int)\n  fn size(n) = n",
+               "missing method measureInt.cost")
+reject_project("type Res(a, b) = Bad(a) | Good(b)\ninstance mapRes : Functor(Res(a))\n"
+               "  fn fmap(g, x) =\n    match x of\n      Bad(err) => Bad(g(err))\n"
+               "      Good(v) => Good(g(v))", "mapRes.fmap: Solve.Mismatch")
+reject_project("import Data.List (map)\nclass Visit(f)\n"
+               "  visit : ((a) -> b ! {| e}, f(a)) -> f(b) ! {| e}\n"
+               "instance visitList : Visit(List)\n  fn visit(g, xs) =\n"
+               "    let n = prim_args_count()\n    map(g, xs)", "visitList.visit: Solve.RowMismatch")
 reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mismatch")
 reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
 

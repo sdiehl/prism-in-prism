@@ -107,10 +107,20 @@ def check_coverage(run, reference):
         entry.write_text("import Nested.Types (hidden)\n")
         invalid = check_report(run, reference, entry, lib)
         assert invalid.returncode == 1 and "no public export" in invalid.stdout
+        entry.write_text("class Measure(a)\n  size : (a) -> Int\n"
+                         "instance measureInt : Measure(Int)\n  fn size(n) = false\n")
+        invalid = check_report(run, reference, entry, lib)
+        assert invalid.returncode == 1 and "measureInt.size" in invalid.stdout
+        assert "TOTAL\t2\t1\t0\t3\t0" in invalid.stdout
+        entry.write_text("fn start() = 1\n")
+        broken = ("class Measure(a)\n  size : (a) -> Int\n"
+                  "instance measureInt : Measure(Int)\n  fn size(n) = false\n")
+        for owner in [helpers, lib / "prelude.pr"]:
+            owner.write_text(broken)
+            invalid = check_report(run, reference, entry, lib)
+            assert invalid.returncode == 1 and "measureInt.size" in invalid.stdout
+            result = run("infer", "--lib", lib.resolve(), entry.resolve())
+            assert result.returncode == 1 and "measureInt.size" in result.stderr, result
     for entry in [Path("src/Main.pr"), Path("src/CoreWire.pr")]:
         report = check_report(run, reference, entry, Path("../prism/lib"))
-        details = report.stdout.partition("\n\n")[0]
-        for line in details.splitlines()[1:]:
-            _, _, _, status, *reason = line.split("\t")
-            if status not in {"checked", "header"}:
-                assert status == "skipped" and reason[0].startswith("instance-method:"), line
+        assert report.returncode == 0, report.stdout.rsplit("\n\n", 1)[-1]

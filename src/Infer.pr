@@ -93,25 +93,33 @@ type Unsupported = Unsupported {
   nodes: Int
 }
 
-type Evidence = Used(Use) | Applied(String) | DefaultInt(VTy)
+type Evidence
+  = Used(Use)
+  | Applied(String)
+  | DefaultInt(VTy)
+  | DefaultNeg(VTy)
 
 fn tell_use(u : Use) : Unit ! {Writer(Evidence)} = tell(Used(u))
 
 fn evidence_use(ev : Evidence) : List(Use) =
   match ev of
     Used(u) => [u]
-    Applied(_) | DefaultInt(_) => []
+    Applied(_) | DefaultInt(_) | DefaultNeg(_) => []
 
 fn evidence_rule(ev : Evidence) : List(String) =
   match ev of
     Applied(rule) => [rule]
-    Used(_) | DefaultInt(_) => []
+    Used(_) | DefaultInt(_) | DefaultNeg(_) => []
 
 fn default_int(ev : Evidence) : Unit ! {Solve(Sol), TcFail} =
   match ev of
-    DefaultInt(t) =>
+    DefaultInt(t) | DefaultNeg(t) =>
       match zonk_v(t) of
         VMeta(_) => unify_v(t, VInt)
+        VCon(n, []) if n == "U64" =>
+          match ev of
+            DefaultNeg(_) => tc_fail(Mismatch("signed operand", n))
+            _ => ()
         _ => ()
     _ => ()
 
@@ -1721,7 +1729,7 @@ fn checked_events(
   -- evidence is buffered for a deferred lambda or duplicated alternative.
   let events = snd(run_writer(\() -> check_expr(arg, expected, ambient, scope)))
   let (required, ordered) = partition(
-      \(event) -> match event of { DefaultInt(_) => true, _ => false },
+      \(event) -> match event of { DefaultInt(_) | DefaultNeg(_) => true, _ => false },
       events,
     )
   tells(required)
@@ -2397,15 +2405,26 @@ fn infer_mode(
       infer_bin((op, sp.span.lo), left, right, ambient, scope)
     ENeg(value) =>
       tell(Applied("Neg"))
-      -- A signed literal is checked as one numeric judgment.
-      match value.node of
-        EInt(_, suffix) =>
-          integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
-        EFloat(_) => VFloat
+      let operand =
+        match value.node of
+          EInt(_, suffix) =>
+            integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
+          _ => zonk_v(synth_expr(value, ambient, scope))
+      match operand of
+        VInt | VFloat => operand
+        VCon(n, []) if n == "I64" => operand
+        VCon(n, []) if n == "U64" => tc_fail(Mismatch("signed operand", n))
         _ =>
-          let found = synth_expr(value, ambient, scope)
-          unify_v(found, VInt)
-          VInt
+          tell(DefaultNeg(operand))
+          tell_use(
+              Use {
+                at = sp.span.lo,
+                name = "<neg>",
+                local = None,
+                goals = [Goal { cls = "Num", arg = operand }]
+              },
+            )
+          operand
     EIf(cond, yes, no) =>
       tell(Applied("If"))
       let ct = synth_expr(cond, ambient, scope)
@@ -4386,6 +4405,14 @@ fn seed_decl(
   let raw = annotation_names(decl)
   let annotation = { raw | tys = append(raw.tys, type_scope(env)) }
   let assumptions = map(\(c) -> goal_of(c, annotation.tys), decl.constraints)
+  annotated_seed(decl, constant, annotation, assumptions)
+
+fn annotated_seed(
+  decl : Decl,
+  constant : Bool,
+  annotation : AnnotationNames,
+  assumptions : List(Goal)
+) : Seed ! {Solve(Sol), TcFail, Fresh} =
   let (params, local) =
     infer_annot_params(decl.params, [], annotation.tys, annotation.rows)
   let result =
@@ -5266,15 +5293,23 @@ fn field_class(cls : String) : Bool =
 -- Register recursive headers first, then check the dictionary calls that
 -- generated methods would make on their fields. A well-formed instance head
 -- alone says nothing about a concrete field's ability to implement Eq.
-fn derive_issues(
+fn instance_issues(
   items : List(Item),
   local : List(CtorInfo),
   scope : List(EnvEntry),
   dependencies : List(ModuleSource)
 ) : List(String) ! {Fresh} =
-  let imported = concat_map(\(m) -> filter(public_class, m.items), dependencies)
-  let evidence = append(imported, scope_items(scope))
-  concat_map(\(i) -> data_issues(i, local, evidence), item_data(items))
+  let evidence = class_scope(scope, dependencies)
+  concat_map(\(i) -> data_issues(i, local, evidence), items)
+
+fn class_scope(
+  scope : List(EnvEntry),
+  dependencies : List(ModuleSource)
+) : List(Item) =
+  append(
+      scope_items(scope),
+      concat_map(\(m) -> filter(public_class, m.items), dependencies),
+    )
 
 fn public_class(item : Item) : Bool =
   match item of
@@ -5297,7 +5332,29 @@ fn data_issues(
           \(d) -> class_issues(d.name, name, cs, local, evidence),
           derive_classes(ds),
         )
+    IInstance { name = name, cls = cls, decls = ds, head = head, .. } =>
+      match filter(\(c) -> declares_class(cls, c), evidence) of
+        IClass { methods = ms, .. } :: _ =>
+          let names = map(\(d) -> d.name, ds)
+          let missing = filter(\(m) -> not(string_member(m.name, names)), ms)
+          let errors = map(\(m) -> "missing method {name}.{m.name}", missing)
+          if not(length(names) == length(unique_strings(names))) then
+            Cons("duplicate method in {name}", errors)
+          elif not(valid_head(head)) then
+            Cons("invalid instance head for {name}", errors)
+          else
+            errors
+        _ => ["unknown instance class {cls}"]
     _ => []
+
+fn valid_head(head : Ty) : Bool =
+  match head of
+    TyCon(_, args) | TyTuple(args) =>
+      let vars =
+        concat_map(\(arg) -> match arg of { TyVar(n) => [n], _ => [] }, args)
+      length(args) == length(unique_strings(vars))
+    TyVar(_) | TyApp(_, _) => false
+    _ => true
 
 fn class_issues(
   cls : String,
@@ -5468,12 +5525,21 @@ fn library_pass(
                         context.ctors,
                         append(
                             errors,
-                            derive_issues(
+                            instance_issues(
                                 m.items,
                                 context.local,
                                 context.scope,
                                 dependencies,
                               ),
+                          ),
+                        check_methods(
+                            m.items,
+                            MethodScope {
+                              env = checked,
+                              ctors = context.ctors,
+                              globals = None,
+                              dependencies = dependencies
+                            },
                           ),
                       ),
                     done,
@@ -5499,12 +5565,106 @@ fn failure_status(
     (_, Some((kind, reason))) => Skipped(kind, reason)
     (_, None) => Rejected(show(err))
 
+-- Keep the instance head and method quantifiers in distinct scopes. In
+-- Functor(Res(a)), the method's a is independent of the error payload.
+type MethodScope = MethodScope {
+  env: List(EnvEntry),
+  ctors: List(CtorInfo),
+  globals: Option(Names),
+  dependencies: List(ModuleSource)
+}
+
+fn check_methods(
+  items : List(Item),
+  scope : MethodScope
+) : List(Finding) ! {Fresh} =
+  let classes = class_scope(scope.env, scope.dependencies)
+  concat_map(\(i) -> instance_findings(i, classes, scope), items)
+
+fn instance_findings(
+  i : Item,
+  classes : List(Item),
+  scope : MethodScope
+) : List(Finding) ! {Fresh} =
+  match i of
+    IInstance { name = n, cls = cls, decls = ds, .. } =>
+      let candidates = filter(\(c) -> declares_class(cls, c), classes)
+      map(
+          \(d) -> Finding { name = "{n}.{d.name}", offset = d.span.lo, verdict = method_verdict(i, d, candidates, scope) },
+          ds,
+        )
+    _ => []
+
+fn method_verdict(
+  i : Item,
+  d : Decl,
+  classes : List(Item),
+  scope : MethodScope
+) : Verdict ! {Fresh} =
+  match (i, classes) of
+    (
+      IInstance { head = head, context = ctx, .. },
+      IClass { param = param, methods = ms, .. } :: _
+    ) =>
+      match filter(\(m) -> m.name == d.name, ms) of
+        [m] =>
+          let body = lower_helpers(d)
+          let resolved =
+            match scope.globals of
+              None => Ok((body, false))
+              Some(names) => resolve_one((body, false), names)
+          match resolved of
+            Err(msg) => Rejected(msg)
+            Ok((decl, _)) =>
+              match (run_tc(
+                    \() -> check_method(desugar_decl(decl), head, ctx, param, m.ty, scope),
+                  )) of
+                Err(err) => Rejected(show(err))
+                Ok(_) => Checked
+        _ => Rejected("unknown class method {d.name}")
+    _ => Rejected("unknown instance class")
+
+fn check_method(
+  d : Decl,
+  head : Ty,
+  ctx : List(Constraint),
+  param : String,
+  signature : Ty,
+  scope : MethodScope
+) : Inferred ! {Fresh, Solve(Sol), TcFail} =
+  match signature of
+    TyFun(args, row, ret) =>
+      if not(length(args) == length(d.params)) then
+        tc_fail(Mismatch("method arity", d.name))
+      else
+        let (outer, bs) = names_of_params(unique_strings(tyvars_of(head)))
+        let names = append(outer, type_scope(scope.env))
+        let receiver = ty_of(head, names)
+        let vars =
+          filter(\(v) -> not(v == param), unique_strings(tyvars_of(signature)))
+        let (inner, quantifiers) = names_of_params(vars)
+        let ann = AnnotationNames {
+          tys = Cons((param, receiver), append(inner, type_scope(scope.env))),
+          tyvars = append(bs, quantifiers),
+          rows = row_names_of_params(unique_strings(rowvars_of(signature)))
+        }
+        let params = map(
+            \(pair) -> { fst(pair) | ty = Some(snd(pair)) },
+            zip(d.params, args),
+          )
+        let decl = { d | params = params, ret = Some(ret), eff = Some(row) }
+        let goals = map(\(c) -> goal_of(c, names), ctx)
+        let seed = annotated_seed(decl, false, ann, goals)
+        finish_decl(seed, check_seed(seed, scope.env, scope.ctors), scope.env)
+    _ => tc_fail(Mismatch("method signature", d.name))
+
 fn library_audit(
   m : ModuleSource,
   decls : List((Decl, Bool)),
   solutions : List((String, Result(Inferred, TcError))),
   ctors : List(CtorInfo),
-  errors : List(String)
+  errors : List(String),
+  methods : List(Finding)
 ) : Audit =
   let index = map_from_list(solutions)
   let names = map(\(p) -> fst(p).name, decls)
@@ -5515,7 +5675,7 @@ fn library_audit(
       Cons("duplicate declaration", errors)
   let ops = operation_table(m.items)
   let findings = map(\(p) -> library_finding(fst(p), index, ctors, ops), decls)
-  audit(m.path, m.items, findings, issues)
+  audit(m.path, m.items, append(findings, methods), issues)
 
 fn library_finding(
   d : Decl,
@@ -5675,14 +5835,8 @@ fn infer_program(
   let pending = filter(\(p) -> env_get(fst(p).name, seeded) == None, ds)
   let retry = support_solutions(pending, ctors, append(implicit, seeded))
   let base = foldl(publish_solution, seeded, retry)
-  let (exports, library) = library_pass(
-      deps.library,
-      wired,
-      base,
-      [],
-      [],
-      if coverage then Some([]) else None,
-    )
+  let (exports, library) =
+    library_pass(deps.library, wired, base, [], [], Some([]))
   let entry = ModuleSource { path = deps.entry, items = items }
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
@@ -5714,24 +5868,51 @@ fn infer_program(
             coverage,
           )) of
         Err(msg) => Err(msg)
-        Ok(run) =>
+        Ok((run, solved)) =>
+          let methods = map(
+              \(p) -> check_methods(p.source.items, { p.methods | env = append(solved, p.methods.env) }),
+              plans,
+            )
+          let prelude_scope = MethodScope {
+            env = append(implicit, base),
+            ctors = ctors,
+            globals = None,
+            dependencies = deps.library
+          }
+          let errors = concat_map(
+              \(i) -> import_errors(i, deps.library, exports, []),
+              prelude,
+            )
+          let core = library_audit(
+              ModuleSource { path = "<prelude>", items = prelude },
+              ds,
+              append(seeds, retry),
+              ctors,
+              append(
+                  errors,
+                  instance_issues(
+                      prelude,
+                      wired,
+                      prelude_scope.env,
+                      deps.library,
+                    ),
+                ),
+              check_methods(prelude, prelude_scope),
+            )
+          let support = Cons(core, library)
+          let failures = append(
+              concat_map(audit_errors, support),
+              concat_map(body_error, foldr(append, [], methods)),
+            )
           if coverage then
             let results = map_from_list(run.statuses)
-            let files_checked =
-              map(\(plan) -> file_report(plan, results), plans)
-            let solutions = append(seeds, retry)
-            let errors = concat_map(
-                \(i) -> import_errors(i, deps.library, exports, []),
-                prelude,
+            let files_checked = map(
+                \(p) -> file_report(fst(p), results, snd(p)),
+                zip(plans, methods),
               )
-            let core = library_audit(
-                ModuleSource { path = "<prelude>", items = prelude },
-                ds,
-                solutions,
-                ctors,
-                errors,
-              )
-            Ok(render_coverage(Cons(core, append(library, files_checked))))
+            Ok(render_coverage(append(support, files_checked)))
+          elif not(is_nil(failures)) then
+            Err(str_join("\n", failures))
           else
             Ok(
                 Report {
@@ -5739,6 +5920,15 @@ fn infer_program(
                   complete = true
                 },
               )
+
+fn audit_errors(report : Audit) : List(String) =
+  let errors = append(report.issues, concat_map(body_error, report.findings))
+  map(\(msg) -> "{report.owner}: {msg}", errors)
+
+fn body_error(f : Finding) : List(String) =
+  match f.verdict of
+    Rejected(msg) => ["{f.name}: {msg}"]
+    _ => []
 
 type Project = Project {
   files: List(ModuleSource),
@@ -5758,7 +5948,12 @@ fn source_headers(
   base : List(EnvEntry)
 ) : List(Export) ! {Fresh} =
   let ctx = prepare_module(m, modules, wired, base, [])
-  append(exported_ctors(m, ctx.local), exported_operations(m, ctx.scope))
+  let methods =
+    concat_map(\(i) -> method_exports(m.path, ctx.names, i), m.items)
+  append(
+      methods,
+      append(exported_ctors(m, ctx.local), exported_operations(m, ctx.scope)),
+    )
 
 type SourceDecl = SourceDecl {
   decl: Decl,
@@ -5769,6 +5964,7 @@ type SourceDecl = SourceDecl {
 }
 
 type FilePlan = FilePlan {
+  methods: MethodScope,
   source: ModuleSource,
   members: List((Decl, Result(SourceDecl, Verdict))),
   issues: List(String)
@@ -5782,10 +5978,19 @@ fn accepted(result : Result(SourceDecl, Verdict)) : List(SourceDecl) =
     Ok(input) => [input]
     Err(_) => []
 
-fn file_report(plan : FilePlan, index : Map(String, Verdict)) : Audit =
+fn file_report(
+  plan : FilePlan,
+  index : Map(String, Verdict),
+  methods : List(Finding)
+) : Audit =
   let findings =
     map(\(p) -> source_finding(fst(p), snd(p), index), plan.members)
-  audit(plan.source.path, plan.source.items, findings, plan.issues)
+  audit(
+      plan.source.path,
+      plan.source.items,
+      append(findings, methods),
+      plan.issues,
+    )
 
 fn source_finding(
   d : Decl,
@@ -5844,9 +6049,9 @@ fn check_project(
   solved : List(EnvEntry),
   run : Run,
   coverage : Bool
-) : Result(Run, String) ! {Fresh} =
+) : Result((Run, List(EnvEntry)), String) ! {Fresh} =
   match groups of
-    [] => Ok(run)
+    [] => Ok((run, solved))
     group :: rest =>
       let inputs =
         concat_map(\(p) -> source_input(fst(p).name, index, solved), group)
@@ -5925,6 +6130,7 @@ fn report_group(
 
 fn source_item(item : Item) : Bool =
   match item of
+    IInstance { .. } | IClass { .. } => true
     IDecl {
       ..
     } | IEffect {
@@ -6024,7 +6230,12 @@ fn resolve_file(
       errors,
       append(
           file_issues(m.items, missing, duplicate),
-          derive_issues(m.items, context.local, context.scope, project.modules),
+          instance_issues(
+              m.items,
+              context.local,
+              context.scope,
+              project.modules,
+            ),
         ),
     )
   let scope = Names { own = own, opened = opened, available = globals }
@@ -6033,7 +6244,17 @@ fn resolve_file(
       \(p) -> (fst(p), resolve_member(p, scope, env, context.ctors, rows, m.path == project.entry, duplicate, known)),
       decls,
     )
-  FilePlan { source = m, members = members, issues = issues }
+  FilePlan {
+    source = m,
+    members = members,
+    issues = issues,
+    methods = MethodScope {
+      env = env,
+      ctors = context.ctors,
+      globals = Some(scope),
+      dependencies = project.modules
+    }
+  }
 
 fn is_header(i : Item) : Bool =
   match i of

@@ -44,13 +44,14 @@ fn header_line(owner : String, h : (String, Int, String)) : String =
   let (name, offset, kind) = h
   "{owner}\t{name}\t{offset}\theader\t{kind}"
 
-fn methods(i : Item) : List(Finding) =
+fn body_count(i : Item) : Int =
   match i of
-    IInstance { name = n, decls = ds, .. } =>
-      map(
-          \(d) -> Finding { name = "{n}.{d.name}", offset = d.span.lo, verdict = Skipped("instance-method", "instance body inference unavailable") },
-          ds,
-        )
+    IInstance { decls = ds, .. } => length(ds)
+    IDecl { .. } => 1
+    _ => 0
+
+fn patterns(i : Item) : List(Finding) =
+  match i of
     IPattern { name = n, span = pos, .. } =>
       [
           Finding {
@@ -67,7 +68,7 @@ pub fn audit(
   findings : List(Finding),
   issues : List(String)
 ) : Audit =
-  let expected = count(is_decl, items)
+  let expected = foldl(\(n, i) -> n + body_count(i), 0, items)
   let actual = length(findings)
   let errors =
     if expected == actual then
@@ -77,14 +78,9 @@ pub fn audit(
   Audit {
     owner = owner,
     headers = concat_map(header, items),
-    findings = append(findings, concat_map(methods, items)),
+    findings = append(findings, concat_map(patterns, items)),
     issues = errors
   }
-
-fn is_decl(i : Item) : Bool =
-  match i of
-    IDecl { .. } => true
-    _ => false
 
 type Counts = Counts { checked: Int, rejected: Int, skipped: Int, errors: Int }
 

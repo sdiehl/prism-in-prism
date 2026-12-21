@@ -36,7 +36,8 @@ The frontend resolves lexical bindings, lowers helpers and pipes, and infers
 mutually recursive functions across modules. It prints the entry module's
 schemes with implicit row tails. It resolves derived instances against the
 defining module's types and checks field constraints for data classes.
-Use `coverage` to see skipped bodies, including handwritten instance methods.
+Handwritten methods are checked against the class signature with the
+instance context in scope.
 The separate comparison workbench still accepts Rust-prepared inputs.
 
 `target/prism-in-prism --primitives` lists the built-in names and value
@@ -58,6 +59,7 @@ reasons and per-module results. A failed dependency can affect many callers.
 The command exits 1 on any rejection, skip or module error. A load or parse
 failure stops the run before a complete inventory is available. Run it on
 `src/CoreWire.pr` too for the Core modules outside Main's import graph.
+CI requires both graphs to pass with every body checked.
 
 ## Compare
 

@@ -141,6 +141,16 @@ fn signature_names(d : Decl) : List(String) =
 fn item_refs(i : Item) : List(String) =
   match i of
     IDecl { decl = d, .. } => signature_names(d)
+    IClass { methods = ms, supers = supers, .. } =>
+      append(supers, concat_map(\(m) -> type_refs(m.ty), ms))
+    IInstance { cls = cls, head = head, context = ctx, .. } =>
+      Cons(
+          cls,
+          append(
+              type_refs(head),
+              concat_map(\(c) -> Cons(c.cls, type_refs(c.ty)), ctx),
+            ),
+        )
     IEffAlias { labels = labels, .. } => row_refs(Row(labels, None))
     IData { ctors = cs, .. } => concat_map(ctor_refs, cs)
     IEffect { ops = ops, .. } =>
