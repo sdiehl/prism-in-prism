@@ -100,6 +100,12 @@ for file, name in [("Entry", "demo"), ("Pipe", "piped"), ("Where", "nested"),
                    ("Capture", "capture"), ("Request", "request")]:
     compare_function(modules / f"{file}.pr", name)
 
+for file in ["TokenEq", "UseTrees", "Aliases", "Local", "WireShape"]:
+    path = modules / f"{file}.pr"
+    functions = [item["name"] for item in reference("surface-syntax", path)["items"]
+                 if item["kind"] == "fn"]
+    compare_function(path, *functions)
+
 bad = fixtures / "negative/type_error.pr.in"
 oracle = subprocess.run([sys.argv[1], "check", bad], text=True, capture_output=True)
 result = infer(bad)
@@ -136,6 +142,18 @@ reject_project("fn f(x : Missing) = x", "unknown type or effect Missing")
 reject_project("import A\nfn f(x : A.Secret) = x", "unknown type or effect A.Secret",
                A="type Secret = Secret(Int)")
 
+reject_project("type Thing = Thing deriving (Serialize)", "unknown class in deriving: Serialize")
+reject_project("type Marker = Marker\ntype Key = Key(Marker) deriving (Eq)\n"
+               "fn same_key(x : Key, y : Key) = x == y", "cannot derive Eq for Key")
+reject_project("type Marker = Marker\ntype Key(a) = Key(a) deriving (Eq)\n"
+               "fn same_key(x : Key(Marker), y : Key(Marker)) = x == y",
+               'Solve.Mismatch("known instance", "Eq")')
+reject_project("type Foo = Foo(Int) deriving (Ord)\nfn has_order(x : Foo, y : Foo) = x < y",
+               'Solve.Mismatch("known instance", "Eq")')
+reject_project("import LeftSide as L\nimport RightSide as R\nfn same(x : R.Tag, y : R.Tag) = x == y",
+               'Solve.Mismatch("known instance", "Eq")',
+               LeftSide="pub type Tag = LTag(Int) deriving (Eq)",
+               RightSide="pub type Tag = RTag(Int)")
 reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mismatch")
 reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
 

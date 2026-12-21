@@ -107,5 +107,10 @@ def check_coverage(run, reference):
         entry.write_text("import Nested.Types (hidden)\n")
         invalid = check_report(run, reference, entry, lib)
         assert invalid.returncode == 1 and "no public export" in invalid.stdout
-    check_report(run, reference, Path("src/Main.pr"), Path("../prism/lib"))
-    check_report(run, reference, Path("src/CoreWire.pr"), Path("../prism/lib"))
+    for entry in [Path("src/Main.pr"), Path("src/CoreWire.pr")]:
+        report = check_report(run, reference, entry, Path("../prism/lib"))
+        details = report.stdout.partition("\n\n")[0]
+        for line in details.splitlines()[1:]:
+            _, _, _, status, *reason = line.split("\t")
+            if status not in {"checked", "header"}:
+                assert status == "skipped" and reason[0].startswith("instance-method:"), line

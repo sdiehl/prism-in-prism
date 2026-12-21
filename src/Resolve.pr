@@ -141,6 +141,7 @@ fn signature_names(d : Decl) : List(String) =
 fn item_refs(i : Item) : List(String) =
   match i of
     IDecl { decl = d, .. } => signature_names(d)
+    IEffAlias { labels = labels, .. } => row_refs(Row(labels, None))
     IData { ctors = cs, .. } => concat_map(ctor_refs, cs)
     IEffect { ops = ops, .. } =>
       concat_map(\(op) -> concat_map(type_refs, Cons(op.ret, op.params)), ops)

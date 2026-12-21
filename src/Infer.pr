@@ -16,7 +16,7 @@ import Data.Graph (graph_scc, graph_from_edges)
 import Syntax.Walk (expr_children)
 import Data.Char (is_upper)
 import Test (expect_equal)
-import Data.Foldable (length, elem, all)
+import Data.Foldable (length, elem, all, any)
 import Data.List (..)
 import Data.Name (Binder, fresh_binder, bound_name, name_id)
 import Data.String (str_join, starts_with, to_lower)
@@ -5225,10 +5225,132 @@ fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
         ]
     IData { name = name, params = params, ctors = ctors, derivs = derivs, .. } =>
       let head = nominal_name(name, local)
-      let used = concat_map(tyvars_of, concat_map(ctor_types, ctors))
+      let fields = concat_map(ctor_types, ctors)
+      let used =
+        append(concat_map(tyvars_of, fields), concat_map(rowvars_of, fields))
       let required = filter(\(param) -> string_member(param, used), params)
-      concat_map(\(d) -> derived_instance(head, params, required, d), derivs)
+      concat_map(
+          \(d) -> derived_instance(head, params, required, d),
+          derive_classes(derivs),
+        )
     _ => []
+
+-- Identifiable is the identity bundle. An explicit member and the bundle
+-- must produce just one dictionary for the class.
+fn derive_classes(derivs : List(Deriving)) : List(Deriving) =
+  foldr(add_class, [], concat_map(expand_derive, derivs))
+
+fn add_class(d : Deriving, rest : List(Deriving)) : List(Deriving) =
+  Cons(d, filter(\(other) -> not(other.name == d.name), rest))
+
+fn expand_derive(d : Deriving) : List(Deriving) =
+  if d.name == "Identifiable" then
+    map(\(n) -> { d | name = n }, ["Eq", "Ord", "Hash", "Show"])
+  else
+    [d]
+
+fn traversal_class(cls : String) : Bool = cls == "Plate" || cls == "Traverse"
+
+fn field_class(cls : String) : Bool =
+  string_member(cls, [
+      "Eq",
+      "Ord",
+      "Show",
+      "Hash",
+      "Serialize",
+      "ToJson",
+      "FromJson",
+      "Arbitrary",
+    ])
+
+-- Register recursive headers first, then check the dictionary calls that
+-- generated methods would make on their fields. A well-formed instance head
+-- alone says nothing about a concrete field's ability to implement Eq.
+fn derive_issues(
+  items : List(Item),
+  local : List(CtorInfo),
+  scope : List(EnvEntry),
+  dependencies : List(ModuleSource)
+) : List(String) ! {Fresh} =
+  let imported = concat_map(\(m) -> filter(public_class, m.items), dependencies)
+  let evidence = append(imported, scope_items(scope))
+  concat_map(\(i) -> data_issues(i, local, evidence), item_data(items))
+
+fn public_class(item : Item) : Bool =
+  match item of
+    IClass { vis = Some(_), .. } => true
+    _ => false
+
+fn declares_class(cls : String, item : Item) : Bool =
+  match item of
+    IClass { name = n, .. } => cls == n
+    _ => false
+
+fn data_issues(
+  i : Item,
+  local : List(CtorInfo),
+  evidence : List(Item)
+) : List(String) ! {Fresh} =
+  match i of
+    IData { name = name, ctors = cs, derivs = ds, .. } =>
+      concat_map(
+          \(d) -> class_issues(d.name, name, cs, local, evidence),
+          derive_classes(ds),
+        )
+    _ => []
+
+fn class_issues(
+  cls : String,
+  name : String,
+  cs : List(Ctor),
+  local : List(CtorInfo),
+  evidence : List(Item)
+) : List(String) ! {Fresh} =
+  if not(any(\(i) -> declares_class(cls, i), evidence)) then
+    ["unknown class in deriving: {cls}"]
+  elif traversal_class(cls) then
+    []
+  elif not(field_class(cls)) then
+    ["unsupported deriving {cls} for {name}"]
+  else
+    concat_map(\(c) -> check_derived_ctor(cls, c.name, local, evidence), cs)
+
+fn check_derived_ctor(
+  cls : String,
+  name : String,
+  local : List(CtorInfo),
+  evidence : List(Item)
+) : List(String) ! {Fresh} =
+  match ctor_get(name, local) of
+    None => ["missing constructor {name} for derived {cls}"]
+    Some(info) =>
+      match ctor_refusal(info) of
+        Some((_, msg)) => ["cannot derive {cls} for {name}: {msg}"]
+        None =>
+          let scheme = ctor_scheme(info)
+          let assumptions = map(
+              \(b) -> Goal { cls = cls, arg = VVar(bound_name(b)) },
+              scheme.tyvars,
+            )
+          match scheme.body of
+            VThunk(CFun(fields, _)) =>
+              concat_map(
+                  \(ty) -> field_issues(cls, name, ty, assumptions, evidence),
+                  fields,
+                )
+            _ => []
+
+fn field_issues(
+  cls : String,
+  name : String,
+  ty : VTy,
+  assumptions : List(Goal),
+  evidence : List(Item)
+) : List(String) ! {Fresh} =
+  handle (solve_goal(evidence, assumptions, Goal { cls = cls, arg = ty }, [])) with
+    never tc_abort(err) =>
+      ["cannot derive {cls} for {name}: {show_vty(ty)}: {show(err)}"]
+    return _ => []
 
 fn ctor_types(ctor : Ctor) : List(Ty) =
   match ctor.shape of
@@ -5243,8 +5365,8 @@ fn derived_instance(
   required : List(String),
   d : Deriving
 ) : List(Item) =
-  let structural = string_member(d.name, ["Plate", "Traverse"])
-  if (structural || string_member(d.name, ["Eq", "Ord", "Show", "Serialize"])) then
+  let structural = traversal_class(d.name)
+  if structural || field_class(d.name) then
     let context = map(
         \(p) -> Constraint { cls = d.name, ty = TyVar(p), span = d.span },
         if structural then [] else required,
@@ -5261,6 +5383,22 @@ fn derived_instance(
       ]
   else
     []
+
+-- Raw instance heads still have source-local type names. Only their
+-- resolved headers may participate in dictionary search across modules.
+fn scope_header(item : Item) : Bool =
+  match item of
+    IData { .. } | IEffect { .. } | IClass { .. } | ICanonical { .. } => true
+    _ => false
+
+fn with_instances(
+  env : List(EnvEntry),
+  evidence : List(Item)
+) : List(EnvEntry) =
+  match env of
+    [] => [BScope(evidence)]
+    BScope(items) :: rest => Cons(BScope(append(evidence, items)), rest)
+    entry :: rest => Cons(entry, with_instances(rest, evidence))
 
 fn unique_instances(items : List(Item), seen : List(String)) : List(Item) =
   match items of
@@ -5323,7 +5461,21 @@ fn library_pass(
               )
             Some(
                 Cons(
-                    library_audit(m, decls, solutions, context.ctors, errors),
+                    library_audit(
+                        m,
+                        decls,
+                        solutions,
+                        context.ctors,
+                        append(
+                            errors,
+                            derive_issues(
+                                m.items,
+                                context.local,
+                                context.scope,
+                                dependencies,
+                              ),
+                          ),
+                      ),
                     done,
                   ),
               )
@@ -5415,8 +5567,8 @@ fn prepare_module(
       m.items,
       rows,
       Cons(
-          BScope(append(m.items, scope_items(base))),
-          Cons(BTypes(names), ctor_env(local, outer)),
+          BScope(append(filter(scope_header, m.items), scope_items(base))),
+          class_methods(m.items, Cons(BTypes(names), ctor_env(local, outer))),
         ),
     )
   ModuleContext {
@@ -5505,8 +5657,10 @@ fn infer_program(
       [],
     )
   let initial = with_failure(primitive_env(types, []))
+  let standard = concat_map(module_instances, deps.library)
+  let builtin = concat_map(\(i) -> instance_items([], i), item_data(prelude))
   let initial_scope = Cons(
-      BScope(prelude),
+      BScope(append(standard, append(builtin, prelude))),
       class_methods(prelude, ctor_env(wired, op_env(prelude, [], initial))),
     )
   -- The prelude and its implicit imports depend on one another. Seed
@@ -5532,14 +5686,17 @@ fn infer_program(
   let entry = ModuleSource { path = deps.entry, items = items }
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
+  let own = concat_map(\(i) -> imported_instance([], i), items)
+  let imported = concat_map(module_instances, deps.modules)
+  let project_env = with_instances(base, append(own, imported))
   let headers =
-    concat_map(\(m) -> source_headers(m, modules, wired, base), files)
+    concat_map(\(m) -> source_headers(m, modules, wired, project_env), files)
   let project =
     Project {
       files = files,
       modules = modules,
       wired = wired,
-      base = base,
+      base = project_env,
       exports = append(headers, exports),
       entry = deps.entry
     }
@@ -5770,7 +5927,12 @@ fn source_item(item : Item) : Bool =
   match item of
     IDecl {
       ..
-    } | IEffect { .. } | IData { .. } | IImport { reexport = false, .. } =>
+    } | IEffect {
+      ..
+    } | IEffAlias {
+      vis = None,
+      ..
+    } | IData { .. } | IImport { reexport = false, .. } =>
       true
     _ => false
 
@@ -5797,7 +5959,7 @@ fn import_errors(
           public
         else
           append(
-              concat_map(public_nominal, concat_map(\(m) -> m.items, source)),
+              map(fst, concat_map(\(m) -> exported_types(m, done), source)),
               map(\(e) -> e.name, filter(\(e) -> e.path == key, exports)),
             )
       map(
@@ -5858,7 +6020,13 @@ fn resolve_file(
       m.items,
     )
   let duplicate = set_size(set_from_list(map(fst, own))) < length(own)
-  let issues = append(errors, file_issues(m.items, missing, duplicate))
+  let issues = append(
+      errors,
+      append(
+          file_issues(m.items, missing, duplicate),
+          derive_issues(m.items, context.local, context.scope, project.modules),
+        ),
+    )
   let scope = Names { own = own, opened = opened, available = globals }
   let env = indexed_globals(context.scope)
   let members = map(

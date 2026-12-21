@@ -34,9 +34,10 @@ tree containing `prelude.pr` and `std/`. The default is `../prism/lib`.
 
 The frontend resolves lexical bindings, lowers helpers and pipes, and infers
 mutually recursive functions across modules. It prints the entry module's
-schemes with implicit row tails. It checks `Lexer.pr`, but library coverage is
-partial. The library pass publishes supported declarations and can skip
-others. The separate comparison workbench still accepts Rust-prepared inputs.
+schemes with implicit row tails. It resolves derived instances against the
+defining module's types and checks field constraints for data classes.
+Use `coverage` to see skipped bodies, including handwritten instance methods.
+The separate comparison workbench still accepts Rust-prepared inputs.
 
 `target/prism-in-prism --primitives` lists the built-in names and value
 signatures declared in `src/Primitives.pr`. The frontend parses these itself.
