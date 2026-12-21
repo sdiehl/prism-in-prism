@@ -1,10 +1,11 @@
+import Stage0 (compiler_version)
 import Lexer (tokenize)
 import Syntax.Parse (parse_program_tokens)
 import Syntax.Source (..)
 import Syntax.Codec (..)
 import Syntax.Ast (Item)
 
-fn parse(text : String) : Result(List(Item), String) =
+pub fn parse_source_items(text : String) : Result(List(Item), String) =
   match tokenize(text) of
     Err(message) => Err(message)
     Ok(tokens) =>
@@ -13,7 +14,7 @@ fn parse(text : String) : Result(List(Item), String) =
         Ok(items) => Ok(items)
 
 pub fn surface(text : String) : Result(String, String) =
-  match parse(text) of
+  match parse_source_items(text) of
     Err(message) => Err(message)
     Ok(items) =>
       let source = SourceFile { text = text, digest = blake3(text) }
@@ -21,7 +22,7 @@ pub fn surface(text : String) : Result(String, String) =
           encode_surface(
               SurfaceDoc {
                 schema = surface_schema(),
-                compiler = "0.32.0",
+                compiler = compiler_version,
                 source = source,
                 items = items
               },

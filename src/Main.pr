@@ -1,16 +1,25 @@
-import Parser (surface)
+import Parser (surface, parse_source_items)
+import Infer (infer_closed)
 
 fn report_failure(message : String) =
   eprintln(message)
   exit(1)
 
+fn infer_source(text : String) =
+  match parse_source_items(text) of
+    Err(message) => Err(message)
+    Ok(items) => infer_closed(items)
+
+fn process_file(path : String, action : (String) -> Result(String, String)) =
+  if file_exists(path) then
+    match action(read_file(path)) of
+      Ok(output) => println(output)
+      Err(message) => report_failure("{path}: {message}")
+  else
+    report_failure("{path}: file not found")
+
 fn main() =
   match args() of
-    [path] =>
-      if file_exists(path) then
-        match surface(read_file(path)) of
-          Ok(doc) => println(doc)
-          Err(code) => report_failure("{path}: {code}")
-      else
-        report_failure("{path}: file not found")
-    _ => report_failure("usage: prism-in-prism FILE.pr")
+    [path] => process_file(path, surface)
+    [command, path] if command == "infer" => process_file(path, infer_source)
+    _ => report_failure("usage: prism-in-prism [infer] FILE.pr")

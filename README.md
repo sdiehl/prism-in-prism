@@ -1,31 +1,34 @@
 # prism-in-prism
 
-The Prism compiler written in Prism. The first executable reads one Prism source
-file and emits its surface syntax as JSON. It uses the Prism standard library
-for lexing, layout, parsing and encoding. Rust remains the production
-compiler and test reference.
-
-`Solve.pr` and `Infer.pr` come from Prism 0.32.0's `packages/tc`. The
-checker still consumes Rust-prepared declarations and resolved syntax.
-The source CLI runs only the lexer and parser.
+A Prism compiler written in Prism. Rust builds the executable and serves as
+the reference for differential tests.
 
 ## Build
 
-Use Prism 0.32.0, its native toolchain and just. The build looks for the
-compiler in `PRISM`, then `target/prism-0.32.0`, then `prism` on PATH.
+Check out Prism's `v0.34.0` branch at `../prism`. With just and the native
+toolchain installed, run
 
 ```sh
 just build
 target/prism-in-prism tests/positive/double.pr
+target/prism-in-prism infer tests/positive/ask.pr
 ```
 
-The executable needs only the source file. A syntax error prints its code and
-zero-based byte offset to stderr and exits with status 1.
+The build compiles the sibling checkout in release mode. Its version remains
+0.33.0 until the release bump. Set `PRISM` to an explicit compiler binary to
+skip that build. The compiler version in surface JSON comes from stage zero.
+We compile the entry file directly while package builds fail to read back
+the inferred callback row of `Solve.run_tc`.
+
+The default command prints surface JSON. Syntax errors report a code and
+zero-based byte offset. Experimental `infer` reads closed functions and local
+effects from source. It prints solver schemes, including implicit row tails.
+It cannot yet check imports or the entire compiler. The separate checker
+workbench still accepts Rust-prepared inputs.
 
 ## Compare
 
-Run `just test` for solver laws, inference tests and Python 3 comparisons.
-The comparisons run the executable in an empty
-directory with an empty search path, then invoke the Rust reference separately.
-They compare the complete JSON values for the fixture and the compiler's own
-source, plus the first diagnostic code and offset for two invalid files.
+`just test` runs Prism tests and Python 3 comparisons. The executable runs
+in an empty directory with an empty search path. The harness invokes Rust
+separately to compare surface trees for the compiler sources, syntax errors,
+first-order types and effects, and a type error.
