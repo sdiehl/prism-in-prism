@@ -35,6 +35,10 @@ others. The separate comparison workbench still accepts Rust-prepared inputs.
 
 ## Compare
 
+CI runs `just test` against the latest stable GitHub release of
+`sdiehl/prism`. It verifies the compiler checksum and version and reads
+the library sources from the same tag.
+
 `just test` runs Prism tests and Python 3 comparisons. The executable runs
 in an empty directory with an empty search path. The harness invokes Rust
 separately to compare surface trees, syntax errors, first-order types and

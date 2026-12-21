@@ -9,10 +9,14 @@ stage0:
         just --justfile "{{checkout}}/justfile" build-release
     fi
     stamp=$("{{compiler}}" --version)
-    case "$stamp" in
-        "prism 0.33.0"|"prism 0.34.0") ;;
-        *) echo "Expected the v0.34 development toolchain, got $stamp" >&2; exit 1 ;;
-    esac
+    if [[ ! "$stamp" =~ ^prism[[:space:]][0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Invalid Prism version: $stamp" >&2
+        exit 1
+    fi
+    if [[ -n "${PRISM_VERSION:-}" && "$stamp" != "prism $PRISM_VERSION" ]]; then
+        echo "Expected prism $PRISM_VERSION, got $stamp" >&2
+        exit 1
+    fi
     printf 'pub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
     echo "Stage 0: {{compiler}} ($stamp)"
 
