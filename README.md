@@ -1,7 +1,12 @@
-# prism-in-prism
+<p align="center">
+  <img src="assets/prism-in-prism.png" alt="prism-in-prism" width="180" height="180">
+</p>
 
-A Prism compiler written in Prism. Rust builds the executable and serves as
-the reference for differential tests.
+<h1 align="center">prism-in-prism</h1>
+
+<p align="center">A Prism compiler written in Prism.</p>
+
+Rust builds the executable and serves as the reference for differential tests.
 
 ## Build
 
