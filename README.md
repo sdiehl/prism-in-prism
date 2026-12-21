@@ -38,6 +38,10 @@ schemes with implicit row tails. It checks `Lexer.pr`, but library coverage is
 partial. The library pass publishes supported declarations and can skip
 others. The separate comparison workbench still accepts Rust-prepared inputs.
 
+`target/prism-in-prism --primitives` lists the built-in names and value
+signatures declared in `src/Primitives.pr`. The frontend parses these itself.
+The checker installs `fail` separately as an effect operation.
+
 ## Inference coverage
 
 ```sh
@@ -62,5 +66,5 @@ the library sources from the same tag.
 
 `just test` runs Prism tests and Python 3 comparisons. The executable runs
 in an empty directory with an empty search path. The harness invokes Rust
-separately to compare surface trees, syntax errors, first-order types and
-effects, and rejection of invalid projects.
+separately to compare the primitive interface, surface trees, syntax
+errors, first-order types and effects, and rejection of invalid projects.

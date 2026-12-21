@@ -21,10 +21,7 @@ import Data.List (..)
 import Data.Name (Binder, fresh_binder, bound_name, name_id)
 import Data.String (str_join, starts_with, to_lower)
 import Syntax.Ast (..)
-import Syntax.Lex (lex_raw)
-import Syntax.Cursor (cursor_of, cursor_at_end)
-import Syntax.Parse.Type (parse_type)
-import Syntax.Parse.Support (PTook, depth_budget)
+import Primitives (primitive_signatures, primitive_types, primitive_names)
 import Syntax.Codec (decode_resolved, decode_surface, decode_tc_input, codec_error_message)
 import Syntax.Resolved (ResolvedDoc, RFunction, rnode_count)
 import Syntax.Source (Span)
@@ -5491,24 +5488,6 @@ pub fn infer_sources(
     Ok(types) =>
       run_fresh(\() -> infer_program(items, deps, prelude, types, coverage))
 
-fn primitive_signatures() : List((String, Json)) =
-  [
-      ("str_len", JStr("(String) -> Int")),
-      ("str_eq", JStr("(String, String) -> Bool")),
-      ("char_at", JStr("(String, Int) -> Int")),
-      ("parse_float", JStr("(String) -> Float")),
-      ("show_int", JStr("(Int) -> String")),
-      ("show_float", JStr("(Float) -> String")),
-      ("byte_at", JStr("(String, Int) -> Int")),
-      ("byte_len", JStr("(String) -> Int")),
-      ("array_new", JStr("forall a. (Int, a) -> Array(a)")),
-      ("array_get", JStr("forall a. (Array(a), Int) -> a")),
-      ("array_set", JStr("forall a. (Array(a), Int, a) -> Array(a)")),
-      ("buf_empty", JStr("() -> Buf")),
-      ("buf_push", JStr("(Buf, Int) -> Buf")),
-      ("string_of_buf", JStr("(Buf) -> String")),
-    ]
-
 fn infer_program(
   items : List(Item),
   deps : Sources,
@@ -5867,7 +5846,7 @@ fn resolve_file(
   let opened =
     append(values, map(canonical_import, imports_of(m.items, project.exports)))
   let known = append(
-      ["Array", "Buf", "Fail"],
+      primitive_names(),
       append(
           map(fst, context.names),
           nominal_names(scope_items(context.scope)),
@@ -6043,25 +6022,13 @@ fn publish_solution(
     (name, Ok(info)) => publish(name, info, env)
     _ => env
 
--- Read the compiler's declared primitive interfaces with the Prism parser.
--- No inferred bindings or checked expression types enter this environment.
-fn primitive_types(entries : List((String, Json))) : Result(List((String, Ty)), String) =
+fn packet_signatures(entries : List((String, Json))) : Result(List((String, String)), String) =
   match entries of
     [] => Ok([])
     (name, JStr(text)) :: rest =>
-      let failure = Err("invalid primitive signature for {name}")
-      match lex_raw(text) of
-        Err(_) => failure
-        Ok(raw) =>
-          match (parse_type(cursor_of(raw.tokens, byte_len(text)), depth_budget())) of
-            PTook(ty, c) =>
-              if cursor_at_end(c) then
-                match primitive_types(rest) of
-                  Err(e) => Err(e)
-                  Ok(entries) => Ok(Cons((name, ty), entries))
-              else
-                failure
-            _ => failure
+      match packet_signatures(rest) of
+        Err(msg) => Err(msg)
+        Ok(xs) => Ok(Cons((name, text), xs))
     _ => Err("invalid primitive interface")
 
 fn primitive_env(
@@ -6335,7 +6302,11 @@ fn check_module(
   world : Json,
   owner : String
 ) =
-  match primitive_types(entries) of
+  let parsed =
+    match packet_signatures(entries) of
+      Err(msg) => Err(msg)
+      Ok(signatures) => primitive_types(signatures)
+  match parsed of
     Ok(types) =>
       check_target(
           modules,

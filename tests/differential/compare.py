@@ -1,5 +1,6 @@
 """Keep the reference compiler outside the executable's runtime environment."""
 
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -43,15 +44,42 @@ if run().returncode != 1 or run("missing.pr").returncode != 1:
     sys.exit("expected failure for missing argument or file")
 
 
+def compare_primitives(path):
+    with tempfile.TemporaryDirectory() as folder:
+        index = Path(folder) / "prism.json"
+        subprocess.run([sys.argv[1], "index", path, "-o", index], check=True)
+        builtins = json.loads(index.read_text())["builtins"]
+
+    # The public index omits the interpolation helper and two nominal names
+    # used in signatures. The checker installs fail as an effect operation.
+    expected = Counter(["value\t__display\tforall a. (a) -> String",
+                        "name\tArray", "name\tArena.Cell"])
+    for item in builtins:
+        name = item["name"]
+        if name == "fail":
+            assert item["signature"] == "forall a. () -> a"
+        elif item["kind"] == "value":
+            expected[f"value\t{name}\t{item['signature']}"] += 1
+        else:
+            expected[f"name\t{name}"] += 1
+
+    result = run("--primitives")
+    actual = Counter(result.stdout.splitlines())
+    if result.returncode or actual != expected:
+        sys.exit(f"primitive drift: missing {expected - actual}, unexpected {actual - expected}")
+    print(f"primitive interface matches ({len(actual)} entries)")
+
+
 # These first-order fixtures have no callback or explicit row parameter.
 # Rust hides the fresh latent tail that the solver keeps for instantiation.
-def compare_function(path, name):
+def compare_function(path, *names):
     types = subprocess.run([sys.argv[1], "dump", "types", path], text=True,
                            capture_output=True, check=True).stdout
-    expected, = [line for line in types.splitlines() if line.startswith(name + " : ")]
+    expected = sorted(line for line in types.splitlines() if line.partition(" : ")[0] in names)
     result = infer(path)
-    actual = re.sub(r" \| r[0-9]+\}$", "}", result.stdout.rstrip("\n")).removesuffix(" ! {}")
-    if result.returncode or actual != expected:
+    actual = sorted(re.sub(r" \| r[0-9]+\}$", "}", line).removesuffix(" ! {}")
+                    for line in result.stdout.splitlines())
+    if result.returncode or len(expected) != len(names) or actual != expected:
         sys.exit(f"{path}: expected {expected!r}, got {result!r}")
     print(f"{path}: first-order type and effects match")
 
@@ -60,6 +88,9 @@ def infer(path):
     return run("infer", "--lib", Path("../prism/lib").resolve(), path.resolve())
 
 
+calls = Path("fixtures/primitive_calls.pr")
+compare_primitives(calls)
+compare_function(calls, *(item["name"] for item in reference("surface-syntax", calls)["items"]))
 compare_function(fixtures / "positive/double.pr", "double")
 compare_function(fixtures / "positive/ask.pr", "read")
 compare_function(Path("src/Lexer.pr"), "tokenize")
@@ -104,5 +135,8 @@ reject_project("import A (x)\nfn f() = x()", "A.bad: Solve.Mismatch",
 reject_project("fn f(x : Missing) = x", "unknown type or effect Missing")
 reject_project("import A\nfn f(x : A.Secret) = x", "unknown type or effect A.Secret",
                A="type Secret = Secret(Int)")
+
+reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mismatch")
+reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
 
 check_coverage(run, reference)

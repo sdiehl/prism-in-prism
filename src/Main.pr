@@ -2,6 +2,8 @@ import Parser (surface, parse_source_items)
 import Resolve (read_sources)
 import Infer (infer_sources)
 import Coverage (Report)
+import Primitives (primitive_signatures, primitive_names)
+import Data.List (map)
 
 fn report_failure(message : String) =
   eprintln(message)
@@ -42,8 +44,15 @@ fn process_file(path : String, lib : Option(String), coverage : Bool) =
   else
     report_failure("{path}: file not found")
 
+fn print_primitives() =
+  let _types = map(\(name) -> println("name\t{name}"), primitive_names())
+  let _values =
+    map(\(p) -> println("value\t{fst(p)}\t{snd(p)}"), primitive_signatures())
+  ()
+
 fn main() =
   match args() of
+    [flag] if flag == "--primitives" => print_primitives()
     [path] => process_file(path, None, false)
     [command, path] if command == "infer" || command == "coverage" =>
       process_file(path, Some("../prism/lib"), command == "coverage")
