@@ -1,0 +1,383 @@
+import Control.Fresh (Fresh)
+import Data.Name (Binder, fresh_binder, render_binder)
+import Data.String (str_join)
+import Data.List (..)
+import Data.Foldable (elem, length, all)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children, expr_rebuild)
+import Parser (parse_source_items)
+import Path (path, parent, path_str, stem)
+
+pub type ModuleSource = ModuleSource { path: String, items: List(Item) }
+
+pub type Sources = Sources {
+  entry: String,
+  library: List(ModuleSource),
+  modules: List(ModuleSource)
+}
+
+effect Resolution
+  never reject(String) : a
+
+fn imports(items : List(Item)) : List(List(String)) =
+  concat_map(import_path, items)
+
+fn import_path(i : Item) : List(List(String)) =
+  match i of
+    IImport { path = parts, .. } => [parts]
+    _ => []
+
+fn load(
+  parts : List(String),
+  root : String,
+  lib : String,
+  stack : List(String),
+  done : Sources,
+  standard : Bool
+) : Sources ! {FileSystem, Resolution} =
+  let key = str_join(".", parts)
+  if (elem(key, stack)
+      || elem(key, map(\(m) -> m.path, append(done.library, done.modules)))) then
+    done
+  else
+    let rel = str_join("/", parts)
+    let local = "{root}/{rel}.pr"
+    let builtin = standard || not(file_exists(local))
+    let file =
+      if builtin then
+        "{lib}/std/{rel}.pr"
+      else
+        local
+    if not(file_exists(file)) then
+      reject("missing module {key}")
+    else
+      match parse_source_items(read_file(file)) of
+        Err(msg) => reject("{file}: {msg}")
+        Ok(items) =>
+          let deps = foldl(
+              \(acc, child) -> load(child, root, lib, Cons(key, stack), acc, builtin),
+              done,
+              imports(items),
+            )
+          let m = ModuleSource { path = key, items = items }
+          if builtin then
+            { deps | library = Cons(m, deps.library) }
+          else
+            { deps | modules = Cons(m, deps.modules) }
+
+pub fn read_sources(
+  file : String,
+  lib : String,
+  items : List(Item)
+) : Result(Sources, String) ! {FileSystem} =
+  match path(file) of
+    Err(_) => Err("invalid source path")
+    Ok(p) =>
+      let root =
+        match parent(p) of
+          Some(dir) => path_str(dir)
+          None => "."
+      let key =
+        match stem(p) of
+          Some(name) => name
+          None => file
+      let empty = Sources { entry = key, modules = [], library = [] }
+      handle (foldl(
+            \(acc, child) -> load(child, root, lib, [key], acc, false),
+            empty,
+            imports(items),
+          )) with
+        never reject(msg) => Err(msg)
+        return deps =>
+          Ok(
+              Sources {
+                entry = key,
+                modules = reverse(deps.modules),
+                library = reverse(deps.library)
+              },
+            )
+
+-- Type annotations have their own namespace. In particular a term named
+-- like a private type cannot make that type visible across a module.
+fn type_refs(t : Ty) : List(String) =
+  match t of
+    TyCon(n, args) => Cons(n, concat_map(type_refs, args))
+    TyApp(_, args) | TyTuple(args) | TyUnboxedTuple(args) =>
+      concat_map(type_refs, args)
+    TyForall(_, body) | TyUsage(body, _) => type_refs(body)
+    TyFun(args, row, result) =>
+      append(concat_map(type_refs, Cons(result, args)), row_refs(row))
+    TyUnboxedRecord(fs) => concat_map(\(f) -> type_refs(f.ty), fs)
+    TyShape(row) | TyRowLit(row) =>
+      concat_map(\(l) -> concat_map(type_refs, l.args), row.labels)
+    _ => []
+
+fn row_refs(row : Row) : List(String) =
+  concat_map(\(l) -> Cons(l.name, concat_map(type_refs, l.args)), row.labels)
+
+fn optional_refs(t : Option(Ty)) : List(String) =
+  match t of
+    None => []
+    Some(ty) => type_refs(ty)
+
+fn item_refs(i : Item) : List(String) =
+  match i of
+    IDecl { decl = d, .. } =>
+      let effects =
+        match d.eff of
+          None => []
+          Some(row) => row_refs(row)
+      append(
+          optional_refs(d.ret),
+          append(effects, concat_map(\(p) -> optional_refs(p.ty), d.params)),
+        )
+    IData { ctors = cs, .. } => concat_map(ctor_refs, cs)
+    IEffect { ops = ops, .. } =>
+      concat_map(\(op) -> concat_map(type_refs, Cons(op.ret, op.params)), ops)
+    _ => []
+
+fn ctor_refs(c : Ctor) : List(String) =
+  match c.shape of
+    CPositional(ts) => concat_map(type_refs, ts)
+    CRecord(fs) => concat_map(\(f) -> type_refs(f.ty), fs)
+
+pub fn unknown_types(items : List(Item), known : List(String)) : List(String) =
+  filter(\(n) -> not(elem(n, known)), concat_map(item_refs, items))
+
+type Local = Term
+
+pub type Names = Names {
+  own: List((String, String)),
+  opened: List((String, String)),
+  available: List(String)
+}
+
+type Scope = Scope { locals: List(Binder(Local)), globals: Names }
+
+-- A scope stores branded identities. Only the adapter to the surface
+-- checker renders them. The resulting names are never parsed for identity.
+fn bindings(names : List(String)) : List(Binder(Local)) ! {Fresh, Resolution} =
+  match names of
+    [] => []
+    n :: rest =>
+      if elem(n, rest) && not(n == "_") then
+        reject("duplicate binder {n}")
+      else
+        Cons(fresh_binder(n), bindings(rest))
+
+fn extend(s : Scope, bs : List(Binder(Local))) : Scope =
+  { s | locals = append(bs, s.locals) }
+
+fn lookup(n : String, bs : List(Binder(Local))) : Option(Binder(Local)) =
+  match bs of
+    [] => None
+    b :: rest =>
+      if b.hint == n then
+        Some(b)
+      else
+        lookup(n, rest)
+
+fn reference(n : String, s : Scope) : String ! {Resolution} =
+  match lookup(n, s.locals) of
+    Some(b) => render_binder(b)
+    None =>
+      match filter(\(p) -> fst(p) == n, s.globals.own) of
+        (_, key) :: _ => key
+        [] =>
+          match filter(\(p) -> fst(p) == n, s.globals.opened) of
+            [] =>
+              if elem(n, s.globals.available) then
+                n
+              else
+                reject("unbound name {n}")
+            (_, key) :: rest =>
+              if all(\(p) -> snd(p) == key, rest) then
+                key
+              else
+                reject("ambiguous name {n}")
+
+fn params(
+  ps : List(Param),
+  body : Sp(Expr),
+  s : Scope
+) : (List(Param), Sp(Expr)) ! {Fresh, Resolution} =
+  let bs = bindings(map(\(p) -> p.name, ps))
+  (map(rename_param, zip(ps, bs)), resolve_expr(body, extend(s, bs)))
+
+fn rename_param(pair : (Param, Binder(Local))) : Param ! {Resolution} =
+  let (p, b) = pair
+  match (p.pat, p.dflt) of
+    (None, None) => Param { ..p, name = render_binder(b) }
+    _ => reject("unsupported pattern or default parameter")
+
+fn pat_names(p : Sp(Pat)) : List(String) ! {Resolution} =
+  match p.node of
+    PVar(n) => [n]
+    PCtor(_, ps) | PTuple(ps) => concat_map(pat_names, ps)
+    PRecord(_, fs, _) => concat_map(\(f) -> pat_names(f.pat), fs)
+    POr([]) => reject("empty or-pattern")
+    POr(first :: rest) =>
+      let names = pat_names(first)
+      if all(\(ns) -> same_names(names, ns), map(pat_names, rest)) then
+        names
+      else
+        reject("or-pattern binders disagree")
+    _ => []
+
+fn same_names(names : List(String), ns : List(String)) : Bool =
+  length(names) == length(ns) && all(\(n) -> elem(n, ns), names)
+
+fn resolve_pat(p : Sp(Pat), s : Scope) : Sp(Pat) ! {Resolution} =
+  let node =
+    match p.node of
+      PVar(n) => PVar(reference(n, s))
+      PCtor(c, ps) => PCtor(reference(c, s), map(\(x) -> resolve_pat(x, s), ps))
+      PTuple(ps) => PTuple(map(\(x) -> resolve_pat(x, s), ps))
+      POr(ps) => POr(map(\(x) -> resolve_pat(x, s), ps))
+      PRecord(c, fs, open) =>
+        PRecord(
+            reference(c, s),
+            map(\(f) -> PatField { ..f, pat = resolve_pat(f.pat, s) }, fs),
+            open,
+          )
+      other => other
+  { p | node = node }
+
+fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Resolution} =
+  let s = extend(outer, bindings(pat_names(a.pat)))
+  let guard =
+    match a.guard of
+      None => None
+      Some(g) => Some(resolve_expr(g, s))
+  Arm {
+    pat = resolve_pat(a.pat, s),
+    guard = guard,
+    body = resolve_expr(a.body, s)
+  }
+
+fn resolve_handler(
+  a : HandlerArm,
+  s : Scope
+) : HandlerArm ! {Fresh, Resolution} =
+  match a of
+    HReturn(n, x) =>
+      let b = fresh_binder(n)
+      HReturn(render_binder(b), resolve_expr(x, extend(s, [b])))
+    HOp(op, ns, k, x) =>
+      let bs = bindings(ns)
+      let continuation = fresh_binder(k)
+      HOp(
+          reference(op, s),
+          map(render_binder, bs),
+          render_binder(continuation),
+          resolve_expr(x, extend(s, Cons(continuation, bs))),
+        )
+    HOnce(op, ns, x) =>
+      let bs = bindings(ns)
+      HOnce(
+          reference(op, s),
+          map(render_binder, bs),
+          resolve_expr(x, extend(s, bs)),
+        )
+    HNever(op, ns, x) =>
+      let bs = bindings(ns)
+      HNever(
+          reference(op, s),
+          map(render_binder, bs),
+          resolve_expr(x, extend(s, bs)),
+        )
+    HVal(op, x) => HVal(reference(op, s), resolve_expr(x, s))
+    HFinally(x) => HFinally(resolve_expr(x, s))
+
+fn catch_arm(a : CatchArm, s : Scope) : CatchArm ! {Fresh, Resolution} =
+  let bs = bindings(a.binders)
+  CatchArm {
+    ..a,
+    binders = map(render_binder, bs),
+    body = resolve_expr(a.body, extend(s, bs))
+  }
+
+fn qualifiers(
+  qs : List(Qual),
+  s : Scope
+) : (List(Qual), Scope) ! {Fresh, Resolution} =
+  match qs of
+    [] => ([], s)
+    QGuard(g) :: rest =>
+      let cond = resolve_expr(g, s)
+      let (tail, inner) = qualifiers(rest, s)
+      (Cons(QGuard(cond), tail), inner)
+    QBind(n, x) :: rest =>
+      let rhs = resolve_expr(x, s)
+      let b = fresh_binder(n)
+      let (tail, inner) = qualifiers(rest, extend(s, [b]))
+      (Cons(QBind(render_binder(b), rhs), tail), inner)
+
+fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Resolution} =
+  let node =
+    match e.node of
+      EVar(n) => EVar(reference(n, s))
+      ELet(n, x, y) | EVarDecl(n, x, y) =>
+        let rhs = resolve_expr(x, s)
+        let b = fresh_binder(n)
+        let body = resolve_expr(y, extend(s, [b]))
+        match e.node of
+          ELet(_, _, _) => ELet(render_binder(b), rhs, body)
+          _ => EVarDecl(render_binder(b), rhs, body)
+      ERecord(n, fs) =>
+        ERecord(
+            reference(n, s),
+            map(
+                \(f) -> NamedExpr { ..f, value = resolve_expr(f.value, s) },
+                fs,
+              ),
+          )
+      EAssign(n, x) => EAssign(reference(n, s), resolve_expr(x, s))
+      ELam(ps, x) =>
+        let (names, body) = params(ps, x, s)
+        ELam(names, body)
+      EMatch(x, arms) =>
+        EMatch(resolve_expr(x, s), map(\(a) -> resolve_arm(a, s), arms))
+      EHandle(x, arms, flag) =>
+        EHandle(
+            resolve_expr(x, s),
+            map(\(a) -> resolve_handler(a, s), arms),
+            flag,
+          )
+      ENamedHandle(n, x, arms) =>
+        let b = fresh_binder(n)
+        ENamedHandle(
+            render_binder(b),
+            resolve_expr(x, extend(s, [b])),
+            map(\(a) -> resolve_handler(a, s), arms),
+          )
+      ETryCatch(x, arms) =>
+        ETryCatch(resolve_expr(x, s), map(\(a) -> catch_arm(a, s), arms))
+      EFor(n, x, qs, body) | EComp(body, n, x, qs) =>
+        let seq = resolve_expr(x, s)
+        let b = fresh_binder(n)
+        let (resolved, scope) = qualifiers(qs, extend(s, [b]))
+        let result = resolve_expr(body, scope)
+        match e.node of
+          EFor(_, _, _, _) => EFor(render_binder(b), seq, resolved, result)
+          _ => EComp(result, render_binder(b), seq, resolved)
+      _ =>
+        expr_rebuild(e, map(\(x) -> resolve_expr(x, s), expr_children(e))).node
+  { e | node = node }
+
+pub fn resolve_decls(
+  ds : List((Decl, Bool)),
+  globals : Names
+) : Result(List((Decl, Bool)), String) ! {Fresh} =
+  let s = Scope { locals = [], globals = globals }
+  handle map(\(pair) -> resolve_decl(pair, s), ds) with
+    never reject(msg) => Err(msg)
+    return resolved => Ok(resolved)
+
+fn resolve_decl(
+  pair : (Decl, Bool),
+  s : Scope
+) : (Decl, Bool) ! {Resolution, Fresh} =
+  let (d, k) = pair
+  let (ps, body) = params(d.params, d.body, s)
+  (Decl { ..d, name = reference(d.name, s), params = ps, body = body }, k)

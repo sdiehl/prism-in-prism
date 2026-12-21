@@ -43,28 +43,62 @@ if run().returncode != 1 or run("missing.pr").returncode != 1:
 
 # These first-order fixtures have no callback or explicit row parameter.
 # Rust hides the fresh latent tail that the solver keeps for instantiation.
-def compare_function(file, name):
-    path = fixtures / "positive" / file
-    types = subprocess.check_output([sys.argv[1], "dump", "types", path], text=True)
+def compare_function(path, name):
+    types = subprocess.run([sys.argv[1], "dump", "types", path], text=True,
+                           capture_output=True, check=True).stdout
     expected, = [line for line in types.splitlines() if line.startswith(name + " : ")]
-    result = run("infer", path.resolve())
+    result = infer(path)
     actual = re.sub(r" \| r[0-9]+\}$", "}", result.stdout.rstrip("\n")).removesuffix(" ! {}")
     if result.returncode or actual != expected:
         sys.exit(f"{path}: expected {expected!r}, got {result!r}")
     print(f"{path}: first-order type and effects match")
 
 
-compare_function("double.pr", "double")
-compare_function("ask.pr", "read")
+def infer(path):
+    return run("infer", "--lib", Path("../prism/lib").resolve(), path.resolve())
+
+
+compare_function(fixtures / "positive/double.pr", "double")
+compare_function(fixtures / "positive/ask.pr", "read")
+compare_function(Path("src/Lexer.pr"), "tokenize")
+modules = Path("fixtures/modules")
+for file, name in [("Entry", "demo"), ("Pipe", "piped"), ("Where", "nested"),
+                   ("Handle", "handled"), ("Use", "unwrap"), ("Cycle", "parity"),
+                   ("Capture", "capture"), ("Request", "request")]:
+    compare_function(modules / f"{file}.pr", name)
 
 bad = fixtures / "negative/type_error.pr.in"
 oracle = subprocess.run([sys.argv[1], "check", bad], text=True, capture_output=True)
-result = run("infer", bad.resolve())
+result = infer(bad)
 if (not oracle.returncode or "E1022" not in oracle.stderr or result.returncode != 1
         or result.stdout or "wrong: Solve.Mismatch" not in result.stderr):
     sys.exit(f"{bad}: expected a type mismatch, got {result!r}")
 print(f"{bad.name}: type rejection matches")
 
-result = run("infer", Path("src/Main.pr").resolve())
-if result.returncode != 1 or result.stdout or "expected closed functions" not in result.stderr:
-    sys.exit("inference silently accepted imports")
+
+def reject_project(root, error, **deps):
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "Entry.pr"
+        path.write_text(root + "\n")
+        for name, text in deps.items():
+            (path.parent / f"{name}.pr").write_text(text + "\n")
+        result = infer(path)
+        oracle = subprocess.run([sys.argv[1], "check", path], text=True, capture_output=True)
+        if (not oracle.returncode or result.returncode != 1 or result.stdout
+                or error not in result.stderr):
+            sys.exit(f"{root}: expected {error!r}, got {result!r}, Rust {oracle!r}")
+        print(f"{error}: rejection matches")
+
+
+reject_project("fn f() =\n  let x = x\n  x", "unbound name x")
+reject_project("fn f(x, x) = x", "duplicate binder x")
+reject_project("import Absent\nfn f() = 0", "missing module Absent")
+reject_project("import A (hidden)\nfn f() = 0", "no public export A.hidden",
+               A="fn hidden() = 1")
+reject_project("import A (x)\nimport B (x)\nfn f() = x()", "ambiguous name x",
+               A="pub fn x() = 1", B="pub fn x() = 2")
+reject_project("import A (x)\nfn f() = x()", "A.bad: Solve.Mismatch",
+               A="pub fn x() = 1\nfn bad() : Bool = 0")
+reject_project("fn f(x : Missing) = x", "unknown type or effect Missing")
+reject_project("import A\nfn f(x : A.Secret) = x", "unknown type or effect A.Secret",
+               A="type Secret = Secret(Int)")

@@ -4,6 +4,8 @@
 -- their declaration, resolved-tree, and rich surface views, checks the supported
 -- declarations with `Solve`, and exports its own quantified type trees.
 
+import Desugar (desugar_decl, lower_helpers)
+import Resolve (ModuleSource, Sources, Names, resolve_decls, unknown_types)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Control.Writer (Writer, run_writer, tell, tells)
 import Control.Solve (Solve)
@@ -13,7 +15,7 @@ import Data.Graph (graph_scc, graph_from_edges)
 import Syntax.Walk (expr_children)
 import Data.Char (is_upper)
 import Test (expect_equal)
-import Data.Foldable (length, elem)
+import Data.Foldable (length, elem, all)
 import Data.List (..)
 import Data.Name (Binder, fresh_binder, bound_name, name_id)
 import Data.String (str_join, starts_with, to_lower)
@@ -319,21 +321,6 @@ fn ctor_named_refusal(
         ctor_refusal(info)
       else
         ctor_named_refusal(name, rest)
-
--- Lower trailing helpers in lexical order. The helper values keep their
--- original positions so the use comparison can distinguish repeated names.
-fn lower_helpers(d : Decl) : Decl =
-  match d.wheres of
-    [] => d
-    bindings =>
-      let at = d.body.span.lo
-      let anchor = Span { lo = at, hi = at }
-      let body = foldl(
-          \(rest, binding) -> Sp { node = ELet(binding.name, binding.value, rest), span = anchor, synth = true },
-          d.body,
-          reverse(bindings),
-        )
-      Decl { ..d, body = body, wheres = [] }
 
 -- A variable in a Row slot denotes a row tail. Resolve it before
 -- collecting signature binders so it can never become a value variable.
@@ -4655,12 +4642,32 @@ fn infer_component(
   env : List(EnvEntry),
   ctors : List(CtorInfo)
 ) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
-  let seeds = map(\(p) -> seed_decl(fst(p), snd(p), env), group)
-  -- Each component runs in a fresh solver. Only its recursive bindings
-  -- and their lexical extensions can refer to this solver's metavariables.
-  let scope = append(map(seed_binding, seeds), Cons(BClosed, env))
-  let checked = map(\(seed) -> (seed, check_seed(seed, scope, ctors)), seeds)
-  map(\(p) -> (fst(p).decl.name, finish_decl(fst(p), snd(p), env)), checked)
+  infer_group(
+      map(
+          \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = env, ctors = ctors, display = None },
+          group,
+        ),
+    )
+
+fn infer_group(inputs : List(SourceDecl)) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
+  let seeds = map(\(d) -> seed_decl(d.decl, d.constant, d.scope), inputs)
+  let recursive = map(seed_binding, seeds)
+  let pairs = zip(seeds, inputs)
+  let checked = map(
+      \(p) -> check_seed(fst(p), append(recursive, Cons(BClosed, snd(p).scope)), snd(p).ctors),
+      pairs,
+    )
+  map(
+      \(p) -> finish_input(fst(fst(p)), snd(fst(p)).scope, snd(p)),
+      zip(pairs, checked),
+    )
+
+fn finish_input(
+  seed : Seed,
+  env : List(EnvEntry),
+  evidence : List(Evidence)
+) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
+  (seed.decl.name, finish_decl(seed, evidence, env))
 
 fn can_check(p : (Decl, Bool), rows : List(String)) : Bool =
   let d = fst(p)
@@ -4881,8 +4888,6 @@ type Interfaces = Interfaces {
   world: Json
 }
 
-type ModuleSource = ModuleSource { path: String, items: List(Item) }
-
 type ExportKind
   = ValueExport
   | ConstructorExport(CtorInfo)
@@ -5004,32 +5009,40 @@ fn opened_types(
     _ => []
 
 fn open_export(item : Item, export : Export) : List((String, Export)) =
+  let selector =
+    match export.kind of
+      MethodExport(cls) => cls
+      _ => export.name
+  map(
+      \(n) -> (n, export),
+      import_spellings(item, export.path, export.name, selector),
+    )
+
+fn import_spellings(
+  item : Item,
+  owner : String,
+  name : String,
+  selector : String
+) : List(String) =
   match item of
     IImport {
-      path = path,
-      mod_alias = qualifier_opt,
+      path = parts,
+      mod_alias = nickname,
       names = names,
       glob = glob,
       ..
     } =>
-      if str_join(".", path) == export.path then
+      if str_join(".", parts) == owner then
         let qualifier =
-          match (qualifier_opt, last(path)) of
+          match (nickname, last(parts)) of
             (Some(a), _) => a
             (_, Some(q)) => q
-            _ => export.path
-        let name = export.name
-        let qualified = ("{qualifier}.{name}", export)
-        let selector =
-          match export.kind of
-            MethodExport(cls) => cls
-            _ => name
-        let opened = opens_name(names, glob, selector)
-        let absolute = ("{export.path}.{name}", export)
-        if opened then
-          [(name, export), qualified, absolute]
+            _ => owner
+        let qualified = ["{qualifier}.{name}", "{owner}.{name}"]
+        if opens_name(names, glob, selector) then
+          Cons(name, qualified)
         else
-          [qualified, absolute]
+          qualified
       else
         []
     _ => []
@@ -5277,52 +5290,84 @@ fn infer_modules(
   match modules of
     [] => exports
     m :: rest =>
-      let names = module_names(m, dependencies)
-      let rows = row_kind_data_names(m.items)
-      let local = ctor_infos(
-          m.items,
-          FieldScope {
-            rows = rows,
-            annotations = annotation_scope(m.items),
-            declarations = item_data(append(m.items, scope_items(base)))
-          },
-          names,
-        )
-      let (values, imported) = imported_scope(m.items, exports)
-      let outer = append(prelude_values(base), append(values, base))
-      let scope = op_env(
-          m.items,
-          rows,
-          Cons(
-              BScope(append(m.items, scope_items(base))),
-              Cons(BTypes(names), ctor_env(local, outer)),
-            ),
-        )
-      let checked = support_env(
-          item_decls(m.items),
-          append(local, append(imported, wired)),
-          scope,
-        )
-      let methods =
-        concat_map(\(item) -> method_exports(m.path, names, item), m.items)
-      let exposed = concat_map(public_value, m.items)
-      let published = filter(
-          \(e) -> string_member(e.name, exposed),
-          exported_entries(m.path, checked),
-        )
+      let context = prepare_module(m, dependencies, wired, base, exports)
+      let checked =
+        support_env(item_decls(m.items), context.ctors, context.scope)
       infer_modules(
           rest,
           wired,
           base,
-          append(
-              exported_ctors(m, local),
-              append(
-                  exported_operations(m, scope),
-                  append(methods, append(published, exports)),
-                ),
-            ),
+          publish_module(m, context, checked, exports),
           Cons(m, dependencies),
         )
+
+type ModuleContext = ModuleContext {
+  scope: List(EnvEntry),
+  ctors: List(CtorInfo),
+  local: List(CtorInfo),
+  names: List((String, VTy))
+}
+
+fn prepare_module(
+  m : ModuleSource,
+  dependencies : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry),
+  exports : List(Export)
+) : ModuleContext ! {Fresh} =
+  let names =
+    if m.path == "" then
+      imported_names(m.items, dependencies)
+    else
+      module_names(m, dependencies)
+  let rows = row_kind_data_names(m.items)
+  let local = ctor_infos(
+      m.items,
+      FieldScope {
+        rows = rows,
+        annotations = annotation_scope(m.items),
+        declarations = item_data(append(m.items, scope_items(base)))
+      },
+      names,
+    )
+  let (values, imported) = imported_scope(m.items, exports)
+  let outer = append(prelude_values(base), append(values, base))
+  let scope = op_env(
+      m.items,
+      rows,
+      Cons(
+          BScope(append(m.items, scope_items(base))),
+          Cons(BTypes(names), ctor_env(local, outer)),
+        ),
+    )
+  ModuleContext {
+    scope = scope,
+    ctors = append(local, append(imported, wired)),
+    local = local,
+    names = names
+  }
+
+fn publish_module(
+  m : ModuleSource,
+  context : ModuleContext,
+  checked : List(EnvEntry),
+  exports : List(Export)
+) : List(Export) ! {Fresh} =
+  let names = context.names
+  let methods =
+    concat_map(\(item) -> method_exports(m.path, names, item), m.items)
+  let exposed = concat_map(public_value, m.items)
+  let published = filter(
+      \(e) -> string_member(e.name, exposed),
+      exported_entries(m.path, checked),
+    )
+  append(
+      exported_ctors(m, context.local),
+      append(
+          exported_operations(m, context.scope),
+          append(methods, append(published, exports)),
+        ),
+    )
 
 -- | Check closed signature fixtures from syntax alone. A rejected source
 -- has no Rust checker artifacts and cannot use the normal comparison path.
@@ -5352,44 +5397,288 @@ fn probe_decls(
         Err(other) => "unexpected refusal in {d.name}: {show(other)}"
         Ok(info) => probe_decls(rest, publish(d.name, info, env))
 
--- | Infer closed source directly from the parser. The comparison worker
--- can skip unsupported declarations. Here every declaration must succeed.
-pub fn infer_closed(items : List(Item)) : Result(String, String) =
-  run_fresh(\() -> infer_items(items))
+-- The native frontend supplies syntax and declared primitive types only.
+pub fn infer_sources(
+  items : List(Item),
+  deps : Sources,
+  prelude : List(Item)
+) : Result(String, String) =
+  match primitive_types(primitive_signatures()) of
+    Err(msg) => Err(msg)
+    Ok(types) => run_fresh(\() -> infer_program(items, deps, prelude, types))
 
-fn infer_items(items : List(Item)) : Result(String, String) ! {Fresh} =
-  let decls = item_decls(items)
-  let rows = row_kind_data_names(items)
-  let names = set_from_list(map(\(p) -> fst(p).name, decls))
-  if (length(decls) == 0
-      || length(decls) + length(filter(is_effect, items)) < length(items)) then
-    Err("expected closed functions and local effects")
-  elif set_size(names) < length(decls) then
+fn primitive_signatures() : List((String, Json)) =
+  [
+      ("str_len", JStr("(String) -> Int")),
+      ("str_eq", JStr("(String, String) -> Bool")),
+      ("char_at", JStr("(String, Int) -> Int")),
+      ("parse_float", JStr("(String) -> Float")),
+      ("show_int", JStr("(Int) -> String")),
+      ("show_float", JStr("(Float) -> String")),
+      ("byte_at", JStr("(String, Int) -> Int")),
+      ("byte_len", JStr("(String) -> Int")),
+      ("array_new", JStr("forall a. (Int, a) -> Array(a)")),
+      ("array_get", JStr("forall a. (Array(a), Int) -> a")),
+      ("array_set", JStr("forall a. (Array(a), Int, a) -> Array(a)")),
+      ("buf_empty", JStr("() -> Buf")),
+      ("buf_push", JStr("(Buf, Int) -> Buf")),
+      ("string_of_buf", JStr("(Buf) -> String")),
+    ]
+
+fn infer_program(
+  items : List(Item),
+  deps : Sources,
+  prelude : List(Item),
+  types : List((String, Ty))
+) : Result(String, String) ! {Fresh} =
+  let wired = ctor_infos(
+      prelude,
+      FieldScope {
+        annotations = annotation_scope(prelude),
+        rows = [],
+        declarations = item_data(prelude)
+      },
+      [],
+    )
+  let initial = with_failure(primitive_env(types, []))
+  let base = Cons(
+      BScope(prelude),
+      class_methods(prelude, ctor_env(wired, op_env(prelude, [], initial))),
+    )
+  let exports = infer_modules(deps.library, wired, base, [], [])
+  let entry = ModuleSource { path = deps.entry, items = items }
+  let files = append(deps.modules, [entry])
+  let modules = append(deps.library, files)
+  let headers =
+    concat_map(\(m) -> source_headers(m, modules, wired, base), files)
+  let project =
+    Project {
+      files = files,
+      modules = modules,
+      wired = wired,
+      base = base,
+      exports = append(headers, exports),
+      entry = deps.entry
+    }
+  match resolve_files(files, project, []) of
+    Err(msg) => Err(msg)
+    Ok(inputs) =>
+      let decls = map(\(p) -> (p.decl, p.constant), inputs)
+      let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
+      check_project(components(decls), index, [], [])
+
+type Project = Project {
+  files: List(ModuleSource),
+  modules: List(ModuleSource),
+  wired: List(CtorInfo),
+  base: List(EnvEntry),
+  exports: List(Export),
+  entry: String
+}
+
+-- Headers for data and operations do not depend on inferred function
+-- bodies. Value imports are bound to declarations before solving any SCC.
+fn source_headers(
+  m : ModuleSource,
+  modules : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry)
+) : List(Export) ! {Fresh} =
+  let ctx = prepare_module(m, modules, wired, base, [])
+  append(exported_ctors(m, ctx.local), exported_operations(m, ctx.scope))
+
+type SourceDecl = SourceDecl {
+  decl: Decl,
+  constant: Bool,
+  scope: List(EnvEntry),
+  ctors: List(CtorInfo),
+  display: Option(String)
+}
+
+fn resolve_files(
+  files : List(ModuleSource),
+  project : Project,
+  acc : List(SourceDecl)
+) : Result(List(SourceDecl), String) ! {Fresh} =
+  match files of
+    [] => Ok(acc)
+    m :: rest =>
+      let target = m.path == project.entry
+      let context = prepare_module(
+          if target then { m | path = "" } else m,
+          project.modules,
+          project.wired,
+          project.base,
+          project.exports,
+        )
+      match resolve_file(m, context, project) of
+        Err(msg) => Err("{m.path}: {msg}")
+        Ok(ds) => resolve_files(rest, project, append(acc, ds))
+
+fn check_project(
+  groups : List(List((Decl, Bool))),
+  index : Map(String, SourceDecl),
+  solved : List(EnvEntry),
+  lines : List(String)
+) : Result(String, String) ! {Fresh} =
+  match groups of
+    [] => Ok(str_join("\n", reverse(lines)))
+    group :: rest =>
+      let inputs =
+        concat_map(\(p) -> source_input(fst(p).name, index, solved), group)
+      if length(inputs) < length(group) then
+        Err("missing declaration context")
+      else
+        match run_tc(\() -> infer_group(inputs)) of
+          Err(err) =>
+            let names = str_join(", ", map(\(input) -> input.decl.name, inputs))
+            Err("{names}: {show(err)}")
+          Ok(done) =>
+            let next =
+              foldl(\(acc, p) -> publish(fst(p), snd(p), acc), solved, done)
+            match report_group(zip(inputs, done), lines) of
+              Err(msg) => Err(msg)
+              Ok(output) => check_project(rest, index, next, output)
+
+fn source_input(
+  name : String,
+  index : Map(String, SourceDecl),
+  solved : List(EnvEntry)
+) : List(SourceDecl) =
+  match map_lookup(name, index) of
+    None => []
+    Some(d) => [SourceDecl { ..d, scope = append(solved, d.scope) }]
+
+fn report_group(
+  pairs : List((SourceDecl, (String, Inferred))),
+  lines : List(String)
+) : Result(List(String), String) =
+  match pairs of
+    [] => Ok(lines)
+    (d, (key, info)) :: rest =>
+      match (info.predicates, d.display) of
+        ([], Some(name)) =>
+          report_group(rest, "{name} : {show_scheme(info.scheme)}" :: lines)
+        ([], None) => report_group(rest, lines)
+        _ => Err("unsupported constraints in {key}")
+
+fn source_item(item : Item) : Bool =
+  match item of
+    IDecl {
+      ..
+    } | IEffect { .. } | IData { .. } | IImport { reexport = false, .. } =>
+      true
+    _ => false
+
+fn visible_names(i : Item) : List(String) =
+  append(
+      public_value(i),
+      append(public_nominal(i), append(public_operations(i), public_ctors(i))),
+    )
+
+fn import_errors(
+  i : Item,
+  done : List(ModuleSource),
+  exports : List(Export),
+  files : List(ModuleSource)
+) : List(String) =
+  match i of
+    IImport { path = parts, names = Some(selected), .. } =>
+      let key = str_join(".", parts)
+      let source = filter(\(m) -> m.path == key, done)
+      let public =
+        concat_map(visible_names, concat_map(\(m) -> m.items, source))
+      let available =
+        if elem(key, map(\(m) -> m.path, files)) then
+          public
+        else
+          append(
+              concat_map(public_nominal, concat_map(\(m) -> m.items, source)),
+              map(\(e) -> e.name, filter(\(e) -> e.path == key, exports)),
+            )
+      map(
+          \(n) -> if elem(n, public) then "unsupported import {key}.{n}" else "no public export {key}.{n}",
+          filter(\(n) -> not(elem(n, available)), selected),
+        )
+    _ => []
+
+fn canonical_import(pair : (String, Export)) : (String, String) =
+  let (name, e) = pair
+  (name, "{e.path}.{e.name}")
+
+fn local_symbols(i : Item, owner : String) : List((String, String)) =
+  match i of
+    IEffect { ops = ops, .. } => map(\(o) -> (o.name, o.name), ops)
+    IData { ctors = cs, .. } => map(\(c) -> (c.name, c.name), cs)
+    IDecl { decl = d, .. } => [(d.name, "{owner}.{d.name}")]
+    _ => []
+
+fn project_imports(
+  i : Item,
+  files : List(ModuleSource)
+) : List((String, String)) =
+  match i of
+    IImport { path = parts, .. } =>
+      let key = str_join(".", parts)
+      let selected = filter(\(m) -> m.path == key, files)
+      let names =
+        concat_map(public_value, concat_map(\(m) -> m.items, selected))
+      concat_map(
+          \(n) -> map(\(nickname) -> (nickname, "{key}.{n}"), import_spellings(i, key, n, n)),
+          names,
+        )
+    _ => []
+
+fn resolve_file(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project
+) : Result(List(SourceDecl), String) ! {Fresh} =
+  let decls = item_decls(m.items)
+  let rows = row_kind_data_names(m.items)
+  let own = concat_map(\(i) -> local_symbols(i, m.path), m.items)
+  let globals = map(fst, concat_map(global_pair, context.scope))
+  let values = concat_map(\(i) -> project_imports(i, project.files), m.items)
+  let opened =
+    append(values, map(canonical_import, imports_of(m.items, project.exports)))
+  let known = append(
+      ["Array", "Buf", "Fail"],
+      append(
+          map(fst, context.names),
+          nominal_names(scope_items(context.scope)),
+        ),
+    )
+  let missing = unknown_types(m.items, known)
+  let errors = concat_map(
+      \(i) -> import_errors(i, project.modules, project.exports, project.files),
+      m.items,
+    )
+  if not(is_nil(errors)) then
+    Err(str_join(", ", errors))
+  elif not(is_nil(missing)) then
+    let names = str_join(", ", missing)
+    Err("unknown type or effect {names}")
+  elif not(all(source_item, m.items)) then
+    Err("unsupported module item")
+  elif set_size(set_from_list(map(fst, own))) < length(own) then
     Err("duplicate declaration")
   else
     match filter(\(p) -> not(can_check(p, rows)), decls) of
       (d, _) :: _ => Err("unsupported declaration {d.name}")
       [] =>
-        let env = op_env(items, rows, [BScope(items)])
-        render_closed(solve_decls(decls, env, [], rows), [])
-
-fn is_effect(item : Item) : Bool =
-  match item of
-    IEffect { .. } => true
-    _ => false
-
-fn render_closed(
-  entries : List((String, Result(Inferred, TcError))),
-  lines : List(String)
-) : Result(String, String) =
-  match entries of
-    [] => Ok(str_join("\n", reverse(lines)))
-    (name, Err(e)) :: _ => Err("{name}: {show(e)}")
-    (name, Ok(info)) :: rest =>
-      match info.predicates of
-        [] =>
-          render_closed(rest, "{name} : {show_scheme(info.scheme)}" :: lines)
-        _ => Err("unsupported constraints in {name}")
+        match (resolve_decls(
+              decls,
+              Names { own = own, opened = opened, available = globals },
+            )) of
+          Err(msg) => Err(msg)
+          Ok(resolved) =>
+            let env = indexed_globals(context.scope)
+            Ok(
+                map(
+                    \(p) -> SourceDecl { decl = desugar_decl(fst(snd(p))), constant = snd(snd(p)), scope = env, ctors = context.ctors, display = if m.path == project.entry then Some(fst(fst(p)).name) else None },
+                    zip(decls, resolved),
+                  ),
+              )
 
 fn check_artifacts(
   tc_input_text : String,

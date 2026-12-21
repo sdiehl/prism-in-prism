@@ -1,25 +1,44 @@
 import Parser (surface, parse_source_items)
-import Infer (infer_closed)
+import Resolve (read_sources)
+import Infer (infer_sources)
 
 fn report_failure(message : String) =
   eprintln(message)
   exit(1)
 
-fn infer_source(text : String) =
+fn infer_source(file : String, lib : String, text : String) =
   match parse_source_items(text) of
     Err(message) => Err(message)
-    Ok(items) => infer_closed(items)
+    Ok(items) =>
+      match read_sources(file, lib, items) of
+        Err(message) => Err(message)
+        Ok(deps) =>
+          let prelude = "{lib}/prelude.pr"
+          if not(file_exists(prelude)) then
+            Err("missing {prelude}, specify --lib DIR")
+          else
+            match parse_source_items(read_file(prelude)) of
+              Err(msg) => Err("{prelude}: {msg}")
+              Ok(base) => infer_sources(items, deps, base)
 
-fn process_file(path : String, action : (String) -> Result(String, String)) =
+fn process_file(path : String, lib : Option(String)) =
   if file_exists(path) then
-    match action(read_file(path)) of
-      Ok(output) => println(output)
+    let text = read_file(path)
+    let output =
+      match lib of
+        None => surface(text)
+        Some(root) => infer_source(path, root, text)
+    match output of
+      Ok(doc) => println(doc)
       Err(message) => report_failure("{path}: {message}")
   else
     report_failure("{path}: file not found")
 
 fn main() =
   match args() of
-    [path] => process_file(path, surface)
-    [command, path] if command == "infer" => process_file(path, infer_source)
-    _ => report_failure("usage: prism-in-prism [infer] FILE.pr")
+    [path] => process_file(path, None)
+    [command, path] if command == "infer" =>
+      process_file(path, Some("../prism/lib"))
+    [command, flag, lib, path] if command == "infer" && flag == "--lib" =>
+      process_file(path, Some(lib))
+    _ => report_failure("usage: prism-in-prism [infer [--lib DIR]] FILE.pr")

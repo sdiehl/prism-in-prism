@@ -11,7 +11,7 @@ toolchain installed, run
 ```sh
 just build
 target/prism-in-prism tests/positive/double.pr
-target/prism-in-prism infer tests/positive/ask.pr
+target/prism-in-prism infer src/Lexer.pr
 ```
 
 The build compiles the sibling checkout in release mode. Its version remains
@@ -21,14 +21,21 @@ We compile the entry file directly while package builds fail to read back
 the inferred callback row of `Solve.run_tc`.
 
 The default command prints surface JSON. Syntax errors report a code and
-zero-based byte offset. Experimental `infer` reads closed functions and local
-effects from source. It prints solver schemes, including implicit row tails.
-It cannot yet check imports or the entire compiler. The separate checker
-workbench still accepts Rust-prepared inputs.
+zero-based byte offset.
+
+`infer` reads the entry file and its imports from source. Local module paths
+start beside the entry file. Pass `infer --lib DIR FILE` to select a library
+tree containing `prelude.pr` and `std/`. The default is `../prism/lib`.
+
+The frontend resolves lexical bindings, lowers helpers and pipes, and infers
+mutually recursive functions across modules. It prints the entry module's
+schemes with implicit row tails. It checks `Lexer.pr`, but library coverage is
+partial. The library pass publishes supported declarations and can skip
+others. The separate comparison workbench still accepts Rust-prepared inputs.
 
 ## Compare
 
 `just test` runs Prism tests and Python 3 comparisons. The executable runs
 in an empty directory with an empty search path. The harness invokes Rust
-separately to compare surface trees for the compiler sources, syntax errors,
-first-order types and effects, and a type error.
+separately to compare surface trees, syntax errors, first-order types and
+effects, and rejection of invalid projects.

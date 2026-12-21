@@ -1,0 +1,30 @@
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Syntax.Walk (expr_children, expr_rebuild)
+import Data.List (reverse, foldl, map)
+
+fn lower_expr(e : Sp(Expr)) : Sp(Expr) =
+  let tree = expr_rebuild(e, map(lower_expr, expr_children(e)))
+  match tree.node of
+    EPipe(value, callee) =>
+      Sp { node = ECall(callee, [value]), span = e.span, synth = true }
+    _ => tree
+
+pub fn desugar_decl(d : Decl) : Decl =
+  let lowered = lower_helpers(d)
+  { lowered | body = lower_expr(lowered.body) }
+
+-- Lower trailing helpers in lexical order. The helper values keep their
+-- original positions so the use comparison can distinguish repeated names.
+pub fn lower_helpers(d : Decl) : Decl =
+  match d.wheres of
+    [] => d
+    bindings =>
+      let at = d.body.span.lo
+      let anchor = Span { lo = at, hi = at }
+      let body = foldl(
+          \(rest, binding) -> Sp { node = ELet(binding.name, binding.value, rest), span = anchor, synth = true },
+          d.body,
+          reverse(bindings),
+        )
+      Decl { ..d, body = body, wheres = [] }
