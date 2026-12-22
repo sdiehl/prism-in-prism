@@ -30,6 +30,10 @@ test: build
     "{{compiler}}" test --fail-if-no-tests
     python3 tests/differential/compare.py "{{compiler}}"
 
+# Check compiler sources, including the generated stage-zero version.
+lint: stage0
+    "{{compiler}}" lint src
+
 # Compare the built frontend with the Rust library from the same checkout.
 schemes:
     python3 tests/differential/structured.py "{{compiler}}"

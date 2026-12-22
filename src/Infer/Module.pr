@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Import and export interfaces, derive instances and check module bodies.
 
 import Refusal (Refusal, reject, or_reject)

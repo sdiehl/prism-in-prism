@@ -28,6 +28,7 @@ Set `PRISM` to an installed compiler to skip building stage 0.
 ## Test and bootstrap
 
 ```sh
+just lint        # Check compiler sources
 just test        # Unit and differential tests
 just schemes     # Compare inferred types with Rust
 just core-test   # Compare native outputs

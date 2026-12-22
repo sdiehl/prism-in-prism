@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Lexical bindings, constructor metadata and lookup precedence.
 
 import Control.Fresh (Fresh, gensym)

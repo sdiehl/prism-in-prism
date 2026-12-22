@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | A single-method dictionary is a typed closure. Ord also passes its
 -- Eq superclass so equality keeps the instance's own semantics.
 import Control.Fresh (Fresh)

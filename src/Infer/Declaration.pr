@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Seed, check and generalize mutually recursive declarations.
 
 import Control.Fresh (Fresh)

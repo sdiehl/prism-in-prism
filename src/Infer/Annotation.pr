@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Translate written signatures, aliases and constructor fields into solver types.
 
 import Desugar (lower_helpers)

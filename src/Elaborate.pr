@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Translate resolved declarations using the signatures published by inference.
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh)

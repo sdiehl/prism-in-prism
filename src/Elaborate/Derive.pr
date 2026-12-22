@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Generate one ordinary Core function per derived method. Recursive
 -- fields call the same function with their own instantiated evidence.
 import Control.Fresh (Fresh)

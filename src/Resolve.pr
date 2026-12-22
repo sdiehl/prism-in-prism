@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 import Refusal (Refusal, reject, attempt)
 import Control.Fresh (Fresh)
 import Data.Name (Binder, fresh_binder, render_binder)

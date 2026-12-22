@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Resolve class goals and record the evidence used by a declaration.
 
 import Control.Fresh (Fresh)

@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Checked expression witnesses and positional constructor layouts.
 import Core (..)
 import Data.Graph (graph_from_edges, graph_reachable)

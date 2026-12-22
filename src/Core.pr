@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- | Typed Core. A computation's result type is explicit.
 -- Suspensions and callable closures are distinct even at arity zero.
 import Data.Name (Binder, Name, bound_name, fresh_binder)

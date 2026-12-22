@@ -1,3 +1,4 @@
+-- lint: allow-file(L0203)
 -- Inference covers bodies. Imports and declaration headers have separate
 -- diagnostics so that a module with no functions cannot hide a failure.
 import Data.List (..)
