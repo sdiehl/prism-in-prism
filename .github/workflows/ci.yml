@@ -19,37 +19,21 @@ jobs:
           path: prism-in-prism
           persist-credentials: false
 
-      - name: Download the latest stable Prism release
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag=$(gh api repos/sdiehl/prism/releases/latest --jq .tag_name)
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "Using sdiehl/prism $tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "PRISM_VERSION=${tag#v}" >> "$GITHUB_ENV"
-          cd "$RUNNER_TEMP"
-          archive="prism-${tag#v}-x86_64-unknown-linux-gnu.tar.gz"
-          gh release download "$tag" --repo sdiehl/prism -p "$archive" -p "$archive.sha256"
-          sha256sum --check "$archive.sha256"
-          tar -xzf "$archive"
-          echo "PRISM=$RUNNER_TEMP/${archive%.tar.gz}/prism" >> "$GITHUB_ENV"
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14 # v1.0.0
+        id: prism
 
-      - name: Fetch matching library sources and LLVM setup
+      - name: Select the installed compiler
+        run: |
+          echo "PRISM=${{ steps.prism.outputs.path }}" >> "$GITHUB_ENV"
+          echo "PRISM_VERSION=${{ steps.prism.outputs.version }}" >> "$GITHUB_ENV"
+
+      - name: Fetch matching library sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: sdiehl/prism
-          ref: refs/tags/${{ steps.release.outputs.tag }}
+          ref: refs/tags/v${{ steps.prism.outputs.version }}
           path: prism
           persist-credentials: false
-
-      - name: Install native toolchain
-        run: |
-          bash prism/.github/actions/setup-llvm/apt.sh
-          sudo apt-get install -y clang-22 lld-22
-          echo "PRISM_CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
 
       - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
 
