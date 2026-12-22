@@ -4,70 +4,53 @@
 
 <h1 align="center">prism-in-prism</h1>
 
-<p align="center">A Prism compiler written in Prism.</p>
-
-Rust builds the executable and serves as the reference for differential tests.
+A [Prism](https://github.com/sdiehl/prism) compiler written in Prism.
+The frontend parses, resolves and typechecks its own source. It cannot yet
+compile itself to a native executable.
 
 ## Build
 
-Check out Prism's `v0.34.0` branch at `../prism`. With just and the native
-toolchain installed, run
+Check out [Prism](https://github.com/sdiehl/prism) alongside this repository
+at `../prism`. With `just` and Prism's native build tools installed, run
+these commands from the root of `prism-in-prism`.
 
 ```sh
 just build
-target/prism-in-prism tests/positive/double.pr
-target/prism-in-prism infer src/Lexer.pr
+just test
 ```
 
-The build compiles the sibling checkout in release mode. Its version remains
-0.33.0 until the release bump. Set `PRISM` to an explicit compiler binary to
-skip that build. The compiler version in surface JSON comes from stage zero.
-We compile the entry file directly while package builds fail to read back
-the inferred callback row of `Solve.run_tc`.
+By default, both commands build the Rust compiler from `../prism`. To use
+an installed compiler, set `export PRISM="$(command -v prism)"` first.
+Tests also require Python 3.
 
-The default command prints surface JSON. Syntax errors report a code and
-zero-based byte offset.
-
-`infer` reads the entry file and its imports from source. Local module paths
-start beside the entry file. Pass `infer --lib DIR FILE` to select a library
-tree containing `prelude.pr` and `std/`. The default is `../prism/lib`.
-
-The frontend resolves lexical bindings, lowers helpers and pipes, and infers
-mutually recursive functions across modules. It prints the entry module's
-schemes with implicit row tails. It resolves derived instances against the
-defining module's types and checks field constraints for data classes.
-Handwritten methods are checked against the class signature with the
-instance context in scope.
-The separate comparison workbench still accepts Rust-prepared inputs.
-
-`target/prism-in-prism --primitives` lists the built-in names and value
-signatures declared in `src/Primitives.pr`. The frontend parses these itself.
-The checker installs `fail` separately as an effect operation.
-
-## Inference coverage
+## Usage
 
 ```sh
-target/prism-in-prism coverage src/Main.pr > target/coverage.tsv
+# Print the syntax tree as JSON
+target/prism-in-prism tests/positive/double.pr
+
+# Infer types and effects for the entry module
+target/prism-in-prism infer src/Lexer.pr
+
+# List built-in names and signatures
+target/prism-in-prism --primitives
+
+# Check the compiler and its dependencies
+target/prism-in-prism coverage src/Main.pr > target/main.tsv
+target/prism-in-prism coverage src/CoreWire.pr > target/core.tsv
 ```
 
-`coverage` accepts the same `--lib` option as `infer`. It visits the entry
-file, transitive imports and prelude. Each function, constant and instance
-method has a byte offset and a checked, rejected or skipped result. Headers
-are listed separately. The final tables count direct missing bindings,
-reasons and per-module results. A failed dependency can affect many callers.
+Both `infer` and `coverage` read the standard library from `../prism/lib`.
+Pass `--lib DIR` before the filename to use another library tree.
+`coverage` exits with status 1 if any body is skipped or rejected, or
+if a module has errors.
 
-The command exits 1 on any rejection, skip or module error. A load or parse
-failure stops the run before a complete inventory is available. Run it on
-`src/CoreWire.pr` too for the Core modules outside Main's import graph.
-CI requires both graphs to pass with every body checked.
+## Bootstrap
 
-## Compare
-
-CI runs `just test` against the latest stable GitHub release of
-`sdiehl/prism`. It verifies the compiler checksum and version and reads
-the library sources from the same tag.
-
-`just test` runs Prism tests and Python 3 comparisons. The executable runs
-in an empty directory with an empty search path. The harness invokes Rust
-separately to compare the primitive interface, surface trees, syntax
-errors, first-order types and effects, and rejection of invalid projects.
+- **Stage 0** is the Rust compiler. It builds stage 1 and serves as the
+  reference for tests.
+- **Stage 1** is the compiler in this repository. It can typecheck itself.
+  The next step is to emit Typed Core for the Rust backend.
+- **Stage 2** will be a native compiler built by stage 1 from the same source.
+- **Stage 3** will repeat the build with stage 2. The goal is byte-for-byte
+  identical stage 2 and stage 3 binaries on the same target.
