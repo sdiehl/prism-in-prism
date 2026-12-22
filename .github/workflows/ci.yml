@@ -37,6 +37,10 @@ jobs:
 
       - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
 
+      - name: Check source formatting
+        working-directory: prism-in-prism
+        run: just fmt-check
+
       - name: Lint compiler sources
         working-directory: prism-in-prism
         run: just lint

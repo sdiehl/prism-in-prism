@@ -30,6 +30,9 @@ test: build
     "{{compiler}}" test --fail-if-no-tests
     python3 tests/differential/compare.py "{{compiler}}"
 
+fmt-check: stage0
+    "{{compiler}}" fmt --check src
+
 # Check compiler sources, including the generated stage-zero version.
 lint: stage0
     "{{compiler}}" lint src
