@@ -5,8 +5,8 @@
 <h1 align="center">prism-in-prism</h1>
 
 A [Prism](https://github.com/sdiehl/prism) compiler written in Prism.
-The frontend parses, resolves and typechecks its own source. It cannot yet
-compile itself to a native executable.
+The frontend parses, resolves and typechecks its own source. It emits Typed
+Core for a small subset of Prism. The Rust backend builds native executables.
 
 ## Build
 
@@ -53,12 +53,28 @@ Pass `--lib DIR` before the filename to use another library tree.
 `coverage` exits with status 1 if any body is skipped or rejected, or
 if a module has errors.
 
+## Native compilation
+
+With the development checkout of Prism, run
+
+```sh
+just native fixtures/core/Factorial.pr target/factorial
+target/factorial  # 720
+just core-test
+```
+
+Use `target/prism-in-prism core FILE.pr` to inspect the JSON sent to Rust.
+The subset covers one module of monomorphic functions, direct calls and
+recursion, local bindings, conditionals, integer arithmetic and comparisons,
+and a final integer `println` in `main`. Rust verifies the document before
+optimization, lowering and native linking.
+
 ## Bootstrap
 
 - **Stage 0** is the Rust compiler. It builds stage 1 and serves as the
   reference for tests.
 - **Stage 1** is the compiler in this repository. It can typecheck itself.
-  The next step is to emit Typed Core for the Rust backend.
+  Its Typed Core subset cannot yet compile the frontend itself.
 - **Stage 2** will be a native compiler built by stage 1 from the same source.
 - **Stage 3** will repeat the build with stage 2. The goal is byte-for-byte
   identical stage 2 and stage 3 binaries on the same target.

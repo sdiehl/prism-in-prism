@@ -1,0 +1,214 @@
+-- | Translate resolved declarations using the signatures published by inference.
+-- Specialize unused ambient row tails to empty at this closed module boundary.
+import Control.Fresh (Fresh)
+import Core (..)
+import CoreWire (document)
+import Data.List (..)
+import Data.Foldable (length, all)
+import Infer.Declaration (SourceDecl)
+import Infer.Environment (EnvEntry, lookup_scheme)
+import Refusal (Refusal, reject)
+import Solve (..)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+
+-- Larger integers require the boxed literal construction path.
+let max_immediate : Int = 4611686018427387903
+
+type Header = Header {
+  key: String,
+  name: String,
+  params: List(CoreType),
+  result: CoreType,
+  decl: Decl
+}
+
+type Context = Context {
+  functions: List(Header),
+  locals: List((String, Local))
+}
+
+fn scalar(t : VTy) : CoreType ! {Refusal} =
+  match t of
+    VInt => TInt
+    VUnit => TUnit
+    VBool => TBool
+    _ => reject("Core requires a monomorphic Int, Bool or Unit")
+
+fn header(input : SourceDecl, solved : List(EnvEntry)) : Header ! {Refusal} =
+  let d = input.decl
+  let Some(name) = input.display else reject("Core requires a single module")
+  let Some(scheme) = lookup_scheme(d.name, solved)
+  else
+    reject("missing scheme for {name}")
+  let VThunk(CFun(args, CRet(result, row))) = scheme.body
+  else
+    reject("unsupported function {name}")
+  if (not(is_nil(scheme.tyvars)) || not(length(args) == length(d.params))) then
+    reject("unsupported signature for {name}")
+  match row.labels of
+    [] => ()
+    [label] if name == "main" && label.name == "IO" && is_nil(label.args) => ()
+    _ => reject("unsupported effect in {name}")
+  Header {
+    key = d.name,
+    name = name,
+    params = map(scalar, args),
+    result = scalar(result),
+    decl = d
+  }
+
+fn function_in(fs : List(Header), key : String) : Header ! {Refusal} =
+  match fs of
+    [] => reject("unsupported Core call to {key}")
+    f :: rest =>
+      if f.key == key then
+        f
+      else
+        function_in(rest, key)
+
+fn local_in(xs : List((String, Local)), key : String) : Local ! {Refusal} =
+  match xs of
+    [] => reject("unsupported Core value {key}")
+    (n, x) :: rest =>
+      if n == key then
+        x
+      else
+        local_in(rest, key)
+
+fn comp(ty : CoreType, node : CompNode) = Comp { result = ty, node = node }
+
+fn bind_result(first : Comp, x : Local, rest : Comp) =
+  comp(rest.result, Bind(first, x, rest))
+
+-- Evaluate operands once in source order, then pass values to the node.
+fn operands(
+  args : List(Comp),
+  finish : (List(Value)) -> Comp ! {Refusal}
+) : Comp ! {Fresh, Refusal} =
+  let slots = map(\(arg) -> local("arg", arg.result), args)
+  let body = finish(map(use_local, slots))
+  foldr(
+      \(pair, rest) -> bind_result(fst(pair), snd(pair), rest),
+      body,
+      zip(args, slots),
+    )
+
+fn primitive(symbol : String) : IntOp ! {Refusal} =
+  if symbol == "+" then
+    IntAdd
+  elif symbol == "-" then
+    IntSub
+  elif symbol == "*" then
+    IntMul
+  elif symbol == "==" then
+    IntEq
+  elif symbol == "<" then
+    IntLt
+  else
+    reject("unsupported Core operator {symbol}")
+
+fn binary(op : IntOp, vs : List(Value)) : Comp ! {Refusal} =
+  match vs of
+    [x, y] => comp(op_result(op), IntPrim(op, x, y))
+    _ => reject("invalid binary operands")
+
+fn lower(ctx : Context, e : Sp(Expr), output : Bool) : Comp ! {Fresh, Refusal} =
+  match e.node of
+    EInt(text, SufNone) =>
+      let Some(n) = parse_int(text) else reject("unsupported integer {text}")
+      if n > max_immediate then
+        reject("boxed integer literal at {e.span.lo}")
+      comp(TInt, Return(IntVal(n)))
+    EBool(b) => comp(TBool, Return(BoolVal(b)))
+    EUnit => comp(TUnit, Return(UnitVal))
+    EVar(key) =>
+      let x = local_in(ctx.locals, key)
+      comp(x.ty, Return(use_local(x)))
+    ELet(key, rhs, body) =>
+      let first = lower(ctx, rhs, false)
+      let x = local(key, first.result)
+      let inner = { ctx | locals = Cons((key, x), ctx.locals) }
+      bind_result(first, x, lower(inner, body, output))
+    EBin(symbol, a, b) =>
+      let op = primitive(symbol)
+      let args = [lower(ctx, a, false), lower(ctx, b, false)]
+      if not(all(\(arg) -> arg.result == TInt, args)) then
+        reject("expected integer operands at {e.span.lo}")
+      operands(args, \(vs) -> binary(op, vs))
+    EIf(test, yes, no) =>
+      let first = lower(ctx, test, false)
+      let flag = local("test", TBool)
+      let a = lower(ctx, yes, output)
+      let b = lower(ctx, no, output)
+      bind_result(
+          first,
+          flag,
+          comp(a.result, IfThenElse(use_local(flag), a, b)),
+        )
+    ECall(callee, args) =>
+      let EVar(key) = callee.node else reject("expected a direct Core call")
+      match args of
+        [arg] if output && key == "println" =>
+          let first = lower(ctx, arg, false)
+          if not(first.result == TInt) then
+            reject("Core println expects Int")
+          let x = local("printed", TInt)
+          let done = local("done", TUnit)
+          let print_int = comp(TUnit, PrintInt(use_local(x)))
+          bind_result(
+              first,
+              x,
+              bind_result(print_int, done, comp(TUnit, Newline)),
+            )
+        _ =>
+          let target = function_in(ctx.functions, key)
+          if target.name == "main" then
+            reject("cannot call Core main")
+          let inputs = map(\(arg) -> lower(ctx, arg, false), args)
+          operands(inputs) fn(vs)
+            comp(target.result, Direct(target.name, vs))
+    _ => reject("unsupported Core expression at {e.span.lo}")
+
+fn function_body(
+  fs : List(Header),
+  h : Header
+) : (CoreFn, Span) ! {Fresh, Refusal} =
+  let params =
+    zip_with(\(p, t) -> (p.name, local(p.name, t)), h.decl.params, h.params)
+  let ctx = Context { functions = fs, locals = params }
+  let body = lower(ctx, h.decl.body, h.name == "main")
+  if not(body.result == h.result) then
+    reject("Core result mismatch in {h.name}")
+  (
+      CoreFn { name = h.name, params = map(snd, params), body = body },
+      h.decl.span,
+    )
+
+fn check_item(i : Item) : Unit ! {Refusal} =
+  match i of
+    IDecl { decl = d, declkind = kind, .. } if kind == "fn" =>
+      if (d.is_test
+          || not(d.totality == None)
+          || not(d.fip_word == None)
+          || d.is_replayable
+          || d.is_no_alloc
+          || d.is_bounded_stack
+          || d.is_linear
+          || not(is_nil(d.reqs))
+          || not(is_nil(d.enss))
+          || not(is_nil(d.constraints))) then
+        reject("unsupported declaration {d.name}")
+    _ => reject("Core requires one module of functions")
+
+pub fn elaborate_module(
+  items : List(Item),
+  inputs : List(SourceDecl),
+  solved : List(EnvEntry)
+) : String ! {Fresh, Refusal} =
+  let _checked = map(check_item, items)
+  let fs = map(\(input) -> header(input, solved), inputs)
+  match filter(\(f) -> f.name == "main", fs) of
+    [f] if is_nil(f.params) && f.result == TUnit => ()
+    _ => reject("Core requires main() returning Unit")
+  document(map(\(f) -> function_body(fs, f), fs))

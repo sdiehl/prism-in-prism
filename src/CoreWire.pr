@@ -5,7 +5,9 @@ import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
 import Data.Foldable (length)
 import Data.List (map)
-import Json (Json, JInt, JStr, JBool)
+import Json (Json, JInt, JStr, JBool, JArr, JObj, encode)
+import Syntax.Source (Span)
+import Refusal (Refusal, reject)
 
 fn tag(s : String) = tell(JStr(s))
 
@@ -39,22 +41,27 @@ fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
       tag("Bool")
     TThunk(result) =>
       tag("Thunk")
-      signature(result)
+      signature(result, false)
     TFunction(params, result) =>
       tag("Function")
-      function_sig(params, result)
+      function_sig(params, result, false)
 
-fn signature(result : CoreType) : Unit ! {Writer(Json)} =
+fn signature(result : CoreType, io : Bool) : Unit ! {Writer(Json)} =
   write_type(result)
+  if io then
+    tag("Extend")
+    tag("IO")
+    tell(JInt(0))
   tag("Empty")
 
 fn function_sig(
   params : List(CoreType),
-  result : CoreType
+  result : CoreType,
+  io : Bool
 ) : Unit ! {Writer(Json)} =
   tell(JInt(0))
   vector(write_type, params)
-  signature(result)
+  signature(result, io)
 
 fn write_name(key : Name(LocalSpace)) = tag("local@{name_id(key)}")
 
@@ -86,8 +93,16 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
       tag("Thunk")
       write_comp(body)
 
+-- Only main may print. All direct callees and suspended bodies are pure.
+fn performs_io(c : Comp) : Bool =
+  match c.node of
+    PrintInt(_) | Newline => true
+    Bind(a, _, b) => performs_io(a) || performs_io(b)
+    IfThenElse(_, a, b) => performs_io(a) || performs_io(b)
+    _ => false
+
 fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
-  signature(c.result)
+  signature(c.result, performs_io(c))
   match c.node of
     Return(v) =>
       tag("Return")
@@ -114,9 +129,27 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       write_value(test)
       write_comp(yes)
       write_comp(no)
-    Add(a, b) =>
+    Direct(name, args) =>
+      tag("Call")
+      tag(name)
+      tell(JInt(0))
+      vector(write_value, args)
+    PrintInt(v) =>
+      tag("Io")
+      tag("Print")
+      vector(write_value, [v])
+    Newline =>
+      tag("Io")
+      tag("PrintNl")
+      tell(JInt(0))
+    IntPrim(op, a, b) =>
       tag("Prim")
-      tag("Add")
+      match op of
+        IntAdd => tag("Add")
+        IntSub => tag("Sub")
+        IntMul => tag("Mul")
+        IntEq => tag("Eq")
+        IntLt => tag("Lt")
       write_value(a)
       write_value(b)
 
@@ -124,10 +157,33 @@ fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
   tag(f.name)
   vector(write_local, f.params)
   write_comp(f.body)
-  function_sig(map(\(x) -> x.ty, f.params), f.body.result)
+  function_sig(map(\(x) -> x.ty, f.params), f.body.result, performs_io(f.body))
   tell(JInt(0))
 
 pub fn function_tokens(f : CoreFn) : Result(List(Json), CoreError) =
   match verify_function(f) of
     Err(problem) => Err(problem)
     Ok(_) => Ok(exec_writer(\() -> write_function(f)))
+
+pub fn document(entries : List((CoreFn, Span))) : String ! {Refusal} =
+  let functions = map(fst, entries)
+  let records =
+    map(\(entry) -> record_function(functions, fst(entry), snd(entry)), entries)
+  encode(JObj([
+      ("schema", JStr("prism.typed-core/1")),
+      ("functions", JArr(records)),
+    ]))
+
+fn record_function(
+  fs : List(CoreFn),
+  f : CoreFn,
+  span : Span
+) : Json ! {Refusal} =
+  match verify_in(fs, f) of
+    Err(_) => reject("invalid Core in {f.name}")
+    Ok(_) =>
+      let tokens = exec_writer(\() -> write_function(f))
+      JObj([
+          ("span", JArr([JInt(span.lo), JInt(span.hi)])),
+          ("tokens", JArr(tokens)),
+        ])

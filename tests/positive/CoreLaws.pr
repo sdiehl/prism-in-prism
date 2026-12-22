@@ -54,7 +54,7 @@ test fn a_thunk_is_not_a_nullary_function() =
 
 fn double_fn() : Comp ! {Fresh} =
   let x = local("x", TInt)
-  let add = int_result(Add(use_local(x), use_local(x)))
+  let add = int_result(IntPrim(IntAdd, use_local(x), use_local(x)))
   Comp { result = TFunction([TInt], TInt), node = Lam([x], add) }
 
 test fn closure_checks_argument_types_and_arity() =

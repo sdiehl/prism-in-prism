@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from accounting import check_coverage
+from core import check_frontend
 
 binary = Path("target/prism-in-prism").resolve()
 
@@ -131,6 +132,7 @@ def reject_project(root, error, **deps):
 
 
 reject_project("fn f() =\n  let x = x\n  x", "unbound name x")
+reject_project("fn plus(x : Int, y : Int) = x + y", "class method clash plus")
 reject_project("fn f(x, x) = x", "duplicate binder x")
 reject_project("import Absent\nfn f() = 0", "missing module Absent")
 reject_project("import A (hidden)\nfn f() = 0", "no public export A.hidden",
@@ -179,3 +181,4 @@ reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mism
 reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
 
 check_coverage(run, reference)
+check_frontend()

@@ -1,4 +1,4 @@
--- | Pure, monomorphic Core. A computation's result type is explicit.
+-- | Monomorphic Core. A computation's result type is explicit.
 -- Suspensions and callable closures are distinct even at arity zero.
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
@@ -30,6 +30,18 @@ pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty)
 
 pub type Comp = Comp { result: CoreType, node: CompNode }
 
+pub type IntOp
+  = IntAdd
+  | IntSub
+  | IntMul
+  | IntEq
+  | IntLt
+
+pub fn op_result(op : IntOp) : CoreType =
+  match op of
+    IntEq | IntLt => TBool
+    IntAdd | IntSub | IntMul => TInt
+
 pub type CompNode
   = Return(Value)
   | Bind(Comp, Local, Comp)
@@ -37,7 +49,10 @@ pub type CompNode
   | Lam(List(Local), Comp)
   | App(Comp, List(Value))
   | IfThenElse(Value, Comp, Comp)
-  | Add(Value, Value)
+  | IntPrim(IntOp, Value, Value)
+  | Direct(String, List(Value))
+  | PrintInt(Value)
+  | Newline
 
 pub type CoreFn = CoreFn { name: String, params: List(Local), body: Comp }
 
@@ -47,6 +62,7 @@ pub type CoreError
   | WrongType(CoreType, CoreType)
   | ExpectedThunk(CoreType)
   | ExpectedFunction(CoreType)
+  | UnknownFunction(String)
   | WrongArity
   deriving (Eq, Show)
 
@@ -62,16 +78,15 @@ fn lookup(scope : List(Local), key : Name(LocalSpace)) : Option(CoreType) =
       else
         lookup(rest, key)
 
-fn extend(scope : List(Local), x : Local) : List(Local) ! {InvalidCore} =
+type Scope = Scope { locals: List(Local), functions: List(CoreFn) }
+
+fn extend(scope : Scope, x : Local) : Scope ! {InvalidCore} =
   let key = bound_name(x.binder)
-  match lookup(scope, key) of
-    None => Cons(x, scope)
+  match lookup(scope.locals, key) of
+    None => { scope | locals = Cons(x, scope.locals) }
     Some(_) => reject_core(ReusedBinder(key))
 
-fn parameters(
-  scope : List(Local),
-  xs : List(Local)
-) : List(Local) ! {InvalidCore} =
+fn parameters(scope : Scope, xs : List(Local)) : Scope ! {InvalidCore} =
   match xs of
     [] => scope
     x :: rest => parameters(extend(scope, x), rest)
@@ -82,13 +97,13 @@ fn expect_type(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
   else
     reject_core(WrongType(want, got))
 
-fn value_type(scope : List(Local), v : Value) : CoreType ! {InvalidCore} =
+fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
   match v of
     UnitVal => TUnit
     IntVal(_) => TInt
     BoolVal(_) => TBool
     Var(key, claimed) =>
-      match lookup(scope, key) of
+      match lookup(scope.locals, key) of
         None => reject_core(Unbound(key))
         Some(ty) =>
           expect_type(ty, claimed)
@@ -96,7 +111,7 @@ fn value_type(scope : List(Local), v : Value) : CoreType ! {InvalidCore} =
     Thunk(body) => TThunk(check_comp(scope, body))
 
 fn arguments(
-  scope : List(Local),
+  scope : Scope,
   types : List(CoreType),
   values : List(Value)
 ) : Unit ! {InvalidCore} =
@@ -107,12 +122,12 @@ fn arguments(
       arguments(scope, rest, more)
     _ => reject_core(WrongArity)
 
-fn check_comp(scope : List(Local), c : Comp) : CoreType ! {InvalidCore} =
+fn check_comp(scope : Scope, c : Comp) : CoreType ! {InvalidCore} =
   let actual = node_type(scope, c.node)
   expect_type(c.result, actual)
   actual
 
-fn node_type(scope : List(Local), node : CompNode) : CoreType ! {InvalidCore} =
+fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
   match node of
     Return(v) => value_type(scope, v)
     Bind(first, x, body) =>
@@ -136,13 +151,33 @@ fn node_type(scope : List(Local), node : CompNode) : CoreType ! {InvalidCore} =
       let result = check_comp(scope, yes)
       expect_type(result, check_comp(scope, no))
       result
-    Add(a, b) =>
+    Direct(name, args) =>
+      let target = find_function(scope.functions, name)
+      arguments(scope, map(\(x) -> x.ty, target.params), args)
+      target.body.result
+    PrintInt(v) =>
+      expect_type(TInt, value_type(scope, v))
+      TUnit
+    Newline => TUnit
+    IntPrim(op, a, b) =>
       expect_type(TInt, value_type(scope, a))
       expect_type(TInt, value_type(scope, b))
-      TInt
+      op_result(op)
+
+fn find_function(fs : List(CoreFn), name : String) : CoreFn ! {InvalidCore} =
+  match fs of
+    [] => reject_core(UnknownFunction(name))
+    f :: rest =>
+      if f.name == name then
+        f
+      else
+        find_function(rest, name)
 
 -- | Recheck every nested result annotation, including suspended bodies.
-pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) =
-  handle check_comp(parameters([], f.params), f.body) with
+pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f], f)
+
+pub fn verify_in(fs : List(CoreFn), f : CoreFn) : Result(CoreType, CoreError) =
+  let scope = Scope { locals = [], functions = fs }
+  handle check_comp(parameters(scope, f.params), f.body) with
     never reject_core(problem) => Err(problem)
     return ty => Ok(ty)

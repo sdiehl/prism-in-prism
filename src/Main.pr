@@ -3,7 +3,7 @@ import Data.Result (map_err)
 import Parser (surface, parse_source_items)
 import Resolve (read_sources)
 import Infer (infer_sources)
-import Coverage (Report, ReportMode, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes)
+import Coverage (Report, ReportMode, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes, EmitCore)
 import Primitives (primitive_signatures, primitive_names)
 import Data.List (map)
 import Data.Foldable (length)
@@ -69,12 +69,15 @@ fn is_report(command : String) =
     || command == "infer"
     || command == "coverage"
     || command == "schemes"
+    || command == "core"
 
 fn report_mode(command : String) =
   if command == "parse" then
     ParseOnly
   elif command == "coverage" then
     CheckCoverage
+  elif command == "core" then
+    EmitCore
   elif command == "schemes" then
     ShowSchemes
   else
@@ -90,5 +93,5 @@ fn main() =
       process_file(path, Some(lib), report_mode(command))
     _ =>
       report_failure(
-          "usage: prism-in-prism [parse|infer|coverage|schemes [--lib DIR]] FILE.pr",
+          "usage: prism-in-prism [parse|infer|coverage|schemes|core [--lib DIR]] FILE.pr",
         )

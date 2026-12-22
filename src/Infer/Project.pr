@@ -1,12 +1,13 @@
 -- | Resolve the source graph and check its dependency groups in order.
 
 import Coverage (..)
+import Elaborate (elaborate_module)
 import Refusal (Refusal, reject, attempt)
 import Desugar (desugar_decl)
 import Resolve (ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types, missing_signature_names)
 import Control.Fresh (Fresh, gensym)
 import Data.Map (map_from_list, map_lookup)
-import Data.Set (set_from_list, set_size)
+import Data.Set (set_from_list, set_size, set_member)
 import Data.Graph (graph_from_edges, graph_reachable)
 import Data.Foldable (length, all, any)
 import Data.List (..)
@@ -116,6 +117,12 @@ pub fn infer_program(
         Ok(render_coverage(append(support, files_checked)))
       elif not(is_nil(failures)) then
         Err(str_join("\n", failures))
+      elif mode == EmitCore then
+        match (attempt(
+              \() -> elaborate_module(items, concat_map(inputs_of, plans), run.solved),
+            )) of
+          Err(msg) => Err(msg)
+          Ok(text) => Ok(Report { text = text, complete = true })
       elif mode == ShowSchemes then
         let lines =
           append(concat_map(\(m) -> m.schemes, support), reverse(run.lines))
@@ -383,6 +390,24 @@ fn project_imports(
         )
     _ => []
 
+-- Entry functions share the unqualified namespace with prelude methods.
+-- Imported source modules keep their own qualified names.
+fn class_keys(i : Item) : List(String) =
+  match i of
+    IClass { methods = ms, .. } => map(\(m) -> m.name, ms)
+    _ => []
+
+fn method_clashes(
+  decls : List((Decl, Bool)),
+  scope : List(Item)
+) : List(String) =
+  let keys = set_from_list(concat_map(class_keys, scope))
+  let names = map(\(pair) -> fst(pair).name, decls)
+  map(
+      \(n) -> "class method clash {n}",
+      filter(\(n) -> set_member(n, keys), names),
+    )
+
 fn resolve_file(
   m : ModuleSource,
   context : ModuleContext,
@@ -408,8 +433,13 @@ fn resolve_file(
       m.items,
     )
   let duplicate = set_size(set_from_list(map(fst, own))) < length(own)
+  let clashes =
+    if m.path == project.entry then
+      method_clashes(decls, append(m.items, scope_items(project.base)))
+    else
+      []
   let issues = append(
-      errors,
+      append(errors, clashes),
       append(
           file_issues(m.items, missing, duplicate),
           instance_issues(

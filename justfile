@@ -37,3 +37,15 @@ schemes:
 # Run after just build and just schemes. Select rust, stage1, incremental, frontend or all.
 benchmark phase="frontend" runs="3":
     PRISM_SCC_BACKEND={{backend}} python3 benches/bootstrap.py "{{phase}}" --runs "{{runs}}"
+
+# The native bridge consumes only a verified interchange document.
+core-backend:
+    cd "{{checkout}}" && cargo build --locked --release --example core-native
+
+native source output: build core-backend
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target/prism-in-prism core "{{source}}" | "{{checkout}}/target/release/examples/core-native" "{{output}}"
+
+core-test: build core-backend
+    python3 tests/differential/core.py "{{compiler}}" "{{checkout}}/target/release/examples/core-native"
