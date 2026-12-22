@@ -1,10 +1,10 @@
 -- | Flat prefix streams. A closed module with nominal declarations uses
--- version two. Function records keep the version one grammar.
+-- version two. Version three adds operation declarations.
 import Core (..)
 import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
 import Data.Foldable (length, any)
-import Data.List (map)
+import Data.List (map, split_at)
 import Json (Json, JInt, JStr, JBool, JArr, JObj, encode)
 import Syntax.Source (Span)
 import Refusal (Refusal, reject)
@@ -47,20 +47,20 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       tag(name)
       vector(source_type, args)
     TThunk(result) => source_type(result)
-    TFunction(_, params, result) =>
+    TFunction(_, params, result, row) =>
       tag("Fun")
       vector(source_type, params)
-      tag("Empty")
+      write_row(row)
       source_type(result)
 
 fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
   match t of
     TThunk(result) =>
       tag("Thunk")
-      signature(result, false)
-    TFunction(ids, params, result) =>
+      signature(result, [])
+    TFunction(ids, params, result, row) =>
       tag("Function")
-      function_sig(ids, params, result, false)
+      function_sig(ids, params, result, row)
     _ =>
       tag("Source")
       source_type(t)
@@ -73,23 +73,31 @@ fn type_argument(ty : CoreType) =
   tag("Type")
   source_type(ty)
 
-fn signature(result : CoreType, io : Bool) : Unit ! {Writer(Json)} =
+fn write_row(row : List((String, List(CoreType)))) : Unit ! {Writer(Json)} =
+  match row of
+    [] => tag("Empty")
+    (name, ts) :: rest =>
+      tag("Extend")
+      tag(name)
+      vector(source_type, ts)
+      write_row(rest)
+
+fn signature(
+  result : CoreType,
+  row : List((String, List(CoreType)))
+) : Unit ! {Writer(Json)} =
   write_type(result)
-  if io then
-    tag("Extend")
-    tag("IO")
-    tell(JInt(0))
-  tag("Empty")
+  write_row(row)
 
 fn function_sig(
   variables : List(Int),
   params : List(CoreType),
   result : CoreType,
-  io : Bool
+  row : List((String, List(CoreType)))
 ) : Unit ! {Writer(Json)} =
   vector(quantifier, variables)
   vector(write_type, params)
-  signature(result, io)
+  signature(result, row)
 
 fn write_name(key : Name(LocalSpace)) = tag("local@{name_id(key)}")
 
@@ -136,18 +144,36 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
       tag("Thunk")
       write_comp(body)
 
--- Only main may print. All direct callees and suspended bodies are pure.
-fn performs_io(c : Comp) : Bool =
-  match c.node of
-    PrintText(_) | PrintInt(_) | Newline => true
-    Switch(_, arms) => any(\(a) -> performs_io(snd(a)), arms)
-    Bind(a, _, b) => performs_io(a) || performs_io(b)
-    IfThenElse(_, a, b) => performs_io(a) || performs_io(b)
-    _ => false
+fn write_request(r : Request) =
+  tag(r.op.name)
+  vector(type_argument, r.types)
+
+fn write_clause(arm : ClauseBody) : Unit ! {Writer(Json)} =
+  write_request(arm.request)
+  vector(write_local, arm.params)
+  write_local(arm.resume)
+  write_comp(arm.body)
 
 fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
-  signature(c.result, performs_io(c))
+  signature(c.result, effects_of(c))
   match c.node of
+    Perform(r, vs) =>
+      tag("Do")
+      write_request(r)
+      vector(write_value, vs)
+    Handle(action, x, ret, cleanup, arms, _) =>
+      tag("Handle")
+      write_comp(action)
+      optional_local(Some(x))
+      tell(JBool(true))
+      write_comp(ret)
+      match cleanup of
+        None => tell(JBool(false))
+        Some(body) =>
+          tell(JBool(true))
+          write_comp(body)
+      vector(write_clause, arms)
+      tell(JInt(0))
     Return(v) =>
       tag("Return")
       write_value(v)
@@ -177,7 +203,7 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Case")
       write_value(value)
       vector(write_arm, arms)
-    Direct(name, types, args) =>
+    Direct(name, types, args, _) =>
       tag("Call")
       tag(name)
       vector(type_argument, types)
@@ -262,7 +288,7 @@ fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
       f.variables,
       map(\(x) -> x.ty, f.params),
       f.body.result,
-      performs_io(f.body),
+      effects_of(f.body),
     )
   tell(JInt(0))
 
@@ -271,7 +297,21 @@ pub fn function_tokens(f : CoreFn) : Result(List(Json), CoreError) =
     Err(problem) => Err(problem)
     Ok(_) => Ok(exec_writer(\() -> write_function(f)))
 
+fn write_operation(op : Operation) =
+  let (params, locals) = split_at(op.arity, op.variables)
+  tag(op.name)
+  tag(op.owner)
+  vector(type_name, params)
+  vector(type_name, locals)
+  vector(source_type, op.inputs)
+  source_type(op.answer)
+
+fn declarations(data : List(DataDef), ops : List(Operation)) =
+  vector(write_data, data)
+  vector(write_operation, ops)
+
 pub fn document(
+  ops : List(Operation),
   data : List(DataDef),
   entries : List((CoreFn, Span))
 ) : String ! {Refusal} =
@@ -279,8 +319,11 @@ pub fn document(
   let records =
     map(\(entry) -> record_function(functions, fst(entry), snd(entry)), entries)
   let fields =
-    match data of
-      [] => [("schema", JStr("prism.typed-core/1"))]
+    match (data, ops) of
+      (_, _ :: _) =>
+        let tokens = exec_writer(\() -> declarations(data, ops))
+        [("schema", JStr("prism.typed-core/3")), ("declarations", JArr(tokens))]
+      ([], []) => [("schema", JStr("prism.typed-core/1"))]
       _ =>
         let tokens = exec_writer(\() -> vector(write_data, data))
         [("schema", JStr("prism.typed-core/2")), ("declarations", JArr(tokens))]

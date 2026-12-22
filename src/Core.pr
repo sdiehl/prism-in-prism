@@ -2,7 +2,7 @@
 -- Suspensions and callable closures are distinct even at arity zero.
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
-import Data.List (map, zip, concat_map, is_nil)
+import Data.List (..)
 import Data.Foldable (length)
 
 pub type LocalSpace = LocalTag
@@ -16,7 +16,7 @@ pub type CoreType
   | TParam(Int)
   | TData(String, List(CoreType))
   | TThunk(CoreType)
-  | TFunction(List(Int), List(CoreType), CoreType)
+  | TFunction(List(Int), List(CoreType), CoreType, List((String, List(CoreType))))
   deriving (Eq, Show)
 
 pub type Variant = Variant {
@@ -42,11 +42,12 @@ pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
     TData(name, args) =>
       TData(name, map(\(arg) -> replace_types(env, arg), args))
     TThunk(result) => TThunk(replace_types(env, result))
-    TFunction(ids, args, result) =>
+    TFunction(ids, args, result, row) =>
       TFunction(
           ids,
           map(\(arg) -> replace_types(env, arg), args),
           replace_types(env, result),
+          substitute_row(env, row),
         )
     _ => t
 
@@ -123,15 +124,110 @@ pub type Branch
   | Split(List(Local))
   | Unpack(Variant, List(CoreType), List(Option(Local)))
 
+pub type Operation = Operation {
+  name: String,
+  local_name: String,
+  owner: String,
+  variables: List(Int),
+  arity: Int,
+  inputs: List(CoreType),
+  answer: CoreType,
+  grade: Option(String)
+}
+
+pub type Request = Request { op: Operation, types: List(CoreType) }
+
+pub type ClauseBody = ClauseBody {
+  request: Request,
+  params: List(Local),
+  resume: Local,
+  body: Comp
+}
+
+pub fn substitute_row(
+  sub : List((Int, CoreType)),
+  row : List((String, List(CoreType)))
+) : List((String, List(CoreType))) =
+  map(\(l) -> (fst(l), map(\(t) -> replace_types(sub, t), snd(l))), row)
+
+pub fn request_label(r : Request) = (r.op.owner, take(r.op.arity, r.types))
+
+pub fn request_args(r : Request) =
+  map(\(t) -> replace_types(zip(r.op.variables, r.types), t), r.op.inputs)
+
+pub fn request_result(r : Request) =
+  replace_types(zip(r.op.variables, r.types), r.op.answer)
+
+-- Sequential composition takes the maximum demand at each handler depth.
+fn remove_label(
+  label : (String, List(CoreType)),
+  xs : List((String, List(CoreType)))
+) : List((String, List(CoreType))) =
+  match xs of
+    [] => []
+    y :: ys =>
+      if label == y then
+        ys
+      else
+        Cons(y, remove_label(label, ys))
+
+-- Insertion preserves repeated labels. The equivalent Rust row builder
+-- sorts by the rendered label, with the effect name first.
+fn insert_label(
+  l : (String, List(CoreType)),
+  xs : List((String, List(CoreType)))
+) : List((String, List(CoreType))) =
+  match xs of
+    [] => [l]
+    x :: rest =>
+      if fst(l) <= fst(x) then
+        Cons(l, xs)
+      else
+        Cons(x, insert_label(l, rest))
+
+pub fn ordered_row(xs : List((String, List(CoreType)))) =
+  foldr(insert_label, [], xs)
+
+pub fn merge_rows(
+  a : List((String, List(CoreType))),
+  b : List((String, List(CoreType)))
+) : List((String, List(CoreType))) =
+  match a of
+    [] => b
+    x :: xs => insert_label(x, merge_rows(xs, remove_label(x, b)))
+
+pub fn residual(
+  row : List((String, List(CoreType))),
+  handled : List((String, List(CoreType)))
+) =
+  foldl(\(xs, l) -> remove_label(l, xs), row, handled)
+
+pub fn effects_of(c : Comp) : List((String, List(CoreType))) =
+  match c.node of
+    Perform(r, _) => [request_label(r)]
+    Handle(_, _, _, _, _, row) | Direct(_, _, _, row) => row
+    App(f, _) =>
+      match f.result of
+        TFunction(_, _, _, row) => merge_rows(effects_of(f), row)
+        _ => []
+    Bind(first, _, rest) => merge_rows(effects_of(first), effects_of(rest))
+    IfThenElse(_, a, b) => merge_rows(effects_of(a), effects_of(b))
+    Switch(_, arms) =>
+      foldl(\(xs, p) -> merge_rows(xs, effects_of(snd(p))), [], arms)
+    PrintInt(_) | PrintText(_) | Newline => [("IO", [])]
+    _ => []
+
 pub type CompNode
   = Return(Value)
+  | Perform(Request, List(Value))
+  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List((String, List(CoreType))))
   | Bind(Comp, Local, Comp)
   | Force(Value)
   | Lam(List(Int), List(Local), Comp)
   | App(Comp, List(Value))
   | IfThenElse(Value, Comp, Comp)
   | IntPrim(IntOp, Value, Value)
-  | Direct(String, List(CoreType), List(Value))
+  | Direct(String, List(CoreType), List(Value), List((String, List(CoreType))))
   | Switch(Value, List((Branch, Comp)))
   | PrintInt(Value)
   | PrintText(Value)
@@ -201,12 +297,12 @@ fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
         Some(ty) =>
           let actual =
             match ty of
-              TThunk(TFunction(ids, args, result)) =>
+              TThunk(TFunction(ids, args, result, row)) =>
                 if not(length(ids) == length(types)) then
                   reject_core(WrongArity)
                 replace_types(
                     zip(ids, types),
-                    TThunk(TFunction([], args, result)),
+                    TThunk(TFunction([], args, result, row)),
                   )
               _ =>
                 if not(is_nil(types)) then
@@ -234,13 +330,33 @@ fn arguments(
     _ => reject_core(WrongArity)
 
 fn check_comp(scope : Scope, c : Comp) : CoreType ! {InvalidCore} =
-  let actual = node_type(scope, c.node)
-  expect_type(c.result, actual)
-  actual
+  let actual = node_type(scope, c.result, c.node)
+  match c.node of
+    Lam(_, _, _) => expect_answer(TThunk(c.result), TThunk(actual))
+    _ => expect_type(c.result, actual)
+  c.result
 
-fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
+fn node_type(
+  scope : Scope,
+  expected : CoreType,
+  node : CompNode
+) : CoreType ! {InvalidCore} =
   match node of
     Return(v) => value_type(scope, v)
+    Perform(r, vs) =>
+      if not(length(r.types) == length(r.op.variables)) then
+        reject_core(WrongArity)
+      arguments(scope, request_args(r), vs)
+      request_result(r)
+    Handle(action, binder, ret, cleanup, arms, row) =>
+      expect_type(binder.ty, check_comp(scope, action))
+      let result = expected
+      expect_answer(result, check_comp(extend(scope, binder), ret))
+      let _arms = map(\(arm) -> check_clause(scope, result, row, arm), arms)
+      match cleanup of
+        Some(body) => expect_type(TUnit, check_comp(scope, body))
+        None => ()
+      result
     Bind(first, x, body) =>
       expect_type(x.ty, check_comp(scope, first))
       check_comp(extend(scope, x), body)
@@ -250,10 +366,10 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
         other => reject_core(ExpectedThunk(other))
     Lam(ids, xs, body) =>
       let result = check_comp(parameters(scope, xs), body)
-      TFunction(ids, map(\(x) -> x.ty, xs), result)
+      TFunction(ids, map(\(x) -> x.ty, xs), result, effects_of(body))
     App(callee, args) =>
       match check_comp(scope, callee) of
-        TFunction([], params, result) =>
+        TFunction([], params, result, _) =>
           arguments(scope, params, args)
           result
         other => reject_core(ExpectedFunction(other))
@@ -262,7 +378,7 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
       let result = check_comp(scope, yes)
       expect_type(result, check_comp(scope, no))
       result
-    Direct(name, types, args) =>
+    Direct(name, types, args, row) =>
       let target = find_function(scope.functions, name)
       if not(length(target.variables) == length(types)) then
         reject_core(WrongArity)
@@ -295,6 +411,37 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
       expect_type(TInt, value_type(scope, a))
       expect_type(TInt, value_type(scope, b))
       op_result(op)
+
+-- A pure returned closure can inhabit a handler answer with a wider
+-- latent row. Its argument and result types still have to agree.
+fn expect_answer(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
+  match (want, got) of
+    (TThunk(TFunction([], xs, x, a)), TThunk(TFunction([], ys, y, b))) if xs == ys && x == y && is_nil(residual(b, a)) =>
+      ()
+    _ => expect_type(want, got)
+
+fn check_clause(
+  scope : Scope,
+  result : CoreType,
+  row : List((String, List(CoreType))),
+  arm : ClauseBody
+) : Unit ! {InvalidCore} =
+  let r = arm.request
+  let ts = request_args(r)
+  if (not(
+        length(ts) == length(arm.params)
+          && length(r.types) == length(r.op.variables),
+      )) then
+    reject_core(WrongArity)
+  let _args = map(\(p) -> expect_type(fst(p), snd(p).ty), zip(ts, arm.params))
+  expect_type(
+      TThunk(TFunction([], [request_result(r)], result, row)),
+      arm.resume.ty,
+    )
+  expect_answer(
+      result,
+      check_comp(parameters(scope, Cons(arm.resume, arm.params)), arm.body),
+    )
 
 fn check_arm(
   scope : Scope,

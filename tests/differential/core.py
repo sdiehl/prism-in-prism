@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -12,7 +13,13 @@ RUST = ROOT.parent / "prism"
 FRONTEND = ROOT / "target/prism-in-prism"
 
 
+EFFECTS = {
+    "Ask": 42, "Abort": 42, "Branches": 21, "Cell": 42, "Choice": 42, "Cleanup": 0,
+    "Fresh": 42, "Install": "1\n2\n42", "Once": 42, "Reader": 42,
+}
+MODULES = {"LibraryFresh": 42, "LibraryWriter": 42, "LibraryState": 42, "RefusalMain": 42}
 CASES = {
+    **EFFECTS,
     "Adder": 42, "Boxed": 42, "Branch": 45, "Capture": 23, "Compose": 42,
     "Arithmetic": 42, "Derived": 22, "Dictionaries": 35, "Instance": 42,
     "Render": "Score { points = 42, live = true }",
@@ -25,6 +32,15 @@ CASES = {
 def fixture(name):
     directory = "coremodules" if name == "Main" else "core"
     return ROOT / "fixtures" / directory / f"{name}.pr"
+
+
+def effect_modules(folder):
+    # Exercise the actual compiler module without maintaining a fixture copy.
+    copyfile(ROOT / "src/Refusal.pr", folder / "Refusal.pr")
+    for name in MODULES:
+        path = folder / f"{name}.pr"
+        copyfile(ROOT / "fixtures/effects" / path.name, path)
+        yield path
 
 
 def emit(path, empty):
@@ -43,8 +59,11 @@ def check_frontend():
             assert result.returncode == 0, result.stderr
             assert result.stdout == emit(path, empty).stdout, path
             module = json.loads(result.stdout)
-            version = 2 if "declarations" in module else 1
+            version = 3 if path.stem in EFFECTS else 2 if "declarations" in module else 1
             assert module["schema"] == f"prism.typed-core/{version}"
+            if version == 3:
+                tokens = {t for f in module["functions"] for t in f["tokens"]}
+                assert {"Do", "Handle"} <= tokens, path
             if path.stem == "Map":
                 assert version == 2
                 tokens = [t for f in module["functions"] for t in f["tokens"]]
@@ -76,8 +95,12 @@ def check_frontend():
             assert rows and all(row[1] == "elaborated" for row in rows), (path, rows)
             if path.stem == "Main":
                 assert len(rows) == 5
+        for path in effect_modules(empty):
+            result = emit(path, empty)
+            assert result.returncode == 0, (path, result.stderr)
+            assert json.loads(result.stdout)["schema"] == "prism.typed-core/3"
         partial = empty / "Partial.pr"
-        partial.write_text("fn ok() = 1\nfn bad() = println(1)\n")
+        partial.write_text("fn ok() = 1\nfn bad() = 1.0\n")
         report = subprocess.check_output(
             [FRONTEND, "core-coverage", "--lib", RUST / "lib", partial], text=True,
         )
@@ -108,9 +131,10 @@ def check_native(compiler, bridge):
         folder = Path(tmp)
         empty = folder / "empty"
         empty.mkdir()
-        for name, value in CASES.items():
+        modules = {p.stem: p for p in effect_modules(folder)}
+        for name, value in {**CASES, **MODULES}.items():
             expected = f"{value}\n".encode()
-            path = fixture(name)
+            path = modules.get(name, fixture(name))
             result = emit(path, empty)
             assert result.returncode == 0, result.stderr
             candidate, reference = folder / "candidate", folder / "reference"
@@ -141,6 +165,10 @@ def check_witnesses(name, module, bridge, out):
                 if tokens[index - 2:index] == ["Int", "Int"] and type(token) is int:
                     tokens[index] = 1 << 62
         reject(module, b"boxed representation")
+    elif name == "Ask":
+        declaration = module["declarations"]
+        declaration[declaration.index("Int")] = "Bool"
+        reject(module)
     elif name == "Map":
         tokens = module["functions"][-1]["tokens"]
         tokens[tokens.index("Ctor") + 2] += 1

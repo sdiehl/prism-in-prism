@@ -5,7 +5,7 @@ import Control.Writer (Writer, run_writer, tell, tells)
 import Control.Solve (Solve)
 import Syntax.Walk (expr_children)
 import Test (expect_equal)
-import Data.Foldable (length, elem, all)
+import Data.Foldable (length, elem, all, any)
 import Data.List (..)
 import Data.Name (fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
@@ -423,9 +423,16 @@ fn infer_cell(
   ambient : Solve.Row,
   scope : InferScope
 ) : VTy ! {Infer} =
-  let get = gensym("@")
-  let put = gensym("@")
-  let cell_row = row_closed([label0(cell_label(name, scope.env))])
+  -- Match the private operation ABI in prism-syntax. A cell clause
+  -- returns a transformer, so the backend must defer pending cleanup
+  -- until that transformer applies the continuation.
+  let id = gensym("@")
+  let get = "get@{name}{id}"
+  let put = "set@{name}{id}"
+  let owner = cell_label(name, scope.env)
+  let cell_row = row_closed([label0(owner)])
+  if scope.record_types then
+    tell(CellOps(CellInfo { owner = owner, read = get, write = put }))
   let cell = fresh_ty_meta()
   let initial = checked_events(init, cell, ambient, scope)
   let read = mono(v_fun([VUnit], c_ret(cell, cell_row)))
@@ -453,6 +460,8 @@ fn infer_cell(
     infer_handle(body, arms, false, inside, with_bindings(scope, local))
   tell(Applied("Call"))
   tell(Applied("Var"))
+  if scope.record_types then
+    tell(NodeType(generated(EHandle(body, arms, false)), handled))
   tells(initial)
   let result = fresh_ty_meta()
   let effects = row_open([], fresh_row_meta())
@@ -683,7 +692,40 @@ fn infer_index(
       check_expr(v, elem, ambient, scope)
       receiver
 
+-- Installation expressions execute before the action and exactly once.
+-- Give each its own lexical binding before recording the typed children.
+fn installed_value(arm : HandlerArm) =
+  match arm of
+    HVal(_, _) => true
+    _ => false
+
+fn install_values(
+  body : Sp(Expr),
+  arms : List(HandlerArm),
+  partial : Bool
+) : Sp(Expr) ! {Fresh} =
+  match filter(installed_value, arms) of
+    HVal(name, init) :: _ =>
+      let key = gensym("@")
+      let rest = map(
+          \(a) -> match a of { HVal(op, _) if op == name => HOnce(op, [], generated(EVar(key))), _ => a },
+          arms,
+        )
+      generated(ELet(key, init, install_values(body, rest, partial)))
+    _ => generated(EHandle(body, arms, partial))
+
 fn infer_mode(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
+    EHandle(body, arms, partial) if scope.record_types && any(installed_value, arms) =>
+      infer_mode(install_values(body, arms, partial), expected, ambient, scope)
+    _ => record_node(sp, expected, ambient, scope)
+
+fn record_node(
   sp : Sp(Expr),
   expected : Option(VTy),
   ambient : Solve.Row,
@@ -691,7 +733,11 @@ fn infer_mode(
 ) : VTy ! {Infer} =
   let ty = infer_node(sp, expected, ambient, scope)
   if scope.record_types then
-    tell(NodeType(sp, ty))
+    match sp.node of
+      EVarDecl(_, _, _) => tell(NodeType(sp, ty))
+      EVar(n) if not(cell_ops(n, scope.env) == None) => ()
+      EAssign(_, _) => ()
+      _ => tell(NodeType(sp, ty))
   ty
 
 -- lint: allow(L0102, L0103)

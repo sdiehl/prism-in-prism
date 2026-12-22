@@ -62,6 +62,8 @@ just native fixtures/core/Factorial.pr target/factorial
 target/factorial  # 720
 just native fixtures/coremodules/Main.pr target/modules
 target/modules    # 42
+just native fixtures/effects/LibraryState.pr target/state
+target/state      # 42
 target/prism-in-prism core-coverage src/Main.pr > target/elaboration.tsv
 just core-test
 ```
@@ -69,8 +71,10 @@ just core-test
 Use `target/prism-in-prism core FILE.pr` to inspect the JSON sent to Rust.
 The native subset includes project imports, recursive data types, records,
 tuples, nested patterns, polymorphism, closures and class dictionaries.
-It supports integer arithmetic, string primitives and a final integer or
-string `println`. Rust verifies the module before optimization and linking.
+It also supports local variables, effect operations and full handlers,
+including multiple resumptions and cleanup. Partial handlers and resumable
+operations with their own type parameters are still unsupported.
+Rust verifies the module before optimization and linking.
 
 `core-coverage` reports each project function that elaborates in isolation
 and the first reason for each refusal. A callee can still fail separately.

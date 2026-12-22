@@ -36,6 +36,9 @@ pub fn checked_term(info : Inferred) : Term ! {Refusal} =
 pub fn variables(s : Scheme) : List(Int) =
   map(\(b) -> name_id(bound_name(b)), s.tyvars)
 
+pub fn effect_row(row : Solve.Row) : List((String, List(CoreType))) ! {Refusal} =
+  ordered_row(map(\(l) -> (l.name, map(core_type, l.args)), row.labels))
+
 pub fn core_type(t : VTy) : CoreType ! {Refusal} =
   match t of
     VInt => TInt
@@ -46,9 +49,9 @@ pub fn core_type(t : VTy) : CoreType ! {Refusal} =
     VVar(key) => TParam(name_id(key))
     VCon(name, args) => TData(name, map(core_type, args))
     VThunk(CFun(args, CRet(ret, row))) =>
-      if not(is_nil(row.labels)) then
-        reject("effectful callback")
-      TThunk(TFunction([], map(core_type, args), core_type(ret)))
+      TThunk(
+          TFunction([], map(core_type, args), core_type(ret), effect_row(row)),
+        )
     _ => reject("unsupported Core type {show_vty(t)}")
 
 fn type_arg(id : Int, bindings : List((Int, CoreType))) : CoreType ! {Refusal} =
@@ -68,8 +71,15 @@ fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
     (TData(_, xs), TData(_, ys)) => concat_map(bindings_of, zip(xs, ys))
     (TTuple(xs), TTuple(ys)) => concat_map(bindings_of, zip(xs, ys))
     (TThunk(x), TThunk(y)) => bindings_of((x, y))
-    (TFunction(_, xs, a), TFunction(_, ys, b)) =>
-      concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
+    (TFunction(_, xs, a, left), TFunction(_, ys, b, right)) =>
+      let values = concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
+      append(
+          values,
+          concat_map(
+              bindings_of,
+              zip(concat_map(snd, left), concat_map(snd, right)),
+            ),
+        )
     _ => []
 
 pub fn instantiation(

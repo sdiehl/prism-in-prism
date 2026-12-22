@@ -23,5 +23,6 @@ pub fn operands(
     )
 
 pub fn suspend(ids : List(Int), params : List(Local), body : Comp) : Comp =
-  let fn_ty = TFunction(ids, map(\(x) -> x.ty, params), body.result)
+  let fn_ty =
+    TFunction(ids, map(\(x) -> x.ty, params), body.result, effects_of(body))
   comp(TThunk(fn_ty), Return(Thunk(comp(fn_ty, Lam(ids, params, body)))))

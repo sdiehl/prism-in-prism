@@ -71,10 +71,10 @@ pub fn named_method(rules : List(Rule), name : String) : Option(DictMethod) =
 
 pub fn method_type(m : DictMethod, t : CoreType) =
   match m of
-    EqualTo => TFunction([], [t, t], TBool)
-    CompareTo => TFunction([], [t, t], TInt)
-    Custom(_, _, n, result) => TFunction([], replicate(n, t), result)
-    Render => TFunction([], [t], TString)
+    EqualTo => TFunction([], [t, t], TBool, [])
+    CompareTo => TFunction([], [t, t], TInt, [])
+    Custom(_, _, n, result) => TFunction([], replicate(n, t), result, [])
+    Render => TFunction([], [t], TString, [])
 
 pub fn evidence_param(n : Need) : (Need, Local) ! {Fresh} =
   let Need(m, t) = n
@@ -132,7 +132,9 @@ pub fn invoke(
   match filter(\(pair) -> fst(pair) == n, env.params) of
     (_, x) :: _ =>
       let TThunk(f) = x.ty else reject("invalid evidence")
-      let TFunction(_, _, result) = f else reject("invalid dictionary method")
+      let TFunction(_, _, result, []) = f
+      else
+        reject("invalid dictionary method")
       comp(result, App(comp(f, Force(use_local(x))), vs))
     [] =>
       let Need(m, t) = n
@@ -143,10 +145,10 @@ pub fn invoke(
         [r] =>
           let ts = instantiation(r.vars, r.receiver, t)
           let args = dictionaries(env, zip(r.vars, ts), r.needs)
-          let TFunction(_, _, result) = method_type(m, t)
+          let TFunction(_, _, result, []) = method_type(m, t)
           else
             reject("invalid method")
-          comp(result, Direct(r.name, ts, append(args, vs)))
+          comp(result, Direct(r.name, ts, append(args, vs), []))
         _ => reject("ambiguous method")
 
 fn same_head(a : CoreType, b : CoreType) =
@@ -165,7 +167,7 @@ fn dictionary(
   match filter(\(pair) -> fst(pair) == n, env.params) of
     (_, x) :: _ => use_local(x)
     [] =>
-      let TFunction(_, args, _) = method_type(m, t)
+      let TFunction(_, args, _, []) = method_type(m, t)
       else
         reject("invalid method")
       let xs = map(\(arg) -> local("arg", arg), args)

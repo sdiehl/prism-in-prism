@@ -18,6 +18,7 @@ pub type Evidence
   = Used(Use)
   | Applied(String)
   | NodeType(Sp(Expr), VTy)
+  | CellOps(CellInfo)
   | LetScheme(String, Scheme)
   | DefaultInt(VTy)
   | DefaultNeg(VTy)
@@ -29,13 +30,19 @@ pub fn evidence_use(ev : Evidence) : List(Use) =
     Used(u) => [u]
     Applied(
       _
-    ) | DefaultInt(_) | DefaultNeg(_) | NodeType(_, _) | LetScheme(_, _) =>
+    ) | DefaultInt(
+      _
+    ) | DefaultNeg(_) | CellOps(_) | NodeType(_, _) | LetScheme(_, _) =>
       []
 
 pub fn evidence_rule(ev : Evidence) : List(String) =
   match ev of
     Applied(rule) => [rule]
-    Used(_) | DefaultInt(_) | DefaultNeg(_) | NodeType(_, _) | LetScheme(_, _) =>
+    Used(
+      _
+    ) | DefaultInt(
+      _
+    ) | DefaultNeg(_) | CellOps(_) | NodeType(_, _) | LetScheme(_, _) =>
       []
 
 pub fn default_int(ev : Evidence) : Unit ! {Solve(Sol), TcFail} =
@@ -59,7 +66,10 @@ pub type Use = Use {
 
 pub type Proof = Proof { at: Int, target: String, dictionaries: List(String) }
 
+pub type CellInfo = CellInfo { owner: String, read: String, write: String }
+
 pub type Inferred = Inferred {
+  cells: List(CellInfo),
   nodes: List((Sp(Expr), VTy)),
   lets: List((String, Scheme)),
   scheme: Scheme,

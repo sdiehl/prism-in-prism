@@ -186,7 +186,7 @@ pub fn derive_body(
   let r = s.rule
   let ds = map(evidence_param, r.needs)
   let env = EvidenceScope { params = ds, rules = rules }
-  let TFunction(_, args, ret) = method_type(r.method, r.receiver)
+  let TFunction(_, args, ret, []) = method_type(r.method, r.receiver)
   else
     reject("invalid method")
   let xs = map(\(t) -> local("input", t), args)

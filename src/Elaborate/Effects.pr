@@ -1,0 +1,253 @@
+-- | Reuse the operation schemes installed by name resolution and inference.
+-- Effect parameters precede the fresh, per-invocation type arguments.
+import Control.Fresh (Fresh)
+import Core (..)
+import Data.List (..)
+import Data.Foldable (length, any)
+import Elaborate.Build (..)
+import Elaborate.Types (..)
+import Infer.Instance (CellInfo)
+import Infer.Environment (EnvEntry, operation_get)
+import Refusal (Refusal, reject)
+import Solve (..)
+import Syntax.Ast (..)
+
+fn declaration(
+  prefix : String,
+  env : List(EnvEntry),
+  op : EffOp
+) : Operation ! {Refusal} =
+  let Some(scheme) = operation_get(op.name, env)
+  else
+    reject("missing operation {op.name}")
+  let VThunk(CFun(args, CRet(ret, row))) = scheme.body
+  else
+    reject("invalid operation signature")
+  let [label] = row.labels else reject("missing effect label")
+  Operation {
+    local_name = op.name,
+    name = concat(prefix, op.name),
+    owner = label.name,
+    variables = variables(scheme),
+    arity = length(label.args),
+    inputs = map(core_type, args),
+    answer = core_type(ret),
+    grade = op.grade
+  }
+
+pub fn operations_of(
+  prefix : String,
+  env : List(EnvEntry),
+  i : Item
+) : List(Operation) ! {Refusal} =
+  match i of
+    IEffect { ops = ops, .. } => map(\(op) -> declaration(prefix, env, op), ops)
+    _ => []
+
+-- A local cell is polymorphic in its contents. The single parameter is
+-- scoped to its private operation scheme, even inside a generic function.
+pub fn cell_operations(c : CellInfo) : List(Operation) =
+  let parameter = 0
+  let t = TParam(parameter)
+  let read =
+    Operation {
+      name = c.read,
+      local_name = c.read,
+      owner = c.owner,
+      variables = [parameter],
+      arity = 1,
+      inputs = [TUnit],
+      answer = t,
+      grade = None
+    }
+  [
+      read,
+      { read | name = c.write, local_name = c.write, inputs = [t], answer = TUnit },
+    ]
+
+pub fn visible_ops(
+  ops : List(Operation),
+  scope : List(EnvEntry)
+) : List(Operation) =
+  map(\(op) -> visible_op(op, scope), ops)
+
+fn visible_op(op : Operation, scope : List(EnvEntry)) : Operation =
+  match operation_get(op.local_name, scope) of
+    Some(s) =>
+      match s.body of
+        VThunk(CFun(_, CRet(_, row))) if any(\(l) -> l.name == op.owner, row.labels) =>
+          op
+        _ => { op | local_name = op.name }
+    None => { op | local_name = op.name }
+
+pub fn matches_op(op : Operation, key : String) =
+  op.name == key || op.local_name == key
+
+fn lookup_op(ops : List(Operation), name : String) : Operation ! {Refusal} =
+  let [op] = filter(\(op) -> matches_op(op, name), ops)
+  else
+    reject("unknown operation {name}")
+  op
+
+pub fn perform_call(
+  op : Operation,
+  inputs : List(Comp),
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let declared = TTuple(Cons(op.answer, op.inputs))
+  let actual = TTuple(Cons(ty, map(\(c) -> c.result, inputs)))
+  let r =
+    Request { op = op, types = instantiation(op.variables, declared, actual) }
+  operands(inputs, \(vs) -> comp(ty, Perform(r, vs)))
+
+type ArmPlan = ArmPlan {
+  request: Request,
+  names: List(String),
+  resume: Option(String),
+  once: Bool,
+  term: Term
+}
+
+fn plan(
+  ops : List(Operation),
+  row : List((String, List(CoreType))),
+  name : String,
+  ns : List(String),
+  k : Option(String),
+  once : Bool,
+  t : Term
+) : ArmPlan ! {Refusal} =
+  let op = lookup_op(ops, name)
+  if op.grade == Some("never") && (once || not(k == None)) then
+    reject("never operation cannot resume")
+  if op.grade == Some("once") && not(once) then
+    reject("once operation requires a tail clause")
+  let args =
+    match filter(\(l) -> fst(l) == op.owner, row) of
+      (_, ts) :: _ => ts
+      [] if op.arity == 0 => []
+      _ => reject("cannot determine handler parameters for {name}")
+  let extra = length(op.variables) - op.arity
+  if extra > 0 && (once || not(k == None)) then
+    reject("polymorphic resumption")
+  let r = Request { op = op, types = append(args, replicate(extra, TUnit)) }
+  if not(length(ns) == length(op.inputs)) then
+    reject("invalid operation clause arity")
+  ArmPlan {
+    request = r,
+    names = ns,
+    resume = k,
+    once = once,
+    term = t
+  }
+
+fn clause_plan(
+  ops : List(Operation),
+  row : List((String, List(CoreType))),
+  p : (HandlerArm, Term)
+) : List(ArmPlan) ! {Refusal} =
+  let t = snd(p)
+  match fst(p) of
+    HOp(name, ns, k, _) => [plan(ops, row, name, ns, Some(k), false, t)]
+    HOnce(name, ns, _) => [plan(ops, row, name, ns, None, true, t)]
+    HNever(name, ns, _) => [plan(ops, row, name, ns, None, false, t)]
+    HVal(_, _) => reject("install-time value clause")
+    _ => []
+
+-- The return clause of a state handler can produce a pure closure even
+-- when resuming it from the other clauses performs effects. Keep the
+-- common signature on the lambda through subsequent beta reduction.
+fn widen_answer(want : CoreType, c : Comp) : Comp =
+  match (want, c.node) of
+    (TThunk(f), Return(Thunk(lam))) =>
+      match lam.node of
+        Lam(_, _, _) => comp(want, Return(Thunk({ lam | result = f })))
+        _ => c
+    _ => c
+
+fn build_clause(
+  result : CoreType,
+  row : List((String, List(CoreType))),
+  lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
+  p : ArmPlan
+) : ClauseBody ! {Fresh, Refusal} =
+  let r = p.request
+  let params = zip_with(\(name, t) -> local(name, t), p.names, request_args(r))
+  let f = TFunction([], [request_result(r)], result, row)
+  let k = local("resume", TThunk(f))
+  let bindings = zip(p.names, params)
+  let env =
+    match p.resume of
+      Some(key) => Cons((key, k), bindings)
+      None => bindings
+  let term = lower_term(env, p.term)
+  let body =
+    if p.once then
+      let arg = local("answer", term.result)
+      bind_result(term, arg, comp(result, App(comp(f, Force(use_local(k))), [
+          use_local(arg),
+        ])))
+    else
+      widen_answer(result, term)
+  ClauseBody { request = r, params = params, resume = k, body = body }
+
+fn handled_labels(
+  ops : List(Operation),
+  plans : List(ArmPlan)
+) : List((String, List(CoreType))) ! {Refusal} =
+  let labels =
+    foldl(\(ls, p) -> merge_rows(ls, [request_label(p.request)]), [], plans)
+  let missing = filter(
+      \(op) -> any(\(l) -> fst(l) == op.owner, labels) && not(any(\(p) -> p.request.op.name == op.name, plans)),
+      ops,
+    )
+  if not(is_nil(missing)) then
+    reject("partial effect handler")
+  labels
+
+pub fn install(
+  ops : List(Operation),
+  action : Comp,
+  expected : CoreType,
+  arms : List(HandlerArm),
+  terms : List(Term),
+  lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal}
+) : Comp ! {Fresh, Refusal} =
+  if not(length(arms) == length(terms)) then
+    reject("missing handler terms")
+  let pairs = zip(arms, terms)
+  let plans = concat_map(\(p) -> clause_plan(ops, effects_of(action), p), pairs)
+  let x = local("returned", action.result)
+  let raw_ret =
+    match (concat_map(
+          \(p) -> match fst(p) of { HReturn(n, _) => [(n, snd(p))], _ => [] },
+          pairs,
+        )) of
+      [] => comp(action.result, Return(use_local(x)))
+      [(name, t)] => lower_term([(name, x)], t)
+      _ => reject("duplicate return clause")
+  let ret = widen_answer(expected, raw_ret)
+  let ty = expected
+  let cleanup =
+    match (concat_map(
+          \(p) -> match fst(p) of { HFinally(_) => [snd(p)], _ => [] },
+          pairs,
+        )) of
+      [] => None
+      [t] => Some(lower_term([], t))
+      _ => reject("duplicate cleanup clause")
+  let rest = residual(effects_of(action), handled_labels(ops, plans))
+  let outside = merge_rows(
+      effects_of(ret),
+      match cleanup of { None => [], Some(c) => effects_of(c) },
+    )
+  let base = merge_rows(rest, outside)
+  let clauses = map(\(p) -> build_clause(ty, base, lower_term, p), plans)
+  let row =
+    foldl(\(ls, arm) -> merge_rows(ls, effects_of(arm.body)), base, clauses)
+  let final_arms =
+    if row == base then
+      clauses
+    else
+      map(\(p) -> build_clause(ty, row, lower_term, p), plans)
+  comp(ty, Handle(action, x, ret, cleanup, final_arms, row))

@@ -1,6 +1,7 @@
 -- | Resolve the source graph and check its dependency groups in order.
 
 import Coverage (..)
+import Elaborate.Effects (operations_of, cell_operations)
 import Elaborate (elaborate_module)
 import Refusal (Refusal, reject, attempt)
 import Desugar (desugar_decl)
@@ -118,7 +119,7 @@ pub fn infer_program(
       elif not(is_nil(failures)) then
         Err(str_join("\n", failures))
       elif mode == CoreCoverage || mode == EmitCore then
-        match attempt(\() -> emit_project(mode, wired, plans, run)) of
+        match (attempt(\() -> emit_project(deps.entry, mode, wired, plans, run))) of
           Err(msg) => Err(msg)
           Ok(text) => Ok(Report { text = text, complete = true })
       elif mode == ShowSchemes then
@@ -134,6 +135,7 @@ pub fn infer_program(
           )
 
 fn emit_project(
+  entry : String,
   mode : ReportMode,
   wired : List(CtorInfo),
   plans : List(FilePlan),
@@ -143,7 +145,14 @@ fn emit_project(
       \(p) -> method_bodies(p.source.items, { p.methods | env = append(run.solved, p.methods.env) }),
       plans,
     )
+  let operations = concat_map(
+      \(p) -> concat_map(\(i) -> operations_of(if p.source.path == entry then "" else "{p.source.path}.", p.methods.env, i), p.source.items),
+      plans,
+    )
+  let cells =
+    concat_map(\(p) -> concat_map(cell_operations, snd(p).cells), run.checked)
   elaborate_module(
+      append(operations, cells),
       mode == CoreCoverage,
       wired,
       concat_map(\(p) -> p.source.items, plans),
@@ -290,11 +299,65 @@ type Run = Run {
   statuses: List((String, Verdict))
 }
 
+-- Only pull library definitions used by the project into executable Core.
+-- Resolve before collecting references, including private helper calls.
+fn import_key(i : Item) : List(String) =
+  match i of
+    IImport { path = parts, .. } => [str_join(".", parts)]
+    _ => []
+
+fn module_edges(m : ModuleSource) =
+  map(\(key) -> (m.path, key), concat_map(import_key, m.items))
+
+fn library_slice(p : FilePlan, used : Map(String, Unit)) : List(FilePlan) =
+  let members = filter(
+      \(pair) -> set_member("{p.source.path}.{fst(pair).name}", used),
+      p.members,
+    )
+  let effects = filter(
+      \(item) -> match item of { IEffect { .. } => true, _ => false },
+      p.source.items,
+    )
+  if is_nil(members) && is_nil(effects) then
+    []
+  else
+    let source = { p.source | items = effects }
+    [{ p | members = members, source = source, local = [] }]
+
+fn body_edges(d : SourceDecl) =
+  map(\(key) -> (d.decl.name, key), variable_names(d.decl.body))
+
+fn link_inputs(
+  project : Project,
+  sources : List(FilePlan)
+) : List(FilePlan) ! {Fresh, Refusal} =
+  let graph = graph_from_edges(concat_map(module_edges, project.modules))
+  let reachable = set_from_list(graph_reachable(graph, project.entry))
+  let own = set_from_list(map(\(m) -> m.path, project.files))
+  let deps = filter(
+      \(m) -> set_member(m.path, reachable) && not(set_member(m.path, own)),
+      project.modules,
+    )
+  let library = map(\(m) -> plan_file(m, project, CheckCoverage), deps)
+  let roots = concat_map(inputs_of, sources)
+  let edges =
+    concat_map(body_edges, append(roots, concat_map(inputs_of, library)))
+  let root = "$project"
+  let start = map(\(d) -> (root, d.decl.name), roots)
+  let used =
+    set_from_list(graph_reachable(graph_from_edges(append(start, edges)), root))
+  append(sources, concat_map(\(p) -> library_slice(p, used), library))
+
 fn solve_project(
   project : Project,
   mode : ReportMode
 ) : (List(FilePlan), Run) ! {Fresh, Refusal} =
-  let plans = map(\(m) -> plan_file(m, project, mode), project.files)
+  let sources = map(\(m) -> plan_file(m, project, mode), project.files)
+  let plans =
+    if mode == EmitCore then
+      link_inputs(project, sources)
+    else
+      sources
   let inputs = world_entry(project.entry, concat_map(inputs_of, plans))
   let decls = map(\(p) -> (p.decl, p.constant), inputs)
   let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))

@@ -208,6 +208,12 @@ pub fn finish_body(
   let qualified =
     map(\(g) -> { g | cls = nominal_name(g.cls, annotation.tys) }, assumptions)
   Inferred {
+    cells = if record
+      then concat_map(
+          \(event) -> match event of { CellOps(c) => [c], _ => [] },
+          evidence,
+        )
+      else [],
     lets = if record then concat_map(let_scheme, evidence) else [],
     nodes = zip(map(fst, nodes), witnesses),
     qualified = qualified,
