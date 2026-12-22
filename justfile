@@ -1,5 +1,7 @@
 checkout := "../prism"
 compiler := env("PRISM", checkout + "/target/release/prism")
+# Released stage zero still emits a separate LLVM module for every recursive group.
+backend := env("PRISM_SCC_BACKEND", if env("PRISM", "") == "" { "1" } else { "0" })
 
 # Build the development checkout unless an explicit stage-zero binary was supplied.
 stage0:
@@ -22,7 +24,7 @@ stage0:
 
 build: stage0
     mkdir -p target
-    PRISM_SCC_BACKEND=0 "{{compiler}}" src/Main.pr -o target/prism-in-prism
+    PRISM_SCC_BACKEND={{backend}} "{{compiler}}" src/Main.pr -o target/prism-in-prism
 
 test: build
     "{{compiler}}" test --fail-if-no-tests
@@ -32,6 +34,6 @@ test: build
 schemes:
     python3 tests/differential/structured.py "{{compiler}}"
 
-# Run after just build and just schemes. Select rust, stage1, frontend or all.
+# Run after just build and just schemes. Select rust, stage1, incremental, frontend or all.
 benchmark phase="frontend" runs="3":
-    python3 benches/bootstrap.py "{{phase}}" --runs "{{runs}}"
+    PRISM_SCC_BACKEND={{backend}} python3 benches/bootstrap.py "{{phase}}" --runs "{{runs}}"

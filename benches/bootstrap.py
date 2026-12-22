@@ -49,6 +49,10 @@ def measure(name, count, command, cwd, validate=None):
                     validate(output)
                 samples[state].append((elapsed, rss))
                 print(name, state, elapsed, rss, file=sys.stderr, flush=True)
+    report(name, samples)
+
+
+def report(name, samples):
     for state, runs in samples.items():
         print(json.dumps(dict(phase=name, state=state, seconds=median(t for t, _ in runs),
                               peak_mib=max(r for _, r in runs), runs=runs)), flush=True)
@@ -62,7 +66,53 @@ def rust(work):
 def stage1(work):
     compiler = Path(os.environ.get("PRISM", RUST / "target/release/prism")).resolve()
     return ([compiler, "src/Main.pr", "-o", work / "stage1"],
-            dict(os.environ, PRISM_SCC_BACKEND="0", PRISM_STORE_PATH=str(work / "store")))
+            dict(os.environ, PRISM_STORE_PATH=str(work / "store")))
+
+
+def incremental(count):
+    """Time edits in a disposable checkout and verify each against a clean link."""
+    samples = {key: [] for key in ("cold", "warm", "comment", "body", "interface")}
+    for _ in range(count):
+        with TemporaryDirectory(dir=TARGET) as tmp:
+            work = Path(tmp)
+            shutil.copytree(ROOT / "src", work / "src")
+            args, env = stage1(work)
+            infer = work / "src/Infer"
+            pattern = infer / "Pattern.pr"
+            binary = work / "stage1"
+            for state in samples:
+                if state == "comment":
+                    with pattern.open("a") as out:
+                        out.write("\n-- trivia-only edit\n")
+                elif state == "body":
+                    replace_in([pattern], "expanded pattern", "expanded alternative")
+                elif state == "interface":
+                    replace_in(infer.glob("*.pr"), "lookup_scheme(", "get_scheme(")
+                result = sample(args, work, env, work / "output")
+                samples[state].append(result)
+                print("incremental", state, *result, file=sys.stderr, flush=True)
+                if state == "cold":
+                    expected = binary.read_bytes()
+                elif state in ("body", "interface"):
+                    fresh = work / state
+                    fresh.mkdir()
+                    command, clean_env = stage1(fresh)
+                    subprocess.run(command, cwd=work, env=clean_env, check=True)
+                    expected = (fresh / "stage1").read_bytes()
+                if binary.read_bytes() != expected:
+                    raise RuntimeError(f"{state}: incremental binary differs from clean build")
+    report("incremental", samples)
+
+
+def replace_in(paths, old, new):
+    changed = False
+    for path in paths:
+        source = path.read_text()
+        if old in source:
+            path.write_text(source.replace(old, new))
+            changed = True
+    if not changed:
+        raise RuntimeError(f"missing edit target {old!r}")
 
 
 def frontend(verb, entry):
@@ -113,7 +163,7 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--profile", action="store_true",
                         help="collect native counters after each frontend self-check")
-    parser.add_argument("phase", choices=["rust", "stage1", "frontend", "all"])
+    parser.add_argument("phase", choices=["rust", "stage1", "incremental", "frontend", "all"])
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("at least one pair is required")
@@ -131,6 +181,8 @@ def main():
             subprocess.run([binary, "--primitives"], check=True, stdout=subprocess.DEVNULL)
 
         measure("stage1", args.runs, stage1, ROOT, check_binary)
+    if args.phase in ("incremental", "all"):
+        incremental(args.runs)
     if args.phase in ("frontend", "all"):
         if not (TARGET / "scheme-oracle").is_file():
             parser.error("run just schemes first")

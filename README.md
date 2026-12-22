@@ -23,6 +23,10 @@ By default, both commands build the Rust compiler from `../prism`. To use
 an installed compiler, set `export PRISM="$(command -v prism)"` first.
 Tests also require Python 3.
 
+Run `just benchmark incremental 1` after building to time a clean build,
+a repeat build and three edits in a temporary copy. The benchmark compares
+the rebuilt binaries with clean builds.
+
 ## Usage
 
 ```sh
