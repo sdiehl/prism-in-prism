@@ -131,7 +131,7 @@ pub fn check_seed(
 ) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
   check_body(seed, env, ctors, false)
 
-fn check_body(
+pub fn check_body(
   seed : Seed,
   env : List(EnvEntry),
   ctors : List(CtorInfo),
@@ -176,7 +176,7 @@ pub fn finish_decl(
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   finish_body(seed, evidence, env, false)
 
-fn finish_body(
+pub fn finish_body(
   seed : Seed,
   evidence : List(Evidence),
   env : List(EnvEntry),

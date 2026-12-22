@@ -3,6 +3,7 @@ import Core (..)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
 import Data.Foldable (length, elem)
+import Infer.Annotation (unique_strings)
 import Infer.Environment (CtorInfo)
 import Infer.Instance (Inferred)
 import Refusal (Refusal, reject)
@@ -38,6 +39,8 @@ pub fn variables(s : Scheme) : List(Int) =
 pub fn core_type(t : VTy) : CoreType ! {Refusal} =
   match t of
     VInt => TInt
+    VString => TString
+    VTuple(xs) => TTuple(map(core_type, xs))
     VUnit => TUnit
     VBool => TBool
     VVar(key) => TParam(name_id(key))
@@ -63,6 +66,7 @@ fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
   match pair of
     (TParam(id), actual) => [(id, actual)]
     (TData(_, xs), TData(_, ys)) => concat_map(bindings_of, zip(xs, ys))
+    (TTuple(xs), TTuple(ys)) => concat_map(bindings_of, zip(xs, ys))
     (TThunk(x), TThunk(y)) => bindings_of((x, y))
     (TFunction(_, xs, a), TFunction(_, ys, b)) =>
       concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
@@ -86,14 +90,16 @@ fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
       VCon(_, _) => []
       _ => reject("unsupported constructor {info.name}")
   Variant {
+    symbol = info.symbol,
     name = info.name,
+    labels = info.fields,
     tag = tag,
     parent = info.parent,
     params = variables(info.scheme),
     fields = fields
   }
 
-fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
+pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
   let cs = filter(\(c) -> c.parent == name, ctors)
   let first :: _ = cs else reject("no layout for {name}")
   DataDef {
@@ -104,19 +110,17 @@ fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
 
 fn names(t : VTy) : List(String) =
   match t of
+    VTuple(xs) => concat_map(names, xs)
     VCon(n, args) => Cons(n, concat_map(names, args))
     VThunk(CFun(args, CRet(ret, _))) => concat_map(names, Cons(ret, args))
     _ => []
 
 pub fn layouts(
-  items : List(Item),
+  owned : List(CtorInfo),
   ctors : List(CtorInfo),
   infos : List(Inferred)
 ) : List(DataDef) ! {Refusal} =
-  let declared = concat_map(
-      \(i) -> match i of { IData { name = n, .. } => [n], _ => [] },
-      items,
-    )
+  let declared = unique_strings(map(\(c) -> c.parent, owned))
   let used =
     concat_map(\(i) -> concat_map(\(p) -> names(snd(p)), i.nodes), infos)
   let fields = concat_map(
@@ -130,7 +134,19 @@ pub fn layouts(
     ])
   map(\(name) -> layout(name, ctors), append(declared, wired))
 
-pub fn variant_named(data : List(DataDef), key : String) : Option(Variant) =
-  match (filter(\(v) -> v.name == key, concat_map(\(d) -> d.variants, data))) of
+pub fn variant_named(
+  data : List(DataDef),
+  ty : CoreType,
+  key : String
+) : Option(Variant) =
+  match ty of
+    TData(owner, _) => find_variant(filter(\(d) -> d.name == owner, data), key)
+    _ => None
+
+fn find_variant(data : List(DataDef), key : String) : Option(Variant) =
+  match (filter(
+        \(v) -> v.name == key || v.symbol == key,
+        concat_map(\(d) -> d.variants, data),
+      )) of
     [v] => Some(v)
     _ => None

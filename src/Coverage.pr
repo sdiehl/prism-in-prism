@@ -19,6 +19,7 @@ pub type ReportMode
   | CheckCoverage
   | ShowSchemes
   | EmitCore
+  | CoreCoverage
   deriving (Eq)
 
 pub type Audit = Audit {

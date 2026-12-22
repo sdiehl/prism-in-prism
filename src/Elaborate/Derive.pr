@@ -1,0 +1,204 @@
+-- | Generate one ordinary Core function per derived method. Recursive
+-- fields call the same function with their own instantiated evidence.
+import Control.Fresh (Fresh)
+import Core (..)
+import Data.List (..)
+import Data.Foldable (any)
+import Elaborate.Build (..)
+import Elaborate.Dictionary (..)
+import Refusal (Refusal, reject)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+
+pub type Spec = Spec { rule: Rule, layout: DataDef, span: Span }
+
+fn uses(id : Int, t : CoreType) : Bool =
+  match t of
+    TParam(n) => n == id
+    TData(_, args) | TTuple(args) => any(\(a) -> uses(id, a), args)
+    _ => false
+
+fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) =
+  let method =
+    if cls == "Eq" then
+      Some(EqualTo)
+    elif cls == "Ord" then
+      Some(CompareTo)
+    elif cls == "Show" then
+      Some(Render)
+    else
+      None
+  match method of
+    None => []
+    Some(m) =>
+      let fields = concat_map(\(v) -> v.fields, d.variants)
+      let used = filter(\(id) -> any(\(t) -> uses(id, t), fields), d.params)
+      let rule =
+        Rule {
+          method = m,
+          receiver = TData(d.name, map(TParam, d.params)),
+          name = "$derive.{cls}.{d.name}",
+          vars = d.params,
+          needs = map(\(n) -> Need(m, TParam(n)), used)
+        }
+      [Spec { rule = rule, layout = d, span = s }]
+
+fn specs(i : Item, data : List(DataDef)) : List(Spec) ! {Refusal} =
+  match i of
+    IData { ctors = c :: _, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
+      let [d] = filter(\(d) -> any(\(v) -> v.name == c.name, d.variants), data)
+      else
+        reject("ambiguous derived type")
+      concat_map(\(der) -> derive_one(d, s, der.name), ds)
+    _ => []
+
+pub fn derive_specs(
+  items : List(Item),
+  data : List(DataDef)
+) : List(Spec) ! {Refusal} =
+  concat_map(\(i) -> specs(i, data), items)
+
+fn literal(s : String) = comp(TString, Return(TextVal(s)))
+
+fn join_parts(a : Comp, b : Comp) : Comp ! {Fresh, Refusal} =
+  operands([a, b], \(vs) -> comp(TString, TextPrim(JoinText, vs)))
+
+fn render_fields(
+  env : EvidenceScope,
+  v : Variant,
+  xs : List(Local)
+) : Comp ! {Fresh, Refusal} =
+  let record = not(is_nil(v.labels))
+  let start =
+    if record then
+      " \{ "
+    else
+      "("
+  let stop =
+    if record then
+      " \}"
+    else
+      ")"
+  if is_nil(xs) then
+    literal(v.name)
+  else
+    let tags =
+      if record then
+        map(\(l) -> "{l} = ", v.labels)
+      else
+        map(\(_) -> "", xs)
+    let bits = map(
+        \(p) -> join_parts(literal(fst(p)), invoke(env, Need(Render, snd(p).ty), [use_local(snd(p))])),
+        zip(tags, xs),
+      )
+    let first :: more = bits else reject("missing field")
+    let inside =
+      foldl(\(a, b) -> join_parts(a, join_parts(literal(", "), b)), first, more)
+    join_parts(
+        literal(concat(v.name, start)),
+        join_parts(inside, literal(stop)),
+      )
+
+fn compare_fields(
+  env : EvidenceScope,
+  m : DictMethod,
+  pairs : List((Local, Local))
+) : Comp ! {Fresh, Refusal} =
+  match pairs of
+    [] =>
+      if m == EqualTo then
+        comp(TBool, Return(BoolVal(true)))
+      else
+        comp(TInt, Return(IntVal(0)))
+    (x, y) :: rest =>
+      let first = invoke(env, Need(m, x.ty), [use_local(x), use_local(y)])
+      let next = compare_fields(env, m, rest)
+      let test = local("answer", first.result)
+      let same = use_local(test)
+      if m == EqualTo then
+        bind_result(
+            first,
+            test,
+            comp(TBool, IfThenElse(same, next, comp(TBool, Return(same)))),
+          )
+      else
+        let zero = local("equal", TBool)
+        let branch = comp(
+            TInt,
+            IfThenElse(use_local(zero), next, comp(TInt, Return(same))),
+          )
+        bind_result(
+            first,
+            test,
+            bind_result(
+                comp(TBool, IntPrim(IntEq, same, IntVal(0))),
+                zero,
+                branch,
+              ),
+          )
+
+fn unpack(v : Variant) : (Branch, List(Local)) ! {Fresh} =
+  let xs = map(\(t) -> local("field", t), v.fields)
+  (Unpack(v, map(TParam, v.params), map(Some, xs)), xs)
+
+fn right_arm(
+  env : EvidenceScope,
+  m : DictMethod,
+  v : Variant,
+  xs : List(Local),
+  w : Variant
+) : (Branch, Comp) ! {Fresh, Refusal} =
+  let (pat, ys) = unpack(w)
+  let body =
+    if v.tag == w.tag then
+      compare_fields(env, m, zip(xs, ys))
+    elif m == EqualTo then
+      comp(TBool, Return(BoolVal(false)))
+    else
+      comp(TInt, Return(IntVal(if v.tag < w.tag then -1 else 1)))
+  (pat, body)
+
+fn left_arm(
+  env : EvidenceScope,
+  s : Spec,
+  others : List(Local),
+  v : Variant
+) : (Branch, Comp) ! {Fresh, Refusal} =
+  let (pat, xs) = unpack(v)
+  match others of
+    [] => (pat, render_fields(env, v, xs))
+    [y] =>
+      let m = s.rule.method
+      let arms = map(\(w) -> right_arm(env, m, v, xs, w), s.layout.variants)
+      (
+          pat,
+          comp(
+              if m == EqualTo then TBool else TInt,
+              Switch(use_local(y), arms),
+            ),
+        )
+    _ => reject("invalid derived signature")
+
+pub fn derive_body(
+  s : Spec,
+  rules : List(Rule)
+) : (CoreFn, Span) ! {Fresh, Refusal} =
+  let r = s.rule
+  let ds = map(evidence_param, r.needs)
+  let env = EvidenceScope { params = ds, rules = rules }
+  let TFunction(_, args, ret) = method_type(r.method, r.receiver)
+  else
+    reject("invalid method")
+  let xs = map(\(t) -> local("input", t), args)
+  let x :: rest = xs else reject("missing receiver")
+  let arms = map(\(v) -> left_arm(env, s, rest, v), s.layout.variants)
+  let body = comp(ret, Switch(use_local(x), arms))
+  (
+      CoreFn {
+        name = r.name,
+        variables = r.vars,
+        params = append(map(snd, ds), xs),
+        body = body
+      },
+      s.span,
+    )

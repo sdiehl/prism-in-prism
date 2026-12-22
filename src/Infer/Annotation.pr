@@ -587,6 +587,7 @@ fn ctor_info(
             _ => v_fun(params, c_ret(result, row_closed([])))
         Scheme { tyvars = binders, rowvars = [], body = body }
   CtorInfo {
+    symbol = ctor.name,
     name = ctor.name,
     parent = parent,
     fields = labels,

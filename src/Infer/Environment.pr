@@ -31,6 +31,7 @@ pub let want_annotation_row : String = "known declaration row"
 -- only so a use of it can be reported as uncovered. Its approximate scheme is
 -- never handed to inference.
 pub type CtorInfo = CtorInfo {
+  symbol: String,
   name: String,
   parent: String,
   fields: List(String),

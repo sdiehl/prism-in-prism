@@ -117,10 +117,8 @@ pub fn infer_program(
         Ok(render_coverage(append(support, files_checked)))
       elif not(is_nil(failures)) then
         Err(str_join("\n", failures))
-      elif mode == EmitCore then
-        match (attempt(
-              \() -> elaborate_module(items, concat_map(inputs_of, plans), run.checked),
-            )) of
+      elif mode == CoreCoverage || mode == EmitCore then
+        match attempt(\() -> emit_project(mode, wired, plans, run)) of
           Err(msg) => Err(msg)
           Ok(text) => Ok(Report { text = text, complete = true })
       elif mode == ShowSchemes then
@@ -134,6 +132,26 @@ pub fn infer_program(
               complete = true
             },
           )
+
+fn emit_project(
+  mode : ReportMode,
+  wired : List(CtorInfo),
+  plans : List(FilePlan),
+  run : Run
+) : String ! {Fresh, Refusal} =
+  let methods = concat_map(
+      \(p) -> method_bodies(p.source.items, { p.methods | env = append(run.solved, p.methods.env) }),
+      plans,
+    )
+  elaborate_module(
+      mode == CoreCoverage,
+      wired,
+      concat_map(\(p) -> p.source.items, plans),
+      concat_map(inputs_of, plans),
+      run.checked,
+      concat_map(\(p) -> p.local, plans),
+      methods,
+    )
 
 fn audit_errors(report : Audit) : List(String) =
   let errors = append(report.issues, concat_map(body_error, report.findings))
@@ -170,6 +188,7 @@ fn source_headers(
     )
 
 type FilePlan = FilePlan {
+  local: List(CtorInfo),
   methods: MethodScope,
   source: ModuleSource,
   members: List((Decl, Result(SourceDecl, Verdict))),
@@ -311,7 +330,9 @@ fn check_group(
   mode : ReportMode
 ) : Run ! {Fresh, Refusal} =
   let inputs = map(\(p) -> source_input(fst(p).name, index, run.solved), group)
-  match run_tc(\() -> infer_group_nodes(inputs, mode == EmitCore)) of
+  match (run_tc(
+        \() -> infer_group_nodes(inputs, mode == EmitCore || mode == CoreCoverage),
+      )) of
     Err(err) if mode == CheckCoverage =>
       let failures =
         map(\(d) -> (d.decl.name, failure_status(err, d.ctors, [])), inputs)
@@ -322,7 +343,7 @@ fn check_group(
     Ok(done) =>
       let solved =
         foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
-      if mode == EmitCore then
+      if mode == EmitCore || mode == CoreCoverage then
         { run | solved = solved, checked = append(done, run.checked) }
       elif mode == CheckCoverage then
         let statuses = map(\(p) -> (fst(p), Checked), done)
@@ -460,6 +481,9 @@ fn resolve_file(
       decls,
     )
   FilePlan {
+    local = if m.path == project.entry
+      then context.local
+      else map(\(c) -> { c | symbol = "{m.path}.{c.name}" }, context.local),
     source = m,
     members = members,
     issues = issues,

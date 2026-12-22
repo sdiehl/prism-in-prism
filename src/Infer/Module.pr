@@ -1,5 +1,6 @@
 -- | Import and export interfaces, derive instances and check module bodies.
 
+import Refusal (Refusal, reject, or_reject)
 import Coverage (..)
 import Desugar (desugar_decl, lower_helpers)
 import Resolve (ModuleSource, Names, resolve_one)
@@ -705,8 +706,9 @@ fn method_verdict(
           match resolve_method(d, scope.globals) of
             Err(msg) => Rejected(msg)
             Ok(decl) =>
-              let checked =
-                run_tc(\() -> check_method(decl, head, ctx, param, m.ty, scope))
+              let checked = run_tc(
+                  \() -> check_method(decl, head, ctx, param, m.ty, scope, false),
+                )
               method_result(checked)
         _ => Rejected("unknown class method {d.name}")
     _ => Rejected("unknown instance class")
@@ -734,7 +736,8 @@ fn check_method(
   ctx : List(Constraint),
   param : String,
   signature : Ty,
-  scope : MethodScope
+  scope : MethodScope,
+  record : Bool
 ) : Inferred ! {Fresh, Solve(Sol), TcFail} =
   match signature of
     TyFun(args, row, ret) =>
@@ -759,7 +762,12 @@ fn check_method(
         let decl = { d | params = params, ret = Some(ret), eff = Some(row) }
         let goals = map(\(c) -> goal_of(c, names), ctx)
         let seed = annotated_seed(decl, false, ann, goals)
-        finish_decl(seed, check_seed(seed, scope.env, scope.ctors), scope.env)
+        finish_body(
+            seed,
+            check_body(seed, scope.env, scope.ctors, record),
+            scope.env,
+            record,
+          )
     _ => tc_fail(Mismatch("method signature", d.name))
 
 -- Bind each predicate argument under the very same quantifiers as the
@@ -1003,3 +1011,69 @@ pub fn with_failure(env : List(EnvEntry)) : List(EnvEntry) ! {Fresh} =
   let scheme =
     Scheme { tyvars = [answer], rowvars = [], body = v_fun([], result) }
   env_put_operation("fail", scheme, env)
+
+-- The executable method uses the same rigid instance head and class
+-- signature as the ordinary check. Only Core emission retains witnesses.
+pub type Implementation = Implementation {
+  cls: String,
+  method: String,
+  input: SourceDecl,
+  info: Inferred
+}
+
+pub fn method_bodies(
+  items : List(Item),
+  scope : MethodScope
+) : List(Implementation) ! {Fresh, Refusal} =
+  let classes = class_scope(scope.env, scope.dependencies)
+  concat_map(\(i) -> instance_bodies(i, classes, scope), items)
+
+fn instance_bodies(
+  i : Item,
+  classes : List(Item),
+  scope : MethodScope
+) : List(Implementation) ! {Fresh, Refusal} =
+  match i of
+    IInstance { cls = cls, decls = ds, .. } =>
+      let c :: _ = filter(\(x) -> declares_class(cls, x), classes)
+      else
+        reject("missing class {cls}")
+      map(\(d) -> method_body(i, c, d, scope), ds)
+    _ => []
+
+fn method_body(
+  i : Item,
+  c : Item,
+  d : Decl,
+  scope : MethodScope
+) : Implementation ! {Fresh, Refusal} =
+  match (i, c) of
+    (
+      IInstance { name = n, cls = cls, head = head, context = ctx, .. },
+      IClass { param = param, methods = ms, .. }
+    ) =>
+      let [m] = filter(\(m) -> m.name == d.name, ms)
+      else
+        reject("unknown method {d.name}")
+      let decl = or_reject(resolve_method(d, scope.globals))
+      let checked =
+        run_tc(\() -> check_method(decl, head, ctx, param, m.ty, scope, true))
+      match checked of
+        Err(e) => reject(diagnostic(e))
+        Ok(info) =>
+          let key = "$instance.{n}.{d.name}"
+          let input =
+            SourceDecl {
+              decl = { decl | name = key },
+              constant = false,
+              scope = scope.env,
+              ctors = scope.ctors,
+              display = Some(key)
+            }
+          Implementation {
+            cls = cls,
+            method = d.name,
+            input = input,
+            info = info
+          }
+    _ => reject("missing class or instance")

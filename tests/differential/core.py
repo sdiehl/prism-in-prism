@@ -14,9 +14,17 @@ FRONTEND = ROOT / "target/prism-in-prism"
 
 CASES = {
     "Adder": 42, "Boxed": 42, "Branch": 45, "Capture": 23, "Compose": 42,
+    "Arithmetic": 42, "Derived": 22, "Dictionaries": 35, "Instance": 42,
+    "Render": "Score { points = 42, live = true }",
+    "Manual": 42, "Point": 23, "Products": 42, "Main": 42,
     "Factorial": 720, "Generic": 40, "Identity": 17, "List": 25,
     "Local": 31, "Map": 6, "Maybe": 13, "Result": 110, "Tree": 42,
 }
+
+
+def fixture(name):
+    directory = "coremodules" if name == "Main" else "core"
+    return ROOT / "fixtures" / directory / f"{name}.pr"
 
 
 def emit(path, empty):
@@ -28,6 +36,7 @@ def check_frontend():
     with TemporaryDirectory() as tmp:
         empty = Path(tmp)
         paths = sorted((ROOT / "fixtures/core").glob("*.pr"))
+        paths.append(fixture("Main"))
         assert {path.stem for path in paths} == CASES.keys()
         for path in paths:
             result = emit(path, empty)
@@ -42,13 +51,43 @@ def check_frontend():
                 assert {"Ctor", "Case", "Type", "Lam", "Force", "App"} <= set(tokens)
             for function in module["functions"]:
                 lo, hi = function["span"]
-                assert 0 <= lo < hi <= path.stat().st_size
-                assert function["tokens"][0].encode() in path.read_bytes()[lo:hi]
+                name = function["tokens"][0]
+                owner = path
+                if path.stem == "Main" and "." in name:
+                    owner = path.with_name(name.partition(".")[0] + ".pr")
+                assert 0 <= lo < hi <= owner.stat().st_size
+                source = owner.read_bytes()[lo:hi]
+                if name.startswith("$derive."):
+                    assert b"deriving" in source
+                else:
+                    assert name.split(".")[-1].encode() in source
+            if path.stem == "Main":
+                names = {f["tokens"][0] for f in module["functions"]}
+                assert {"RightSide.Pair", "LeftSide.Pair"} <= set(module["declarations"])
+                assert {"RightSide.helper", "LeftSide.helper"} <= names
+            if path.stem == "Dictionaries":
+                tokens = module["functions"][0]["tokens"]
+                assert "Force" in tokens and "App" in tokens
+            report = subprocess.run(
+                [FRONTEND, "core-coverage", "--lib", RUST / "lib", path],
+                env={"PATH": str(empty)}, cwd=empty, capture_output=True, text=True, check=True,
+            )
+            rows = [line.split("\t") for line in report.stdout.splitlines()]
+            assert rows and all(row[1] == "elaborated" for row in rows), (path, rows)
+            if path.stem == "Main":
+                assert len(rows) == 5
+        partial = empty / "Partial.pr"
+        partial.write_text("fn ok() = 1\nfn bad() = println(1)\n")
+        report = subprocess.check_output(
+            [FRONTEND, "core-coverage", "--lib", RUST / "lib", partial], text=True,
+        )
+        assert "Partial.ok\telaborated" in report and "Partial.bad\trefused\t" in report, report
         for source in [
             "fn main() = println(missing)",
             "fn main() = println(1 + true)",
             "fn main() = println(4611686018427387904)",
-            "fn main() = println(1 / 2)",
+            "fn main() = println((1, 2))",
+            "fn main() = println(show(1) + 2)",
             "fn main() = println(true)",
             "fn main() = println(match Some(1) of { Some(x) => x })",
             "fn main() = println(match Some(1) of { Some(x) => x + true, _ => 0 })",
@@ -69,9 +108,9 @@ def check_native(compiler, bridge):
         folder = Path(tmp)
         empty = folder / "empty"
         empty.mkdir()
-        for name, number in CASES.items():
-            expected = f"{number}\n".encode()
-            path = ROOT / "fixtures/core" / f"{name}.pr"
+        for name, value in CASES.items():
+            expected = f"{value}\n".encode()
+            path = fixture(name)
             result = emit(path, empty)
             assert result.returncode == 0, result.stderr
             candidate, reference = folder / "candidate", folder / "reference"

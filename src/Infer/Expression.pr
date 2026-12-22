@@ -776,7 +776,11 @@ fn infer_node(
       let operand =
         match value.node of
           EInt(_, suffix) =>
-            integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
+            let t =
+              integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
+            if scope.record_types then
+              tell(NodeType(value, t))
+            t
           _ => zonk_v(synth_expr(value, ambient, scope))
       match operand of
         VInt | VFloat => operand

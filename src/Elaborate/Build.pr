@@ -1,0 +1,27 @@
+-- | Builders that preserve source evaluation order.
+import Core (..)
+import Control.Fresh (Fresh)
+import Data.List (..)
+import Refusal (Refusal, reject)
+
+pub fn comp(ty : CoreType, node : CompNode) = Comp { result = ty, node = node }
+
+pub fn bind_result(first : Comp, x : Local, rest : Comp) =
+  comp(rest.result, Bind(first, x, rest))
+
+-- Evaluate operands once in source order, then pass values to the node.
+pub fn operands(
+  args : List(Comp),
+  finish : (List(Value)) -> Comp ! {Refusal}
+) : Comp ! {Fresh, Refusal} =
+  let slots = map(\(arg) -> local("arg", arg.result), args)
+  let body = finish(map(use_local, slots))
+  foldr(
+      \(pair, rest) -> bind_result(fst(pair), snd(pair), rest),
+      body,
+      zip(args, slots),
+    )
+
+pub fn suspend(ids : List(Int), params : List(Local), body : Comp) : Comp =
+  let fn_ty = TFunction(ids, map(\(x) -> x.ty, params), body.result)
+  comp(TThunk(fn_ty), Return(Thunk(comp(fn_ty, Lam(ids, params, body)))))

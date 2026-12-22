@@ -10,6 +10,8 @@ pub type LocalSpace = LocalTag
 pub type CoreType
   = TUnit
   | TInt
+  | TString
+  | TTuple(List(CoreType))
   | TBool
   | TParam(Int)
   | TData(String, List(CoreType))
@@ -18,7 +20,9 @@ pub type CoreType
   deriving (Eq, Show)
 
 pub type Variant = Variant {
+  symbol: String,
   name: String,
+  labels: List(String),
   parent: String,
   tag: Int,
   params: List(Int),
@@ -33,6 +37,7 @@ pub type DataDef = DataDef {
 
 pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
   match t of
+    TTuple(xs) => TTuple(map(\(x) -> replace_types(env, x), xs))
     TParam(n) => replacement(n, env)
     TData(name, args) =>
       TData(name, map(\(arg) -> replace_types(env, arg), args))
@@ -66,6 +71,8 @@ pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
 pub type Value
   = UnitVal
   | IntVal(Int)
+  | TextVal(String)
+  | Product(List(CoreType), List(Value))
   | BoolVal(Bool)
   | Var(Name(LocalSpace), CoreType, List(CoreType))
   | Thunk(Comp)
@@ -81,15 +88,39 @@ pub type IntOp
   | IntMul
   | IntEq
   | IntLt
+  | IntDiv
+  | IntRem
+  | IntNe
+  | IntLe
+  | IntGe
+  | IntGt
 
 pub fn op_result(op : IntOp) : CoreType =
   match op of
-    IntEq | IntLt => TBool
-    IntAdd | IntSub | IntMul => TInt
+    IntEq | IntLt | IntNe | IntLe | IntGe | IntGt => TBool
+    IntAdd | IntSub | IntMul | IntDiv | IntRem => TInt
+
+pub type TextOp
+  = JoinText
+  | TextSize
+  | SameText
+  | CompareText
+  | RenderInt
+  | ByteSize
+  deriving (Eq)
+
+pub fn text_signature(op : TextOp) =
+  match op of
+    JoinText => ([TString, TString], TString)
+    TextSize | ByteSize => ([TString], TInt)
+    SameText => ([TString, TString], TBool)
+    CompareText => ([TString, TString], TInt)
+    RenderInt => ([TInt], TString)
 
 pub type Branch
   = Otherwise
   | Whole(Local)
+  | Split(List(Local))
   | Unpack(Variant, List(CoreType), List(Option(Local)))
 
 pub type CompNode
@@ -103,6 +134,8 @@ pub type CompNode
   | Direct(String, List(CoreType), List(Value))
   | Switch(Value, List((Branch, Comp)))
   | PrintInt(Value)
+  | PrintText(Value)
+  | TextPrim(TextOp, List(Value))
   | Newline
 
 pub type CoreFn = CoreFn {
@@ -157,6 +190,10 @@ fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
   match v of
     UnitVal => TUnit
     IntVal(_) => TInt
+    TextVal(_) => TString
+    Product(ts, xs) =>
+      arguments(scope, ts, xs)
+      TTuple(ts)
     BoolVal(_) => TBool
     Var(key, claimed, types) =>
       match lookup(scope.locals, key) of
@@ -243,10 +280,17 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
       let _checked =
         map(\(arm) -> expect_type(result, check_arm(scope, ty, arm)), rest)
       result
+    PrintText(v) =>
+      expect_type(TString, value_type(scope, v))
+      TUnit
     PrintInt(v) =>
       expect_type(TInt, value_type(scope, v))
       TUnit
     Newline => TUnit
+    TextPrim(op, vs) =>
+      let (args, ret) = text_signature(op)
+      arguments(scope, args, vs)
+      ret
     IntPrim(op, a, b) =>
       expect_type(TInt, value_type(scope, a))
       expect_type(TInt, value_type(scope, b))
@@ -260,6 +304,9 @@ fn check_arm(
   let inner =
     match fst(arm) of
       Otherwise => scope
+      Split(xs) =>
+        expect_type(ty, TTuple(map(\(x) -> x.ty, xs)))
+        parameters(scope, xs)
       Whole(x) =>
         expect_type(ty, x.ty)
         extend(scope, x)

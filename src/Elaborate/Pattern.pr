@@ -37,10 +37,37 @@ fn consume(x : Local, row : Clause, more : List(Pat)) : Clause ! {Refusal} =
       _ => row.bindings
   { row | patterns = append(more, rest), bindings = bindings }
 
+fn field_pattern(
+  fs : List(PatField),
+  partial : Bool,
+  label : String
+) : Pat ! {Refusal} =
+  match filter(\(f) -> f.name == label, fs) of
+    [f] => f.pat.node
+    [] if partial => PWild
+    _ => reject("missing record field {label}")
+
+fn tuple_row(x : Local, n : Int, row : Clause) : Clause ! {Refusal} =
+  match first_pat(row) of
+    PTuple(ps) if length(ps) == n => consume(x, row, map(node_of, ps))
+    PVar(_) | PWild => consume(x, row, replicate(n, PWild))
+    _ => reject("invalid tuple pattern")
+
 fn specialize(x : Local, v : Variant, row : Clause) : List(Clause) ! {Refusal} =
   match first_pat(row) of
+    PRecord(name, fs, partial) =>
+      if name == v.name || name == v.symbol then
+        [
+            consume(
+                x,
+                row,
+                map(\(label) -> field_pattern(fs, partial, label), v.labels),
+              ),
+          ]
+      else
+        []
     PCtor(name, fields) =>
-      if name == v.name then
+      if name == v.name || name == v.symbol then
         [consume(x, row, map(node_of, fields))]
       else
         []
@@ -93,6 +120,14 @@ fn decide(
               map(\(v) -> case_arm(m, x, args, rest, rows, v), d.variants)
             let (_, body) :: _ = arms else reject("empty datatype")
             Comp { result = body.result, node = Switch(use_local(x), arms) }
+          TTuple(ts) =>
+            let xs = map(\(t) -> local("item", t), ts)
+            let next = map(\(r) -> tuple_row(x, length(ts), r), rows)
+            let body = decide(m, append(xs, rest), next)
+            Comp {
+              result = body.result,
+              node = Switch(use_local(x), [(Split(xs), body)])
+            }
           TBool =>
             let yes = decide(m, rest, boolean_rows(x, rows, true))
             let no = decide(m, rest, boolean_rows(x, rows, false))

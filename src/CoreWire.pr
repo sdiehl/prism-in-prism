@@ -34,6 +34,10 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
   match t of
     TUnit => tag("Unit")
     TInt => tag("Int")
+    TString => tag("Str")
+    TTuple(xs) =>
+      tag("Tuple")
+      vector(source_type, xs)
     TBool => tag("Bool")
     TParam(id) =>
       tag("Var")
@@ -99,6 +103,14 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
     UnitVal =>
       write_type(TUnit)
       tag("Unit")
+    TextVal(s) =>
+      write_type(TString)
+      tag("Str")
+      tag(s)
+    Product(ts, xs) =>
+      write_type(TTuple(ts))
+      tag("Tuple")
+      vector(write_value, xs)
     IntVal(i) =>
       write_type(TInt)
       tag("Int")
@@ -115,7 +127,7 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
     Packed(variant, types, fields) =>
       write_type(TData(variant.parent, types))
       tag("Ctor")
-      tag(variant.name)
+      tag(variant.symbol)
       tell(JInt(variant.tag))
       vector(type_argument, types)
       vector(write_value, fields)
@@ -127,7 +139,7 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
 -- Only main may print. All direct callees and suspended bodies are pure.
 fn performs_io(c : Comp) : Bool =
   match c.node of
-    PrintInt(_) | Newline => true
+    PrintText(_) | PrintInt(_) | Newline => true
     Switch(_, arms) => any(\(a) -> performs_io(snd(a)), arms)
     Bind(a, _, b) => performs_io(a) || performs_io(b)
     IfThenElse(_, a, b) => performs_io(a) || performs_io(b)
@@ -170,6 +182,10 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag(name)
       vector(type_argument, types)
       vector(write_value, args)
+    PrintText(v) =>
+      tag("Io")
+      tag("PrintS")
+      vector(write_value, [v])
     PrintInt(v) =>
       tag("Io")
       tag("Print")
@@ -178,6 +194,17 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Io")
       tag("PrintNl")
       tell(JInt(0))
+    TextPrim(op, vs) =>
+      tag("StrBuiltin")
+      match op of
+        JoinText => tag("Concat")
+        TextSize => tag("StrLen")
+        SameText => tag("StrEq")
+        CompareText => tag("StrCmp")
+        RenderInt => tag("ShowInt")
+        ByteSize => tag("ByteLen")
+      tell(JInt(0))
+      vector(write_value, vs)
     IntPrim(op, a, b) =>
       tag("Prim")
       match op of
@@ -186,6 +213,12 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
         IntMul => tag("Mul")
         IntEq => tag("Eq")
         IntLt => tag("Lt")
+        IntGt => tag("Gt")
+        IntLe => tag("Le")
+        IntGe => tag("Ge")
+        IntNe => tag("Ne")
+        IntDiv => tag("Div")
+        IntRem => tag("Rem")
       write_value(a)
       write_value(b)
 
@@ -199,18 +232,21 @@ fn optional_local(x : Option(Local)) =
 fn write_arm(arm : (Branch, Comp)) : Unit ! {Writer(Json)} =
   match fst(arm) of
     Otherwise => tag("Wild")
+    Split(xs) =>
+      tag("Tuple")
+      vector(optional_local, map(Some, xs))
     Whole(x) =>
       tag("Var")
       write_local(x)
     Unpack(v, types, fields) =>
       tag("Ctor")
-      tag(v.name)
+      tag(v.symbol)
       vector(type_argument, types)
       vector(optional_local, fields)
   write_comp(snd(arm))
 
 fn write_variant(v : Variant) =
-  tag(v.name)
+  tag(v.symbol)
   vector(source_type, v.fields)
 
 fn write_data(d : DataDef) =
