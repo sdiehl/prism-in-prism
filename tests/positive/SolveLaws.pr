@@ -677,3 +677,63 @@ test fn open_row_absorbs_any_use() =
   match (quickcheck(gen_pair(gen_labels(), gen_labels()), prop_absorb_into_open)) of
     Passed(_n) => ()
     Failed(_x, _i, _s, _z) => fail()
+
+fn share_open_tails() : Bool ! {Solve(Sol), TcFail} =
+  let x = fresh_row_meta()
+  let y = fresh_row_meta()
+  let a = row_open([label0("A")], x)
+  let b = row_open([label0("A")], y)
+  unify_row(a, b)
+  match (x, y) of
+    (TailMeta(i), TailMeta(j)) =>
+      let shared = sv_root(i) == sv_root(j)
+      unify_row(row_open([], x), row_closed([label0("B")]))
+      shared && zonk_row(b) == zonk_row(a)
+    _ => false
+
+test fn matching_open_rows_share_their_tail() =
+  expect_equal(Ok(true), run_tc(\() -> share_open_tails()))
+
+fn keep_residual(flip : Bool) : Bool ! {Solve(Sol), TcFail} =
+  let x = fresh_row_meta()
+  let y = fresh_row_meta()
+  let a = row_open([], x)
+  let b = row_open([label0("A")], y)
+  if flip then
+    unify_row(a, b)
+  else
+    unify_row(b, a)
+  zonk_row(a) == b && zonk_row(b) == b
+
+test fn one_sided_difference_keeps_the_existing_tail() =
+  expect_equal(Ok(true), run_tc(\() -> keep_residual(true)))
+  expect_equal(Ok(true), run_tc(\() -> keep_residual(false)))
+
+-- The two namespaces can have the same numeric identity. Overlapping keys
+-- belong to the first substitution, including inside effect arguments.
+test fn composition_rewrites_rows_and_types_once() =
+  let (x, y) = ty_names()
+  let r = row_name()
+  let label = Label { name = "State", args = [VVar(y)] }
+  let first =
+    subst_row(subst_ty(subst_empty, x, VVar(y)), r, row_closed([label]))
+  let next = subst_ty(subst_ty(subst_empty, x, VBool), y, VInt)
+  let second = subst_row(next, r, row_closed([label0("Wrong")]))
+  let ty = v_fun([VVar(x), VVar(y)], c_ret(VVar(x), row_open([], TailVar(r))))
+  let expected =
+    v_fun([VInt, VInt], c_ret(VInt, row_closed([{ label | args = [VInt] }])))
+  expect_equal(expected, apply_v(subst_compose(second, first), ty))
+
+fn nested_binder() : (VTy, VTy) ! {Fresh} =
+  let b = mint_ty()
+  let x = bound_name(b)
+  let y = bound_name(mint_ty())
+  let s = subst_ty(subst_ty(subst_empty, x, VBool), y, VString)
+  let body = VCon("Pair", [VVar(x), VVar(y)])
+  let ty = VTuple([VForall(b, body), VVar(x)])
+  let expected = VTuple([VForall(b, VCon("Pair", [VVar(x), VString])), VBool])
+  (expected, apply_v(s, ty))
+
+test fn substitution_restores_scope_after_forall() =
+  let (expected, actual) = run_fresh(nested_binder)
+  expect_equal(expected, actual)

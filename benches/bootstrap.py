@@ -82,9 +82,37 @@ def revision(path):
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
 
 
+def profile(entry, validate):
+    """Collect native counters separately so instrumentation cannot affect timings."""
+    fields = ("cells allocated", "cell bytes allocated", "rc increments",
+              "rc decrements", "eff ops allocated", "drive steps")
+    with TemporaryDirectory(dir=TARGET) as tmp:
+        work = Path(tmp)
+        command, env = frontend("coverage", entry)(work)
+        env.update(PRISM_ALLOC_STATS="1", PRISM_RC_STATS="1",
+                   PRISM_EFFOP_STATS="1", PRISM_DRIVE_STATS="1")
+        output = work / "output"
+        with output.open("wb") as stream:
+            run = subprocess.run(command, cwd=TARGET, env=env, stdout=stream,
+                                 stderr=subprocess.PIPE, text=True, check=True)
+        validate(output)
+        counters = {}
+        for line in run.stderr.splitlines():
+            prefix, _, rest = line.partition(" ")
+            value, _, field = rest.partition(" ")
+            if prefix == "prism:" and field in fields:
+                counters[field] = int(value)
+        missing = set(fields) - counters.keys()
+        if missing:
+            raise RuntimeError(f"{entry}: missing runtime counters {sorted(missing)}")
+        print(json.dumps(dict(entry=entry, counters=counters)), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--profile", action="store_true",
+                        help="collect native counters after each frontend self-check")
     parser.add_argument("phase", choices=["rust", "stage1", "frontend", "all"])
     args = parser.parse_args()
     if args.runs < 1:
@@ -122,6 +150,8 @@ def main():
                         raise RuntimeError(f"{entry}: nondeterministic {verb}")
 
                 measure(f"{verb} {entry}", args.runs, frontend(verb, entry), TARGET, validate)
+                if verb == "coverage" and args.profile:
+                    profile(entry, validate)
 
 
 if __name__ == "__main__":

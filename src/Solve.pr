@@ -195,6 +195,19 @@ fn applied(head : VTy, args : List(VTy)) : VTy =
     VCon(name, prefix) => VCon(name, append(prefix, args))
     _ => VApp(head, args)
 
+-- | Expose the outer constructor for dispatch. Quantified bodies must
+-- be fully solved before capture checks and rigid substitution.
+pub fn zonk_head(ty : VTy) : VTy ! {Solve(Sol)} =
+  match ty of
+    VMeta(a) =>
+      match sv_find(a) of
+        Some((_, TySolved(t))) => zonk_head(t)
+        Some((root, _)) => VMeta(root)
+        None => ty
+    VApp(h, args) => applied(zonk_head(h), args)
+    VForall(_, _) => zonk_v(ty)
+    _ => ty
+
 -- | Chase every solved metavariable in a value type to its solution.
 pub fn zonk_v(ty : VTy) : VTy ! {Solve(Sol)} =
   match ty of
@@ -282,14 +295,13 @@ pub fn apply_v(s : Subst, ty : VTy) : VTy =
         Some(t) => t
         None => ty
     VApp(h, args) => applied(apply_v(s, h), map(\(t) -> apply_v(s, t), args))
-    VCon(name, args) => VCon(name, map(\(t) -> apply_v(s, t), args))
-    VUsage(body, facts) => VUsage(apply_v(s, body), facts)
     VForall(b, body) =>
       VForall(b, apply_v({ s | tys = map_delete(bound_name(b), s.tys) }, body))
-    VTuple(items) => VTuple(map(\(t) -> apply_v(s, t), items))
     VRow(r) => VRow(apply_row(s, r))
     VThunk(c) => VThunk(apply_c(s, c))
-    other => other
+    VInt | VFloat | VBool | VUnit | VString | VNat(_) | VMeta(_) | VCon(_, []) =>
+      ty
+    other => traverse_children(other, \(child) -> apply_v(s, child))
 
 -- | Apply a substitution to a computation type.
 pub fn apply_c(s : Subst, c : CTy) : CTy =
@@ -301,73 +313,34 @@ pub fn apply_c(s : Subst, c : CTy) : CTy =
 -- | Apply a substitution to a row, growing it with whatever labels a mapped
 -- tail brings.
 pub fn apply_row(s : Subst, r : Row) : Row =
-  let applied = map(\(l) -> apply_label(s, l), r.labels)
+  let labels =
+    map(\(l) -> { l | args = map(\(t) -> apply_v(s, t), l.args) }, r.labels)
   match r.tail of
     TailVar(v) =>
       match map_lookup(v, s.rows) of
-        Some(grown) =>
-          Row { labels = append(applied, grown.labels), tail = grown.tail }
-        None => Row { labels = applied, tail = r.tail }
-    _ => Row { labels = applied, tail = r.tail }
-
-fn apply_label(s : Subst, l : Label) : Label =
-  Label { name = l.name, args = map(\(t) -> apply_v(s, t), l.args) }
+        Some(grown) => { grown | labels = append(labels, grown.labels) }
+        None => { r | labels = labels }
+    _ => { r | labels = labels }
 
 -- | The substitution equal to applying `first` and then `second`.
 pub fn subst_compose(second : Subst, first : Subst) : Subst =
-  Subst { tys = compose_tys(second, first), rows = compose_rows(second, first) }
+  Subst {
+    tys = compose_bindings(\(t) -> apply_v(second, t), first.tys, second.tys),
+    rows = compose_bindings(\(r) -> apply_row(second, r), first.rows, second.rows)
+  }
 
-fn compose_tys(second : Subst, first : Subst) : Map(Name(TyVarSpace), VTy) =
-  let mapped = ct_mapped(second, map_to_list(first.tys), map_empty)
-  ct_keep(first, map_to_list(second.tys), mapped)
-
-fn ct_mapped(
-  second : Subst,
-  entries : List((Name(TyVarSpace), VTy)),
-  acc : Map(Name(TyVarSpace), VTy)
-) : Map(Name(TyVarSpace), VTy) =
-  match entries of
-    [] => acc
-    (v, t) :: rest =>
-      ct_mapped(second, rest, map_insert(v, apply_v(second, t), acc))
-
-fn ct_keep(
-  first : Subst,
-  entries : List((Name(TyVarSpace), VTy)),
-  acc : Map(Name(TyVarSpace), VTy)
-) : Map(Name(TyVarSpace), VTy) =
-  match entries of
-    [] => acc
-    (v, t) :: rest =>
-      match map_lookup(v, first.tys) of
-        Some(_shadowed) => ct_keep(first, rest, acc)
-        None => ct_keep(first, rest, map_insert(v, t, acc))
-
-fn compose_rows(second : Subst, first : Subst) : Map(Name(RowVarSpace), Row) =
-  let mapped = cr_mapped(second, map_to_list(first.rows), map_empty)
-  cr_keep(first, map_to_list(second.rows), mapped)
-
-fn cr_mapped(
-  second : Subst,
-  entries : List((Name(RowVarSpace), Row)),
-  acc : Map(Name(RowVarSpace), Row)
-) : Map(Name(RowVarSpace), Row) =
-  match entries of
-    [] => acc
-    (v, r) :: rest =>
-      cr_mapped(second, rest, map_insert(v, apply_row(second, r), acc))
-
-fn cr_keep(
-  first : Subst,
-  entries : List((Name(RowVarSpace), Row)),
-  acc : Map(Name(RowVarSpace), Row)
-) : Map(Name(RowVarSpace), Row) =
-  match entries of
-    [] => acc
-    (v, r) :: rest =>
-      match map_lookup(v, first.rows) of
-        Some(_shadowed) => cr_keep(first, rest, acc)
-        None => cr_keep(first, rest, map_insert(v, r, acc))
+-- The first substitution owns overlapping keys. Rewrite its values exactly
+-- once and overlay them on the unchanged second substitution.
+fn compose_bindings(
+  rewrite : (v) -> v,
+  first : Map(k, v),
+  second : Map(k, v)
+) : Map(k, v) given Ord(k) =
+  foldl(
+      \(acc, p) -> map_insert(fst(p), rewrite(snd(p)), acc),
+      second,
+      map_to_list(first),
+    )
 
 -- Free variables: rigid identities and metavariable ids, collected in
 -- first-occurrence order without duplicates.
@@ -562,16 +535,16 @@ fn solve_ty(a : Int, t : VTy) : Unit ! {Solve(Sol), TcFail} =
 
 -- | Unify two value types, solving metavariable classes as it goes.
 pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
-  let a = zonk_v(left)
-  let b = zonk_v(right)
+  let a = zonk_head(left)
+  let b = zonk_head(right)
   match (a, b) of
     (VMeta(x), VMeta(y)) =>
       if x == y then
         ()
       else
         sv_union(x, y)
-    (VMeta(x), t) => solve_ty(x, t)
-    (t, VMeta(x)) => solve_ty(x, t)
+    (VMeta(x), t) => solve_ty(x, zonk_v(t))
+    (t, VMeta(x)) => solve_ty(x, zonk_v(t))
     (VInt, VInt) => ()
     (VNat(x), VNat(y)) =>
       if x == y then
@@ -617,8 +590,8 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
     (VThunk(c1), VThunk(c2)) => unify_c(c1, c2)
     _ => mismatch(a, b)
 
-fn mismatch(a : VTy, b : VTy) : Unit ! {TcFail} =
-  tc_fail(Mismatch(show_vty(a), show_vty(b)))
+fn mismatch(a : VTy, b : VTy) : Unit ! {Solve(Sol), TcFail} =
+  tc_fail(Mismatch(show_vty(zonk_v(a)), show_vty(zonk_v(b))))
 
 fn unify_each(
   ctx_a : VTy,
@@ -642,12 +615,12 @@ pub fn unify_c(left : CTy, right : CTy) : Unit ! {Solve(Sol), TcFail} =
     (CFun(p1, b1), CFun(p2, b2)) =>
       unify_each(VThunk(left), VThunk(right), p1, p2)
       unify_c(b1, b2)
-    _ => tc_fail(Mismatch(show_cty(left), show_cty(right)))
+    _ => tc_fail(Mismatch(show_cty(zonk_c(left)), show_cty(zonk_c(right))))
 
 -- Row unification: after zonking and normalizing, unify the shared labels'
 -- arguments pairwise, then reconcile each side's leftover labels with the
--- other side's tail. Two open tails meet in a fresh middle tail; a closed
--- tail admits no leftovers.
+-- other side's tail. Only two nonempty differences need a fresh middle
+-- tail. A closed tail admits no leftovers.
 
 fn split_common(
   xs : List(Label),
@@ -711,13 +684,19 @@ pub fn unify_row(left : Row, right : Row) : Unit ! {Solve(Sol), TcFail} =
             false => row_mismatch(a, b)
         (TailMeta(x), TailMeta(y)) =>
           if sv_equiv(x, y) then
-            match (extra_a, extra_b) of
-              ([], []) => ()
-              _ => row_mismatch(a, b)
+            if closed_extras(extra_a, extra_b) then
+              ()
+            else
+              row_mismatch(a, b)
           else
-            let middle = fresh_row_meta()
-            solve_row_tail(x, extra_b, middle)
-            solve_row_tail(y, extra_a, middle)
+            match (extra_a, extra_b) of
+              ([], []) => sv_union(x, y)
+              ([], _) => solve_row_tail(x, extra_b, b.tail)
+              (_, []) => solve_row_tail(y, extra_a, a.tail)
+              _ =>
+                let middle = fresh_row_meta()
+                solve_row_tail(x, extra_b, middle)
+                solve_row_tail(y, extra_a, middle)
         (TailVar(x), TailVar(y)) =>
           if x == y && closed_extras(extra_a, extra_b) then
             ()
@@ -922,8 +901,9 @@ pub fn generalize_with(
 -- sibling declarations. Only roots still unsolved after zonking are touched.
 pub fn generalize_member(ty : VTy) : Scheme ! {Solve(Sol), Fresh} =
   let body = zonk_v(ty)
-  let rows = free_row_metas_v(body)
-  let values = free_ty_metas_v(body)
+  let free = fm_v(body, free_empty())
+  let rows = seen_ids(free.rows)
+  let values = seen_ids(free.tys)
   let result = gen_rows(rows, [], values, body)
   restore_roots(rows, RowUnsolved)
   restore_roots(values, TyUnsolved)
@@ -943,6 +923,8 @@ fn root_ids(ids : List(Int)) : List(Int) ! {Solve(Sol)} =
 
 -- The binders are minted in candidate order and the accumulator is reversed
 -- once at the end, which keeps the scheme's quantifier order stable.
+-- Candidates are distinct unsolved roots. Install every rigid solution
+-- before walking the body once, while all solutions are still in scope.
 -- lint: allow(L0105)
 fn gen_rows(
   metas : List(Int),
@@ -956,7 +938,7 @@ fn gen_rows(
       let binder = fresh_binder("r")
       let solution = Row { labels = [], tail = TailVar(bound_name(binder)) }
       sv_assign(m, RowSolved(solution))
-      gen_rows(rest, Cons(binder, binders), ty_metas, zonk_v(body))
+      gen_rows(rest, Cons(binder, binders), ty_metas, body)
 
 -- lint: allow(L0105)
 fn gen_tys(
@@ -967,11 +949,15 @@ fn gen_tys(
 ) : Scheme ! {Solve(Sol), Fresh} =
   match metas of
     [] =>
-      Scheme { tyvars = reverse(binders), rowvars = row_binders, body = body }
+      let solved =
+        match (binders, row_binders) of
+          ([], []) => body
+          _ => zonk_v(body)
+      Scheme { tyvars = reverse(binders), rowvars = row_binders, body = solved }
     m :: rest =>
       let binder = fresh_binder("t")
       sv_assign(m, TySolved(VVar(bound_name(binder))))
-      gen_tys(rest, Cons(binder, binders), row_binders, zonk_v(body))
+      gen_tys(rest, Cons(binder, binders), row_binders, body)
 
 -- | Instantiate a scheme, opening row binders before type binders.
 pub fn instantiate(scheme : Scheme) : VTy ! {Solve(Sol)} =

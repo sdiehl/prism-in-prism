@@ -1,0 +1,14 @@
+-- | Stop at the first source error within one checking boundary. Solver
+-- errors stay structured until the caller chooses how to report them.
+pub effect Refusal
+  never reject(String) : a
+
+pub fn attempt(action : () -> a ! {Refusal | e}) : Result(a, String) ! { | e} =
+  handle action() with
+    never reject(msg) => Err(msg)
+    return value => Ok(value)
+
+pub fn or_reject(result : Result(a, String)) : a ! {Refusal} =
+  match result of
+    Ok(value) => value
+    Err(msg) => reject(msg)

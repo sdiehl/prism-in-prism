@@ -1,7 +1,10 @@
+import Refusal (Refusal, reject, attempt)
 import Control.Fresh (Fresh)
 import Data.Name (Binder, fresh_binder, render_binder)
 import Data.String (str_join)
 import Data.List (..)
+import Data.Map (map_empty, map_from_list, map_lookup, map_insert)
+import Data.Set (set_from_list, set_member)
 import Data.Foldable (elem, length, all)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children, expr_rebuild)
@@ -15,9 +18,6 @@ pub type Sources = Sources {
   library: List(ModuleSource),
   modules: List(ModuleSource)
 }
-
-effect Resolution
-  never reject(String) : a
 
 fn imports(items : List(Item)) : List(List(String)) =
   concat_map(import_path, items)
@@ -34,7 +34,7 @@ fn load(
   stack : List(String),
   done : Sources,
   standard : Bool
-) : Sources ! {FileSystem, Resolution} =
+) : Sources ! {FileSystem, Refusal} =
   let key = str_join(".", parts)
   if (elem(key, stack)
       || elem(key, map(\(m) -> m.path, append(done.library, done.modules)))) then
@@ -83,24 +83,26 @@ pub fn read_sources(
           Some(name) => name
           None => file
       let empty = Sources { entry = key, modules = [], library = [] }
-      let roots = append(
-          map(\(child) -> (child, true), imports(implicit)),
-          map(\(child) -> (child, false), imports(items)),
-        )
-      handle (foldl(
-            \(acc, job) -> load(fst(job), root, lib, if snd(job) then [] else [key], acc, snd(job)),
-            empty,
-            roots,
-          )) with
-        never reject(msg) => Err(msg)
-        return deps =>
-          Ok(
-              Sources {
-                entry = key,
-                modules = reverse(deps.modules),
-                library = reverse(deps.library)
-              },
-            )
+      attempt(\() -> load_roots(root, lib, implicit, items, empty))
+
+fn load_roots(
+  root : String,
+  lib : String,
+  implicit : List(Item),
+  items : List(Item),
+  empty : Sources
+) : Sources ! {FileSystem, Refusal} =
+  let base = foldl(
+      \(acc, child) -> load(child, root, lib, [], acc, true),
+      empty,
+      imports(implicit),
+    )
+  let deps = foldl(
+      \(acc, child) -> load(child, root, lib, [empty.entry], acc, false),
+      base,
+      imports(items),
+    )
+  { deps | modules = reverse(deps.modules), library = reverse(deps.library) }
 
 -- Type annotations have their own namespace. In particular a term named
 -- like a private type cannot make that type visible across a module.
@@ -168,16 +170,40 @@ pub fn unknown_types(items : List(Item), known : List(String)) : List(String) =
 type Local = Term
 
 pub type Names = Names {
-  own: List((String, String)),
-  opened: List((String, String)),
-  available: List(String)
+  own: Map(String, String),
+  opened: Map(String, Option(String)),
+  available: Map(String, Unit)
 }
+
+-- Two imports of the same definition agree. Keep a conflict until the
+-- name is actually used, since a local binding can shadow both imports.
+fn add_opened(
+  index : Map(String, Option(String)),
+  entry : (String, String)
+) : Map(String, Option(String)) =
+  let (name, key) = entry
+  match map_lookup(name, index) of
+    None => map_insert(name, Some(key), index)
+    Some(Some(previous)) if not(previous == key) =>
+      map_insert(name, None, index)
+    _ => index
+
+pub fn module_scope(
+  own : List((String, String)),
+  opened : List((String, String)),
+  available : List(String)
+) : Names =
+  Names {
+    own = map_from_list(reverse(own)),
+    opened = foldl(add_opened, map_empty, opened),
+    available = set_from_list(available)
+  }
 
 type Scope = Scope { locals: List(Binder(Local)), globals: Names }
 
 -- A scope stores branded identities. Only the adapter to the surface
 -- checker renders them. The resulting names are never parsed for identity.
-fn bindings(names : List(String)) : List(Binder(Local)) ! {Fresh, Resolution} =
+fn bindings(names : List(String)) : List(Binder(Local)) ! {Fresh, Refusal} =
   match names of
     [] => []
     n :: rest =>
@@ -198,40 +224,37 @@ fn lookup(n : String, bs : List(Binder(Local))) : Option(Binder(Local)) =
       else
         lookup(n, rest)
 
-fn reference(n : String, s : Scope) : String ! {Resolution} =
+fn reference(n : String, s : Scope) : String ! {Refusal} =
   match lookup(n, s.locals) of
     Some(b) => render_binder(b)
     None =>
-      match filter(\(p) -> fst(p) == n, s.globals.own) of
-        (_, key) :: _ => key
-        [] =>
-          match filter(\(p) -> fst(p) == n, s.globals.opened) of
-            [] =>
-              if elem(n, s.globals.available) then
+      match map_lookup(n, s.globals.own) of
+        Some(key) => key
+        None =>
+          match map_lookup(n, s.globals.opened) of
+            Some(Some(key)) => key
+            Some(None) => reject("ambiguous name {n}")
+            None =>
+              if set_member(n, s.globals.available) then
                 n
               else
                 reject("unbound name {n}")
-            (_, key) :: rest =>
-              if all(\(p) -> snd(p) == key, rest) then
-                key
-              else
-                reject("ambiguous name {n}")
 
 fn params(
   ps : List(Param),
   body : Sp(Expr),
   s : Scope
-) : (List(Param), Sp(Expr)) ! {Fresh, Resolution} =
+) : (List(Param), Sp(Expr)) ! {Fresh, Refusal} =
   let bs = bindings(map(\(p) -> p.name, ps))
   (map(rename_param, zip(ps, bs)), resolve_expr(body, extend(s, bs)))
 
-fn rename_param(pair : (Param, Binder(Local))) : Param ! {Resolution} =
+fn rename_param(pair : (Param, Binder(Local))) : Param ! {Refusal} =
   let (p, b) = pair
   match (p.pat, p.dflt) of
     (None, None) => Param { ..p, name = render_binder(b) }
     _ => reject("unsupported pattern or default parameter")
 
-fn pat_names(p : Sp(Pat)) : List(String) ! {Resolution} =
+fn pat_names(p : Sp(Pat)) : List(String) ! {Refusal} =
   match p.node of
     PVar(n) => [n]
     PCtor(_, ps) | PTuple(ps) => concat_map(pat_names, ps)
@@ -248,7 +271,7 @@ fn pat_names(p : Sp(Pat)) : List(String) ! {Resolution} =
 fn same_names(names : List(String), ns : List(String)) : Bool =
   length(names) == length(ns) && all(\(n) -> elem(n, ns), names)
 
-fn resolve_pat(p : Sp(Pat), s : Scope) : Sp(Pat) ! {Resolution} =
+fn resolve_pat(p : Sp(Pat), s : Scope) : Sp(Pat) ! {Refusal} =
   let node =
     match p.node of
       PVar(n) => PVar(reference(n, s))
@@ -264,7 +287,7 @@ fn resolve_pat(p : Sp(Pat), s : Scope) : Sp(Pat) ! {Resolution} =
       other => other
   { p | node = node }
 
-fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Resolution} =
+fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Refusal} =
   let s = extend(outer, bindings(pat_names(a.pat)))
   let guard =
     match a.guard of
@@ -276,10 +299,7 @@ fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Resolution} =
     body = resolve_expr(a.body, s)
   }
 
-fn resolve_handler(
-  a : HandlerArm,
-  s : Scope
-) : HandlerArm ! {Fresh, Resolution} =
+fn resolve_handler(a : HandlerArm, s : Scope) : HandlerArm ! {Fresh, Refusal} =
   match a of
     HReturn(n, x) =>
       let b = fresh_binder(n)
@@ -310,7 +330,7 @@ fn resolve_handler(
     HVal(op, x) => HVal(reference(op, s), resolve_expr(x, s))
     HFinally(x) => HFinally(resolve_expr(x, s))
 
-fn catch_arm(a : CatchArm, s : Scope) : CatchArm ! {Fresh, Resolution} =
+fn catch_arm(a : CatchArm, s : Scope) : CatchArm ! {Fresh, Refusal} =
   let bs = bindings(a.binders)
   CatchArm {
     ..a,
@@ -321,7 +341,7 @@ fn catch_arm(a : CatchArm, s : Scope) : CatchArm ! {Fresh, Resolution} =
 fn qualifiers(
   qs : List(Qual),
   s : Scope
-) : (List(Qual), Scope) ! {Fresh, Resolution} =
+) : (List(Qual), Scope) ! {Fresh, Refusal} =
   match qs of
     [] => ([], s)
     QGuard(g) :: rest =>
@@ -334,7 +354,7 @@ fn qualifiers(
       let (tail, inner) = qualifiers(rest, extend(s, [b]))
       (Cons(QBind(render_binder(b), rhs), tail), inner)
 
-fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Resolution} =
+fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
   let node =
     match e.node of
       EVar(n) => EVar(reference(n, s))
@@ -391,14 +411,12 @@ pub fn resolve_one(
   globals : Names
 ) : Result((Decl, Bool), String) ! {Fresh} =
   let s = Scope { locals = [], globals = globals }
-  handle resolve_decl(pair, s) with
-    never reject(msg) => Err(msg)
-    return resolved => Ok(resolved)
+  attempt(\() -> resolve_decl(pair, s))
 
 fn resolve_decl(
   pair : (Decl, Bool),
   s : Scope
-) : (Decl, Bool) ! {Resolution, Fresh} =
+) : (Decl, Bool) ! {Refusal, Fresh} =
   let (d, k) = pair
   let (ps, body) = params(d.params, d.body, s)
   (Decl { ..d, name = reference(d.name, s), params = ps, body = body }, k)

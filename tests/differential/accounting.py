@@ -90,6 +90,20 @@ def check_coverage(run, reference):
         entry = folder / "Entry.pr"
         entry.write_text("import Dep (good)\nfn start() = good()\n")
         assert check_report(run, reference, entry, lib).returncode == 0
+        # Strict checking stops at the first bad group. Coverage must keep
+        # the good binding available to later groups across both failures.
+        entry.write_text("fn first() : Bool = 1\nfn good() = 1\n"
+                         "fn second() : Int = true\nfn after() = good()\n")
+        strict = run("infer", "--lib", lib.resolve(), entry.resolve())
+        assert strict.returncode == 1 and not strict.stdout
+        assert "Entry.first:" in strict.stderr and "Entry.second:" not in strict.stderr
+        mixed = check_report(run, reference, entry, lib)
+        details = mixed.stdout.partition("\n\n")[0].splitlines()[1:]
+        statuses = {name: status for owner, name, _, status, *_ in
+                    (line.split("\t") for line in details) if owner == "Entry"}
+        assert statuses == {"first": "rejected", "good": "checked",
+                            "second": "rejected", "after": "checked"}, statuses
+        entry.write_text("import Dep (good)\nfn start() = good()\n")
         helpers.write_text("pub fn helper() = 1\nfn blocked() = absent()\n")
         skipped = check_report(run, reference, entry, lib)
         assert skipped.returncode == 1 and "TOTAL\t4\t0\t1\t5\t0" in skipped.stdout

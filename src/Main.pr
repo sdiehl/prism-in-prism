@@ -1,3 +1,5 @@
+import Refusal (Refusal, attempt, or_reject, reject)
+import Data.Result (map_err)
 import Parser (surface, parse_source_items)
 import Resolve (read_sources)
 import Infer (infer_sources)
@@ -11,24 +13,30 @@ fn report_failure(message : String) =
   exit(1)
 
 fn infer_source(file : String, lib : String, text : String, mode : ReportMode) =
+  attempt(\() -> check_source(file, lib, text, mode))
+
+fn check_source(
+  file : String,
+  lib : String,
+  text : String,
+  mode : ReportMode
+) : Report ! {FileSystem, Refusal} =
   let prelude = "{lib}/prelude.pr"
   if not(file_exists(prelude)) then
-    Err("missing {prelude}, specify --lib DIR")
+    reject("missing {prelude}, specify --lib DIR")
+  let items = or_reject(parse_source_items(text))
+  let base = or_reject(
+      map_err(
+          \(msg) -> "{prelude}: {msg}",
+          parse_source_items(read_file(prelude)),
+        ),
+    )
+  let deps = or_reject(read_sources(file, lib, items, base))
+  if mode == ParseOnly then
+    let total = 2 + length(deps.modules) + length(deps.library)
+    Report { text = "{total} modules", complete = true }
   else
-    match parse_source_items(text) of
-      Err(message) => Err(message)
-      Ok(items) =>
-        match parse_source_items(read_file(prelude)) of
-          Err(msg) => Err("{prelude}: {msg}")
-          Ok(base) =>
-            match read_sources(file, lib, items, base) of
-              Err(message) => Err(message)
-              Ok(deps) =>
-                if mode == ParseOnly then
-                  let total = 2 + length(deps.modules) + length(deps.library)
-                  Ok(Report { text = "{total} modules", complete = true })
-                else
-                  infer_sources(items, deps, base, mode)
+    or_reject(infer_sources(items, deps, base, mode))
 
 fn process_file(path : String, lib : Option(String), mode : ReportMode) =
   if file_exists(path) then
