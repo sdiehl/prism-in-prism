@@ -13,7 +13,15 @@ pub type Verdict
 
 pub type Finding = Finding { name: String, offset: Int, verdict: Verdict }
 
+pub type ReportMode
+  = ParseOnly
+  | ShowTypes
+  | CheckCoverage
+  | ShowSchemes
+  deriving (Eq)
+
 pub type Audit = Audit {
+  schemes: List(String),
   owner: String,
   findings: List(Finding),
   headers: List((String, Int, String)),
@@ -76,6 +84,7 @@ pub fn audit(
     else
       Cons("expected {expected} declarations, saw {actual}", issues)
   Audit {
+    schemes = [],
     owner = owner,
     headers = concat_map(header, items),
     findings = append(findings, concat_map(patterns, items)),

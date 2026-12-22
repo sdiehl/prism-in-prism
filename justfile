@@ -27,3 +27,7 @@ build: stage0
 test: build
     "{{compiler}}" test --fail-if-no-tests
     python3 tests/differential/compare.py "{{compiler}}"
+
+# Compare the built frontend with the Rust library from the same checkout.
+schemes:
+    python3 tests/differential/structured.py "{{compiler}}"

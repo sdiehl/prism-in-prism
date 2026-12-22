@@ -1,15 +1,16 @@
 import Parser (surface, parse_source_items)
 import Resolve (read_sources)
 import Infer (infer_sources)
-import Coverage (Report)
+import Coverage (Report, ReportMode, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes)
 import Primitives (primitive_signatures, primitive_names)
 import Data.List (map)
+import Data.Foldable (length)
 
 fn report_failure(message : String) =
   eprintln(message)
   exit(1)
 
-fn infer_source(file : String, lib : String, text : String, coverage : Bool) =
+fn infer_source(file : String, lib : String, text : String, mode : ReportMode) =
   let prelude = "{lib}/prelude.pr"
   if not(file_exists(prelude)) then
     Err("missing {prelude}, specify --lib DIR")
@@ -22,9 +23,14 @@ fn infer_source(file : String, lib : String, text : String, coverage : Bool) =
           Ok(base) =>
             match read_sources(file, lib, items, base) of
               Err(message) => Err(message)
-              Ok(deps) => infer_sources(items, deps, base, coverage)
+              Ok(deps) =>
+                if mode == ParseOnly then
+                  let total = 2 + length(deps.modules) + length(deps.library)
+                  Ok(Report { text = "{total} modules", complete = true })
+                else
+                  infer_sources(items, deps, base, mode)
 
-fn process_file(path : String, lib : Option(String), coverage : Bool) =
+fn process_file(path : String, lib : Option(String), mode : ReportMode) =
   if file_exists(path) then
     let text = read_file(path)
     match lib of
@@ -33,7 +39,7 @@ fn process_file(path : String, lib : Option(String), coverage : Bool) =
           Ok(doc) => println(doc)
           Err(message) => report_failure("{path}: {message}")
       Some(root) =>
-        match infer_source(path, root, text, coverage) of
+        match infer_source(path, root, text, mode) of
           Err(message) => report_failure("{path}: {message}")
           Ok(report) =>
             println(report.text)
@@ -50,15 +56,31 @@ fn print_primitives() =
     map(\(p) -> println("value\t{fst(p)}\t{snd(p)}"), primitive_signatures())
   ()
 
+fn is_report(command : String) =
+  command == "parse"
+    || command == "infer"
+    || command == "coverage"
+    || command == "schemes"
+
+fn report_mode(command : String) =
+  if command == "parse" then
+    ParseOnly
+  elif command == "coverage" then
+    CheckCoverage
+  elif command == "schemes" then
+    ShowSchemes
+  else
+    ShowTypes
+
 fn main() =
   match args() of
     [flag] if flag == "--primitives" => print_primitives()
-    [path] => process_file(path, None, false)
-    [command, path] if command == "infer" || command == "coverage" =>
-      process_file(path, Some("../prism/lib"), command == "coverage")
-    [command, flag, lib, path] if (command == "infer" || command == "coverage") && flag == "--lib" =>
-      process_file(path, Some(lib), command == "coverage")
+    [path] => process_file(path, None, ShowTypes)
+    [command, path] if is_report(command) =>
+      process_file(path, Some("../prism/lib"), report_mode(command))
+    [command, flag, lib, path] if is_report(command) && flag == "--lib" =>
+      process_file(path, Some(lib), report_mode(command))
     _ =>
       report_failure(
-          "usage: prism-in-prism [infer|coverage [--lib DIR]] FILE.pr",
+          "usage: prism-in-prism [parse|infer|coverage|schemes [--lib DIR]] FILE.pr",
         )

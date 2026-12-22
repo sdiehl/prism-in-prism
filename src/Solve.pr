@@ -108,6 +108,7 @@ pub type Scheme = Scheme {
 -- | Why checking refused.
 pub type TcError
   = Mismatch(String, String)
+  | MismatchAt(Int, Int, String, String)
   | RowMismatch(String, String)
   | OccursV(Int, String)
   | OccursRow(Int, String)

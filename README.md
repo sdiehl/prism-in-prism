@@ -32,6 +32,10 @@ target/prism-in-prism tests/positive/double.pr
 # Infer types and effects for the entry module
 target/prism-in-prism infer src/Lexer.pr
 
+# Parse a module and its dependencies, then print their type schemes
+target/prism-in-prism parse src/Main.pr
+target/prism-in-prism schemes src/Main.pr > target/schemes.tsv
+
 # List built-in names and signatures
 target/prism-in-prism --primitives
 
@@ -40,7 +44,7 @@ target/prism-in-prism coverage src/Main.pr > target/main.tsv
 target/prism-in-prism coverage src/CoreWire.pr > target/core.tsv
 ```
 
-Both `infer` and `coverage` read the standard library from `../prism/lib`.
+The module commands read the standard library from `../prism/lib`.
 Pass `--lib DIR` before the filename to use another library tree.
 `coverage` exits with status 1 if any body is skipped or rejected, or
 if a module has errors.

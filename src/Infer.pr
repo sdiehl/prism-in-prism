@@ -12,7 +12,7 @@ import Control.Writer (Writer, run_writer, tell, tells)
 import Control.Solve (Solve)
 import Data.Map (map_from_list, map_lookup)
 import Data.Set (set_from_list, set_member, set_size)
-import Data.Graph (graph_scc, graph_from_edges)
+import Data.Graph (graph_scc, graph_from_edges, graph_reachable)
 import Syntax.Walk (expr_children)
 import Data.Char (is_upper)
 import Test (expect_equal)
@@ -1830,7 +1830,12 @@ fn check_expr(
         )
     _ =>
       let found = infer_mode(sp, Some(expected), ambient, scope)
-      subsume(found, expected)
+      handle subsume(found, expected) with
+        never tc_abort(err) =>
+          match err of
+            Mismatch(a, b) => tc_fail(MismatchAt(sp.span.lo, sp.span.hi, a, b))
+            _ => tc_fail(err)
+        return v => v
 
 -- At function boundaries the domain flows from the context to the value.
 -- Effects must still unify exactly. Nominal arguments stay invariant until
@@ -2018,13 +2023,13 @@ fn infer_interpolation(
 -- its private effect, which can also occur in an open callback argument.
 fn cell_label(name : String, env : List(EnvEntry)) : String ! {Fresh, TcFail} =
   match env of
-    [] => gensym("@")
+    [] => gensym("Var@{name}@")
     BCells(cells) :: _ =>
       match filter(\(pair) -> fst(pair) == name, cells) of
         [(_, JStr(label))] => label
         -- A fresh local label keeps distinct bindings disjoint. An
         -- escaping label still has to pass the structural comparison.
-        _ => gensym("@")
+        _ => gensym("Var@{name}@")
     _ :: rest => cell_label(name, rest)
 
 fn cell_ops(name : String, env : List(EnvEntry)) : Option((String, String)) =
@@ -3232,6 +3237,28 @@ fn open_input_tail(
         unify_row(row_open([], row.tail), row_open(labels, fresh_row_meta()))
     _ => ()
 
+-- A forwarding clause may return a closure that performs the operation.
+-- Such latent calls do not belong in the immediate operation-use summary.
+fn clause_refs(arm : HandlerArm) : List(String) =
+  match arm of
+    HOp(_, ps, k, body) =>
+      filter(\(n) -> not(string_member(n, Cons(k, ps))), variable_names(body))
+    HOnce(_, ps, body) | HNever(_, ps, body) =>
+      filter(\(n) -> not(string_member(n, ps)), variable_names(body))
+    HReturn(x, body) => filter(\(n) -> not(n == x), variable_names(body))
+    HFinally(body) => variable_names(body)
+    HVal(_, _) => []
+
+fn forwards_effect(
+  name : String,
+  effects : List(String),
+  env : List(EnvEntry)
+) : Bool ! {Solve(Sol)} =
+  match env_get(name, env) of
+    None => false
+    Some(scheme) =>
+      any(\(p) -> string_member(fst(p), effects), scheme_row_uses(scheme).known)
+
 fn infer_handle(
   body : Sp(Expr),
   arms : List(HandlerArm),
@@ -3253,9 +3280,20 @@ fn infer_handle(
     else
       handled_effects(arms, scope.env)
   let used = zonk_row(inner)
-  if partial then
-    ()
-  else
+  -- A clause that forwards an operation already puts the effect in the
+  -- residual. Opening the callback tail as well would count it twice.
+  let forwards = elem(
+      true,
+      map(
+          \(n) -> forwards_effect(n, discharged, scope.env),
+          concat_map(clause_refs, arms),
+        ),
+    )
+  let nested = all(
+      \(n) -> match frame_args(n, scope.env) of { Some(_) => true, None => false },
+      discharged,
+    )
+  if not(partial) && (not(forwards) || nested) then
     open_input_tail(used, discharged, frame, scope.inputs)
   row_absorb(ambient, discharge_layer(zonk_row(inner), discharged))
   let result = fresh_ty_meta()
@@ -3265,6 +3303,8 @@ fn infer_handle(
   else
     unify_v(result, body_ty)
   infer_handler_arms(arms, body_ty, result, ambient, frame, scope)
+  if forwards && not(nested) then
+    link_call_row(inner, env_put_frame(frame, scope.env))
   result
 
 -- A named handler is checked as the private effect desugar gives to the Rust
@@ -4038,6 +4078,7 @@ type Proof = Proof { at: Int, target: String, dictionaries: List(String) }
 type Inferred = Inferred {
   scheme: Scheme,
   predicates: List(Goal),
+  qualified: List(Goal),
   constraints: List(String),
   rules: List(String),
   proofs: List(Proof)
@@ -4498,13 +4539,13 @@ fn finish_decl(
   let inferred = generalize_member(close_rows_v_except(keep, self_ty))
   let vars =
     append(inferred.tyvars, used_binders(annotation.tyvars, inferred.body))
+  let qualified =
+    map(\(g) -> { g | cls = nominal_name(g.cls, annotation.tys) }, assumptions)
   Inferred {
+    qualified = qualified,
     scheme = { inferred | tyvars = vars },
     predicates = assumptions,
-    constraints = map(
-        \(g) -> constraint_key({ g | cls = nominal_name(g.cls, annotation.tys) }, annotation.tyvars),
-        assumptions,
-      ),
+    constraints = map(\(g) -> constraint_key(g, annotation.tyvars), qualified),
     rules = concat_map(evidence_rule, evidence),
     proofs = prove(
         foldr(insert_use, [], concat_map(evidence_use, evidence)),
@@ -5488,7 +5529,17 @@ fn infer_modules(
   exports : List(Export),
   dependencies : List(ModuleSource)
 ) : List(Export) ! {Fresh} =
-  fst(library_pass(modules, wired, base, exports, dependencies, None))
+  fst(
+      library_pass(
+          modules,
+          wired,
+          base,
+          exports,
+          dependencies,
+          None,
+          ShowTypes,
+        ),
+    )
 
 fn library_pass(
   modules : List(ModuleSource),
@@ -5496,7 +5547,8 @@ fn library_pass(
   base : List(EnvEntry),
   exports : List(Export),
   dependencies : List(ModuleSource),
-  reports : Option(List(Audit))
+  reports : Option(List(Audit)),
+  mode : ReportMode
 ) : (List(Export), List(Audit)) ! {Fresh} =
   match modules of
     [] =>
@@ -5519,6 +5571,7 @@ fn library_pass(
             Some(
                 Cons(
                     library_audit(
+                        mode,
                         m,
                         decls,
                         solutions,
@@ -5552,7 +5605,14 @@ fn library_pass(
           publish_module(m, context, checked, exports),
           Cons(m, dependencies),
           next,
+          mode,
         )
+
+fn diagnostic(err : TcError) : String =
+  match err of
+    MismatchAt(lo, hi, a, b) =>
+      "{show(Mismatch(a, b))} E1022 at bytes {lo}..{hi}"
+    _ => show(err)
 
 fn failure_status(
   err : TcError,
@@ -5563,7 +5623,7 @@ fn failure_status(
     (Mismatch(_, name), Some((kind, _))) if kind == "external-binding" =>
       MissingBinding(name)
     (_, Some((kind, reason))) => Skipped(kind, reason)
-    (_, None) => Rejected(show(err))
+    (_, None) => Rejected(diagnostic(err))
 
 -- Keep the instance head and method quantifiers in distinct scopes. In
 -- Functor(Res(a)), the method's a is independent of the error payload.
@@ -5619,7 +5679,7 @@ fn method_verdict(
               match (run_tc(
                     \() -> check_method(desugar_decl(decl), head, ctx, param, m.ty, scope),
                   )) of
-                Err(err) => Rejected(show(err))
+                Err(err) => Rejected(diagnostic(err))
                 Ok(_) => Checked
         _ => Rejected("unknown class method {d.name}")
     _ => Rejected("unknown instance class")
@@ -5658,7 +5718,25 @@ fn check_method(
         finish_decl(seed, check_seed(seed, scope.env, scope.ctors), scope.env)
     _ => tc_fail(Mismatch("method signature", d.name))
 
+-- Bind each predicate argument under the very same quantifiers as the
+-- body. The reference compares the tuple structurally, including row tails.
+fn scheme_line(name : String, scheme : Scheme, goals : List(Goal)) : String =
+  let constraints = map(\(g) -> VCon(g.cls, [g.arg]), goals)
+  let packet =
+    wire_scheme({ scheme | body = VTuple(Cons(scheme.body, constraints)) })
+  "{name}\t{packet}"
+
+fn library_scheme(
+  owner : String,
+  p : (String, Result(Inferred, TcError))
+) : List(String) =
+  match p of
+    (name, Ok(info)) =>
+      [scheme_line("{owner}.{name}", info.scheme, info.qualified)]
+    _ => []
+
 fn library_audit(
+  mode : ReportMode,
   m : ModuleSource,
   decls : List((Decl, Bool)),
   solutions : List((String, Result(Inferred, TcError))),
@@ -5675,7 +5753,12 @@ fn library_audit(
       Cons("duplicate declaration", errors)
   let ops = operation_table(m.items)
   let findings = map(\(p) -> library_finding(fst(p), index, ctors, ops), decls)
-  audit(m.path, m.items, append(findings, methods), issues)
+  let result = audit(m.path, m.items, append(findings, methods), issues)
+  if mode == ShowSchemes then
+    let lines = concat_map(\(p) -> library_scheme(m.path, p), solutions)
+    { result | schemes = lines }
+  else
+    result
 
 fn library_finding(
   d : Decl,
@@ -5793,20 +5876,21 @@ pub fn infer_sources(
   items : List(Item),
   deps : Sources,
   prelude : List(Item),
-  coverage : Bool
+  mode : ReportMode
 ) : Result(Report, String) =
   match primitive_types(primitive_signatures()) of
     Err(msg) => Err(msg)
     Ok(types) =>
-      run_fresh(\() -> infer_program(items, deps, prelude, types, coverage))
+      run_fresh(\() -> infer_program(items, deps, prelude, types, mode))
 
 fn infer_program(
   items : List(Item),
   deps : Sources,
   prelude : List(Item),
   types : List((String, Ty)),
-  coverage : Bool
+  mode : ReportMode
 ) : Result(Report, String) ! {Fresh} =
+  let coverage = mode == CheckCoverage
   let wired = ctor_infos(
       prelude,
       FieldScope {
@@ -5836,7 +5920,7 @@ fn infer_program(
   let retry = support_solutions(pending, ctors, append(implicit, seeded))
   let base = foldl(publish_solution, seeded, retry)
   let (exports, library) =
-    library_pass(deps.library, wired, base, [], [], Some([]))
+    library_pass(deps.library, wired, base, [], [], Some([]), mode)
   let entry = ModuleSource { path = deps.entry, items = items }
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
@@ -5857,7 +5941,7 @@ fn infer_program(
   match resolve_files(files, project, coverage, []) of
     Err(msg) => Err(msg)
     Ok(plans) =>
-      let inputs = concat_map(inputs_of, plans)
+      let inputs = world_entry(deps.entry, concat_map(inputs_of, plans))
       let decls = map(\(p) -> (p.decl, p.constant), inputs)
       let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
       match (check_project(
@@ -5865,7 +5949,7 @@ fn infer_program(
             index,
             [],
             Run { lines = [], statuses = [] },
-            coverage,
+            mode,
           )) of
         Err(msg) => Err(msg)
         Ok((run, solved)) =>
@@ -5884,6 +5968,7 @@ fn infer_program(
               prelude,
             )
           let core = library_audit(
+              mode,
               ModuleSource { path = "<prelude>", items = prelude },
               ds,
               append(seeds, retry),
@@ -5913,6 +5998,10 @@ fn infer_program(
             Ok(render_coverage(append(support, files_checked)))
           elif not(is_nil(failures)) then
             Err(str_join("\n", failures))
+          elif mode == ShowSchemes then
+            let lines =
+              append(concat_map(\(m) -> m.schemes, support), reverse(run.lines))
+            Ok(Report { text = str_join("\n", lines), complete = true })
           else
             Ok(
                 Report {
@@ -5969,6 +6058,45 @@ type FilePlan = FilePlan {
   members: List((Decl, Result(SourceDecl, Verdict))),
   issues: List(String)
 }
+
+-- Follow resolved calls so a local function named like a capability does
+-- not trigger the implicit world handler.
+fn world_entry(
+  owner : String,
+  inputs : List(SourceDecl)
+) : List(SourceDecl) ! {Fresh} =
+  let key = "{owner}.main"
+  match filter(\(d) -> d.decl.name == key, inputs) of
+    [entry] =>
+      let edges = concat_map(
+          \(d) -> map(\(n) -> (d.decl.name, n), variable_names(d.decl.body)),
+          inputs,
+        )
+      let reachable = graph_reachable(graph_from_edges(edges), key)
+      let wrappers = [
+          "read_int",
+          "read_line",
+          "read_file",
+          "read_file_bytes",
+          "file_exists",
+          "rand",
+          "entropy",
+          "getenv",
+          "args_count",
+          "arg",
+          "args",
+        ]
+      if (any(\(w) -> string_member(w, reachable), wrappers)
+          && not(env_get("run_io", entry.scope) == None)) then
+        let body =
+          generated_call("run_io", [state_lambda(gensym("@"), entry.decl.body)])
+        map(
+            \(d) -> if d.decl.name == key then { d | decl = { d.decl | body = body } } else d,
+            inputs,
+          )
+      else
+        inputs
+    _ => inputs
 
 fn inputs_of(plan : FilePlan) : List(SourceDecl) =
   concat_map(\(p) -> accepted(snd(p)), plan.members)
@@ -6048,7 +6176,7 @@ fn check_project(
   index : Map(String, SourceDecl),
   solved : List(EnvEntry),
   run : Run,
-  coverage : Bool
+  mode : ReportMode
 ) : Result((Run, List(EnvEntry)), String) ! {Fresh} =
   match groups of
     [] => Ok((run, solved))
@@ -6060,7 +6188,7 @@ fn check_project(
       else
         match run_tc(\() -> infer_group(inputs)) of
           Err(err) =>
-            if coverage then
+            if mode == CheckCoverage then
               let failures = map(
                   \(d) -> (d.decl.name, failure_status(err, d.ctors, [])),
                   inputs,
@@ -6070,41 +6198,35 @@ fn check_project(
                   index,
                   solved,
                   { run | statuses = append(failures, run.statuses) },
-                  coverage,
+                  mode,
                 )
             else
               let names =
                 str_join(", ", map(\(input) -> input.decl.name, inputs))
-              Err("{names}: {show(err)}")
+              Err("{names}: {diagnostic(err)}")
           Ok(done) =>
             let next =
               foldl(\(acc, p) -> publish(fst(p), snd(p), acc), solved, done)
-            if coverage then
-              let statuses =
-                map(\(p) -> (fst(p), solution_status(snd(p))), done)
+            if mode == CheckCoverage then
+              let statuses = map(\(p) -> (fst(p), Checked), done)
               check_project(
                   rest,
                   index,
                   next,
                   { run | statuses = append(statuses, run.statuses) },
-                  coverage,
+                  mode,
                 )
             else
-              match report_group(zip(inputs, done), run.lines) of
-                Err(msg) => Err(msg)
-                Ok(output) =>
-                  check_project(
-                      rest,
-                      index,
-                      next,
-                      { run | lines = output },
-                      coverage,
+              let output =
+                if mode == ShowSchemes then
+                  foldl(
+                      \(acc, p) -> Cons(scheme_line(fst(p), snd(p).scheme, snd(p).qualified), acc),
+                      run.lines,
+                      done,
                     )
-
-fn solution_status(info : Inferred) : Verdict =
-  match info.predicates of
-    [] => Checked
-    _ => Skipped("constraints", "unsupported constraints")
+                else
+                  report_group(zip(inputs, done), run.lines)
+              check_project(rest, index, next, { run | lines = output }, mode)
 
 fn source_input(
   name : String,
@@ -6118,15 +6240,24 @@ fn source_input(
 fn report_group(
   pairs : List((SourceDecl, (String, Inferred))),
   lines : List(String)
-) : Result(List(String), String) =
+) : List(String) =
   match pairs of
-    [] => Ok(lines)
-    (d, (key, info)) :: rest =>
-      match (info.predicates, d.display) of
-        ([], Some(name)) =>
-          report_group(rest, "{name} : {show_scheme(info.scheme)}" :: lines)
-        ([], None) => report_group(rest, lines)
-        _ => Err("unsupported constraints in {key}")
+    [] => lines
+    (d, (_, info)) :: rest =>
+      match d.display of
+        Some(name) =>
+          let constraints =
+            map(\(g) -> "{g.cls}({show_vty(g.arg)})", info.predicates)
+          let suffix =
+            if is_nil(constraints) then
+              ""
+            else
+              concat(" given ", str_join(", ", constraints))
+          report_group(
+              rest,
+              "{name} : {show_scheme(info.scheme)}{suffix}" :: lines,
+            )
+        None => report_group(rest, lines)
 
 fn source_item(item : Item) : Bool =
   match item of

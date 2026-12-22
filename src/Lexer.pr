@@ -4,5 +4,5 @@ import Syntax.Token (Token)
 
 pub fn tokenize(text : String) : Result(List(Token), String) =
   match layout(text) of
-    Err(e) => Err("{lex_code(e)} at byte {lex_offset(e)}")
+    Err(e) => Err("{lex_code(e)} at bytes {lex_offset(e)}..{lex_offset(e)}")
     Ok(tokens) => Ok(tokens)

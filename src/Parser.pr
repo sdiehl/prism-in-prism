@@ -10,7 +10,7 @@ pub fn parse_source_items(text : String) : Result(List(Item), String) =
     Err(message) => Err(message)
     Ok(tokens) =>
       match parse_program_tokens(tokens, str_len(text)) of
-        Err(e) => Err("{e.code} at byte {e.span.lo}")
+        Err(e) => Err("{e.code} at bytes {e.span.lo}..{e.span.hi}")
         Ok(items) => Ok(items)
 
 pub fn surface(text : String) : Result(String, String) =

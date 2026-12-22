@@ -43,9 +43,6 @@ jobs:
           repository: sdiehl/prism
           ref: refs/tags/${{ steps.release.outputs.tag }}
           path: prism
-          sparse-checkout: |
-            lib
-            .github/actions/setup-llvm
           persist-credentials: false
 
       - name: Install native toolchain
@@ -59,3 +56,7 @@ jobs:
       - name: Run Prism and differential tests
         working-directory: prism-in-prism
         run: just test
+
+      - name: Compare structured schemes with the stable compiler library
+        working-directory: prism-in-prism
+        run: just schemes

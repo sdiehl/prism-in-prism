@@ -34,7 +34,7 @@ for name, expected in [("lex_error", "E7003"), ("parse_error", "E7100")]:
     path = (fixtures / "negative" / f"{name}.pr.in").resolve()
     first = reference("syntax-diagnostics", path)["diagnostics"][0]
     result = run(path)
-    diagnostic = f"{path}: {expected} at byte {first['span'][0]}\n"
+    diagnostic = f"{path}: {expected} at bytes {first['span'][0]}..{first['span'][1]}\n"
     if (first["code"] != expected or result.returncode != 1 or result.stdout
             or result.stderr != diagnostic):
         sys.exit(f"{path}: expected {diagnostic!r}, got {result!r}")

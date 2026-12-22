@@ -2,10 +2,11 @@
 
 from collections import Counter
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 
-def inventory(entry, lib, reference):
+def inventory(entry, lib, reference, schemes=None):
     pending = [("<prelude>", lib / "prelude.pr"), (entry.stem, entry)]
     modules = set()
     bodies = Counter()
@@ -26,6 +27,8 @@ def inventory(entry, lib, reference):
             key = (owner, item["name"], item["span"][0])
             if kind in {"fn", "const", "logic", "pattern"}:
                 bodies[key] += 1
+                if schemes is not None and kind != 'pattern':
+                    schemes[owner + '.' + item['name']] += 1
             else:
                 headers[key] += 1
             if kind == "instance":
@@ -121,6 +124,27 @@ def check_coverage(run, reference):
             assert invalid.returncode == 1 and "measureInt.size" in invalid.stdout
             result = run("infer", "--lib", lib.resolve(), entry.resolve())
             assert result.returncode == 1 and "measureInt.size" in result.stderr, result
-    for entry in [Path("src/Main.pr"), Path("src/CoreWire.pr")]:
-        report = check_report(run, reference, entry, Path("../prism/lib"))
-        assert report.returncode == 0, report.stdout.rsplit("\n\n", 1)[-1]
+
+    # The worker sees only source files. The oracle inventories the same
+    # snapshot separately and check_report compares two fresh processes.
+    with TemporaryDirectory() as root:
+        folder = Path(root)
+        for source in [Path("src"), Path("../prism/lib")]:
+            for path in source.rglob("*.pr"):
+                dest = folder / source.name / path.relative_to(source)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(path, dest)
+        lib = folder / "lib"
+        for entry in [folder / "src/Main.pr", folder / "src/CoreWire.pr"]:
+            report = check_report(run, reference, entry, lib)
+            assert report.returncode == 0, report.stdout.rsplit("\n\n", 1)[-1]
+            parsed = run("parse", "--lib", lib, entry)
+            summaries = report.stdout.strip().split("\n\n")[-1].splitlines()
+            assert parsed.returncode == 0 and parsed.stdout == f"{len(summaries)-2} modules\n"
+        with (folder / "src/Lexer.pr").open("a") as lexer:
+            lexer.write("\nfn invalid_dependency() : Bool = 42\n")
+        broken = run("coverage", "--lib", lib, folder / "src/Main.pr")
+        assert broken.returncode == 1 and any(
+            line.startswith("Lexer\tinvalid_dependency\t") and "\trejected\t" in line
+            for line in broken.stdout.splitlines()
+        ), broken.stderr
