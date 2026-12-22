@@ -2,11 +2,14 @@
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh)
 import Core (..)
+import Data.Name (bound_name)
 import CoreWire (document)
 import Data.List (..)
 import Data.Foldable (length, all)
 import Infer.Declaration (SourceDecl)
-import Infer.Environment (EnvEntry, lookup_scheme)
+import Elaborate.Types (..)
+import Elaborate.Pattern (compile_match)
+import Infer.Instance (Inferred)
 import Refusal (Refusal, reject)
 import Solve (..)
 import Syntax.Ast (..)
@@ -20,31 +23,33 @@ type Header = Header {
   name: String,
   params: List(CoreType),
   result: CoreType,
-  decl: Decl
+  decl: Decl,
+  variables: List(Int),
+  lets: List((String, Scheme)),
+  body: Term
 }
 
 type Context = Context {
   functions: List(Header),
+  lets: List((String, Scheme)),
+  data: List(DataDef),
   locals: List((String, Local))
 }
 
-fn scalar(t : VTy) : CoreType ! {Refusal} =
-  match t of
-    VInt => TInt
-    VUnit => TUnit
-    VBool => TBool
-    _ => reject("Core requires a monomorphic Int, Bool or Unit")
-
-fn header(input : SourceDecl, solved : List(EnvEntry)) : Header ! {Refusal} =
+fn header(
+  input : SourceDecl,
+  checked : List((String, Inferred))
+) : Header ! {Refusal} =
   let d = input.decl
   let Some(name) = input.display else reject("Core requires a single module")
-  let Some(scheme) = lookup_scheme(d.name, solved)
+  let [(_, info)] = filter(\(pair) -> fst(pair) == d.name, checked)
   else
-    reject("missing scheme for {name}")
+    reject("missing checked body {name}")
+  let scheme = info.scheme
   let VThunk(CFun(args, CRet(result, row))) = scheme.body
   else
     reject("unsupported function {name}")
-  if (not(is_nil(scheme.tyvars)) || not(length(args) == length(d.params))) then
+  if not(length(args) == length(d.params)) then
     reject("unsupported signature for {name}")
   match row.labels of
     [] => ()
@@ -53,8 +58,11 @@ fn header(input : SourceDecl, solved : List(EnvEntry)) : Header ! {Refusal} =
   Header {
     key = d.name,
     name = name,
-    params = map(scalar, args),
-    result = scalar(result),
+    params = map(core_type, args),
+    result = core_type(result),
+    variables = variables(scheme),
+    body = checked_term(info),
+    lets = info.lets,
     decl = d
   }
 
@@ -67,12 +75,12 @@ fn function_in(fs : List(Header), key : String) : Header ! {Refusal} =
       else
         function_in(rest, key)
 
-fn local_in(xs : List((String, Local)), key : String) : Local ! {Refusal} =
+fn local_in(xs : List((String, Local)), key : String) : Option(Local) =
   match xs of
-    [] => reject("unsupported Core value {key}")
+    [] => None
     (n, x) :: rest =>
       if n == key then
-        x
+        Some(x)
       else
         local_in(rest, key)
 
@@ -113,80 +121,213 @@ fn binary(op : IntOp, vs : List(Value)) : Comp ! {Refusal} =
     [x, y] => comp(op_result(op), IntPrim(op, x, y))
     _ => reject("invalid binary operands")
 
-fn lower(ctx : Context, e : Sp(Expr), output : Bool) : Comp ! {Fresh, Refusal} =
-  match e.node of
-    EInt(text, SufNone) =>
+-- A direct call may absorb its caller's ambient row. The declaration
+-- checked above determines its actual effects. Keep nested rows intact.
+fn direct_type(t : VTy) : CoreType ! {Refusal} =
+  let VThunk(CFun(args, CRet(ret, _))) = t
+  else
+    reject("missing direct call signature")
+  TThunk(TFunction([], map(core_type, args), core_type(ret)))
+
+fn call_types(h : Header, use_ty : CoreType) : List(CoreType) ! {Refusal} =
+  if h.name == "main" then
+    reject("cannot call Core main")
+  instantiation(h.variables, TThunk(TFunction([], h.params, h.result)), use_ty)
+
+fn construct(
+  v : Variant,
+  ty : CoreType,
+  args : List(Value)
+) : Comp ! {Refusal} =
+  let TData(owner, types) = ty else reject("unsaturated constructor {v.name}")
+  if not(owner == v.parent) then
+    reject("wrong constructor family")
+  comp(ty, Return(Packed(v, types, args)))
+
+fn list_literal(
+  data : List(DataDef),
+  ty : CoreType,
+  args : List(Value)
+) : Comp ! {Refusal} =
+  let TData(_, types) = ty else reject("expected list")
+  let Some(empty) = variant_named(data, "Nil") else reject("missing Nil")
+  let Some(link) = variant_named(data, "Cons") else reject("missing Cons")
+  let xs = foldr(
+      \(x, rest) -> Packed(link, types, [x, rest]),
+      Packed(empty, types, []),
+      args,
+    )
+  comp(ty, Return(xs))
+
+fn suspend(ids : List(Int), params : List(Local), body : Comp) : Comp =
+  let fn_ty = TFunction(ids, map(\(x) -> x.ty, params), body.result)
+  comp(TThunk(fn_ty), Return(Thunk(comp(fn_ty, Lam(ids, params, body)))))
+
+fn reference_value(
+  ctx : Context,
+  key : String,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  match local_in(ctx.locals, key) of
+    Some(x) =>
+      match x.ty of
+        TThunk(TFunction(ids, args, result)) =>
+          let template = TThunk(TFunction([], args, result))
+          let types = instantiation(ids, template, ty)
+          comp(ty, Return(Var(bound_name(x.binder), ty, types)))
+        _ => comp(x.ty, Return(use_local(x)))
+    None =>
+      match variant_named(ctx.data, key) of
+        Some(v) => construct(v, ty, [])
+        None =>
+          let h = function_in(ctx.functions, key)
+          let TThunk(TFunction([], args, ret)) = ty
+          else
+            reject("not a function {key}")
+          let params = map(\(t) -> local("arg", t), args)
+          let body = Direct(h.name, call_types(h, ty), map(use_local, params))
+          suspend([], params, comp(ret, body))
+
+fn lambda(
+  ctx : Context,
+  ids : List(Int),
+  ty : CoreType,
+  ps : List(Param),
+  body : Term
+) : Comp ! {Fresh, Refusal} =
+  let TThunk(TFunction([], args, _)) = ty
+  else
+    reject("missing lambda signature")
+  let params = zip_with(\(p, t) -> (p.name, local(p.name, t)), ps, args)
+  let inner = { ctx | locals = append(params, ctx.locals) }
+  suspend(ids, map(snd, params), lower(inner, body, false))
+
+fn print_line(first : Comp) : Comp ! {Fresh, Refusal} =
+  if not(first.result == TInt) then
+    reject("Core println expects Int")
+  let x = local("printed", TInt)
+  let done = local("done", TUnit)
+  let print_int = comp(TUnit, PrintInt(use_local(x)))
+  bind_result(first, x, bind_result(print_int, done, comp(TUnit, Newline)))
+
+fn computed(
+  ctx : Context,
+  head : Term,
+  inputs : List(Comp),
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let first =
+    match head.expr.node of
+      EVar(key) => reference_value(ctx, key, direct_type(head.ty))
+      _ => lower(ctx, head, false)
+  let TThunk(fn_ty) = first.result else reject("expected a callable closure")
+  let x = local("callee", first.result)
+  let invoke = comp(fn_ty, Force(use_local(x)))
+  let rest = operands(inputs, \(vs) -> comp(ty, App(invoke, vs)))
+  bind_result(first, x, rest)
+
+fn call(
+  ctx : Context,
+  head : Term,
+  args : List(Term),
+  ty : CoreType,
+  output : Bool
+) : Comp ! {Fresh, Refusal} =
+  let inputs = map(\(arg) -> lower(ctx, arg, false), args)
+  match (head.expr.node, inputs) of
+    (EVar(key), [first]) if output && key == "println" => print_line(first)
+    (EVar(key), _) =>
+      match local_in(ctx.locals, key) of
+        Some(_) => computed(ctx, head, inputs, ty)
+        None =>
+          match variant_named(ctx.data, key) of
+            Some(v) => operands(inputs, \(vs) -> construct(v, ty, vs))
+            None =>
+              let target = function_in(ctx.functions, key)
+              let types = call_types(target, direct_type(head.ty))
+              operands(inputs) fn(vs)
+                comp(ty, Direct(target.name, types, vs))
+    _ => computed(ctx, head, inputs, ty)
+
+fn lower(ctx : Context, e : Term, output : Bool) : Comp ! {Fresh, Refusal} =
+  let ty = core_type(e.ty)
+  let at = e.expr.span.lo
+  match (e.expr.node, e.children) of
+    (EInt(text, SufNone), []) =>
       let Some(n) = parse_int(text) else reject("unsupported integer {text}")
       if n > max_immediate then
-        reject("boxed integer literal at {e.span.lo}")
+        reject("boxed integer literal at {at}")
       comp(TInt, Return(IntVal(n)))
-    EBool(b) => comp(TBool, Return(BoolVal(b)))
-    EUnit => comp(TUnit, Return(UnitVal))
-    EVar(key) =>
-      let x = local_in(ctx.locals, key)
-      comp(x.ty, Return(use_local(x)))
-    ELet(key, rhs, body) =>
-      let first = lower(ctx, rhs, false)
+    (EBool(b), []) => comp(TBool, Return(BoolVal(b)))
+    (EUnit, []) => comp(TUnit, Return(UnitVal))
+    (EVar(key), []) => reference_value(ctx, key, ty)
+    (EList(_), items) =>
+      let inputs = map(\(item) -> lower(ctx, item, false), items)
+      operands(inputs, \(vs) -> list_literal(ctx.data, ty, vs))
+    (ELam(ps, _), [body]) => lambda(ctx, [], ty, ps, body)
+    (ELet(key, _, _), [rhs, body]) =>
+      let first =
+        match (rhs.expr.node, rhs.children) of
+          (ELam(ps, _), [term]) =>
+            let [(_, scheme)] = filter(\(pair) -> fst(pair) == key, ctx.lets)
+            else
+              reject("missing let scheme")
+            lambda(ctx, variables(scheme), core_type(rhs.ty), ps, term)
+          _ => lower(ctx, rhs, false)
       let x = local(key, first.result)
       let inner = { ctx | locals = Cons((key, x), ctx.locals) }
       bind_result(first, x, lower(inner, body, output))
-    EBin(symbol, a, b) =>
+    (EBin(symbol, _, _), [a, b]) =>
       let op = primitive(symbol)
       let args = [lower(ctx, a, false), lower(ctx, b, false)]
       if not(all(\(arg) -> arg.result == TInt, args)) then
-        reject("expected integer operands at {e.span.lo}")
+        reject("expected integer operands at {at}")
       operands(args, \(vs) -> binary(op, vs))
-    EIf(test, yes, no) =>
+    (EIf(_, _, _), [test, yes, no]) =>
       let first = lower(ctx, test, false)
       let flag = local("test", TBool)
       let a = lower(ctx, yes, output)
       let b = lower(ctx, no, output)
-      bind_result(
-          first,
-          flag,
-          comp(a.result, IfThenElse(use_local(flag), a, b)),
+      bind_result(first, flag, comp(ty, IfThenElse(use_local(flag), a, b)))
+    (ECall(_, _), head :: args) => call(ctx, head, args, ty, output)
+    (EMatch(_, arms), scrut :: bodies) =>
+      let first = lower(ctx, scrut, false)
+      let x = local("scrutinee", first.result)
+      let rest = compile_match(
+          ctx.data,
+          x,
+          arms,
+          bodies,
+          \(locals, body) -> lower({ ctx | locals = append(locals, ctx.locals) }, body, output),
         )
-    ECall(callee, args) =>
-      let EVar(key) = callee.node else reject("expected a direct Core call")
-      match args of
-        [arg] if output && key == "println" =>
-          let first = lower(ctx, arg, false)
-          if not(first.result == TInt) then
-            reject("Core println expects Int")
-          let x = local("printed", TInt)
-          let done = local("done", TUnit)
-          let print_int = comp(TUnit, PrintInt(use_local(x)))
-          bind_result(
-              first,
-              x,
-              bind_result(print_int, done, comp(TUnit, Newline)),
-            )
-        _ =>
-          let target = function_in(ctx.functions, key)
-          if target.name == "main" then
-            reject("cannot call Core main")
-          let inputs = map(\(arg) -> lower(ctx, arg, false), args)
-          operands(inputs) fn(vs)
-            comp(target.result, Direct(target.name, vs))
-    _ => reject("unsupported Core expression at {e.span.lo}")
+      bind_result(first, x, rest)
+    _ => reject("unsupported Core expression at {at}")
 
 fn function_body(
+  data : List(DataDef),
   fs : List(Header),
   h : Header
 ) : (CoreFn, Span) ! {Fresh, Refusal} =
   let params =
     zip_with(\(p, t) -> (p.name, local(p.name, t)), h.decl.params, h.params)
-  let ctx = Context { functions = fs, locals = params }
-  let body = lower(ctx, h.decl.body, h.name == "main")
+  let ctx =
+    Context { data = data, functions = fs, lets = h.lets, locals = params }
+  let body = lower(ctx, h.body, h.name == "main")
   if not(body.result == h.result) then
     reject("Core result mismatch in {h.name}")
   (
-      CoreFn { name = h.name, params = map(snd, params), body = body },
+      CoreFn {
+        variables = h.variables,
+        name = h.name,
+        params = map(snd, params),
+        body = body
+      },
       h.decl.span,
     )
 
 fn check_item(i : Item) : Unit ! {Refusal} =
   match i of
+    IData { nt = false, derivs = [], .. } => ()
     IDecl { decl = d, declkind = kind, .. } if kind == "fn" =>
       if (d.is_test
           || not(d.totality == None)
@@ -204,11 +345,13 @@ fn check_item(i : Item) : Unit ! {Refusal} =
 pub fn elaborate_module(
   items : List(Item),
   inputs : List(SourceDecl),
-  solved : List(EnvEntry)
+  checked : List((String, Inferred))
 ) : String ! {Fresh, Refusal} =
   let _checked = map(check_item, items)
-  let fs = map(\(input) -> header(input, solved), inputs)
+  let first :: _ = inputs else reject("missing main")
+  let data = layouts(items, first.ctors, map(snd, checked))
+  let fs = map(\(input) -> header(input, checked), inputs)
   match filter(\(f) -> f.name == "main", fs) of
     [f] if is_nil(f.params) && f.result == TUnit => ()
     _ => reject("Core requires main() returning Unit")
-  document(map(\(f) -> function_body(fs, f), fs))
+  document(data, map(\(f) -> function_body(data, fs, f), fs))

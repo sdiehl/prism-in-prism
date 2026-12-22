@@ -119,7 +119,7 @@ pub fn infer_program(
         Err(str_join("\n", failures))
       elif mode == EmitCore then
         match (attempt(
-              \() -> elaborate_module(items, concat_map(inputs_of, plans), run.solved),
+              \() -> elaborate_module(items, concat_map(inputs_of, plans), run.checked),
             )) of
           Err(msg) => Err(msg)
           Ok(text) => Ok(Report { text = text, complete = true })
@@ -265,6 +265,7 @@ fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(St
     _ :: rest => member_issue(rest)
 
 type Run = Run {
+  checked: List((String, Inferred)),
   solved: List(EnvEntry),
   lines: List(String),
   statuses: List((String, Verdict))
@@ -278,7 +279,7 @@ fn solve_project(
   let inputs = world_entry(project.entry, concat_map(inputs_of, plans))
   let decls = map(\(p) -> (p.decl, p.constant), inputs)
   let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
-  let empty = Run { solved = [], lines = [], statuses = [] }
+  let empty = Run { checked = [], solved = [], lines = [], statuses = [] }
   let run = foldl(
       \(acc, group) -> check_group(acc, group, index, mode),
       empty,
@@ -310,7 +311,7 @@ fn check_group(
   mode : ReportMode
 ) : Run ! {Fresh, Refusal} =
   let inputs = map(\(p) -> source_input(fst(p).name, index, run.solved), group)
-  match run_tc(\() -> infer_group(inputs)) of
+  match run_tc(\() -> infer_group_nodes(inputs, mode == EmitCore)) of
     Err(err) if mode == CheckCoverage =>
       let failures =
         map(\(d) -> (d.decl.name, failure_status(err, d.ctors, [])), inputs)
@@ -321,7 +322,9 @@ fn check_group(
     Ok(done) =>
       let solved =
         foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
-      if mode == CheckCoverage then
+      if mode == EmitCore then
+        { run | solved = solved, checked = append(done, run.checked) }
+      elif mode == CheckCoverage then
         let statuses = map(\(p) -> (fst(p), Checked), done)
         { run | solved = solved, statuses = append(statuses, run.statuses) }
       else

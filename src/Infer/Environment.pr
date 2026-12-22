@@ -252,6 +252,7 @@ pub type Inputs = Inputs {
 }
 
 pub type InferScope = InferScope {
+  record_types: Bool,
   inputs: Inputs,
   env: List(EnvEntry),
   ctors: List(CtorInfo),

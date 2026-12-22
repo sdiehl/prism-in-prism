@@ -1,0 +1,136 @@
+-- | Checked expression witnesses and positional constructor layouts.
+import Core (..)
+import Data.List (..)
+import Data.Name (bound_name, name_id)
+import Data.Foldable (length, elem)
+import Infer.Environment (CtorInfo)
+import Infer.Instance (Inferred)
+import Refusal (Refusal, reject)
+import Solve (..)
+import Syntax.Ast (..)
+import Syntax.Walk (expr_children)
+
+pub type Term = Term { expr: Sp(Expr), ty: VTy, children: List(Term) }
+
+-- Evidence is buffered in syntax order even for deferred callback checks.
+-- Each node consumes its own children, including repeated synthetic nodes.
+fn assemble(
+  stack : List(Term),
+  pair : (Sp(Expr), VTy)
+) : List(Term) ! {Refusal} =
+  let n = length(expr_children(fst(pair)))
+  let (children, rest) = split_at(n, stack)
+  if not(length(children) == n) then
+    reject("incomplete Core evidence")
+  Cons(
+      Term { expr = fst(pair), ty = snd(pair), children = reverse(children) },
+      rest,
+    )
+
+pub fn checked_term(info : Inferred) : Term ! {Refusal} =
+  match foldl(assemble, [], info.nodes) of
+    [term] => term
+    _ => reject("unsupported Core evidence")
+
+pub fn variables(s : Scheme) : List(Int) =
+  map(\(b) -> name_id(bound_name(b)), s.tyvars)
+
+pub fn core_type(t : VTy) : CoreType ! {Refusal} =
+  match t of
+    VInt => TInt
+    VUnit => TUnit
+    VBool => TBool
+    VVar(key) => TParam(name_id(key))
+    VCon(name, args) => TData(name, map(core_type, args))
+    VThunk(CFun(args, CRet(ret, row))) =>
+      if not(is_nil(row.labels)) then
+        reject("effectful callback")
+      TThunk(TFunction([], map(core_type, args), core_type(ret)))
+    _ => reject("unsupported Core type {show_vty(t)}")
+
+fn type_arg(id : Int, bindings : List((Int, CoreType))) : CoreType ! {Refusal} =
+  match bindings of
+    [] => reject("missing type argument")
+    (key, ty) :: rest =>
+      if key == id then
+        ty
+      else
+        type_arg(id, rest)
+
+-- Recover the substitution from a solved occurrence of a declared scheme.
+-- No fresh metavariables or unification are needed at this boundary.
+fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
+  match pair of
+    (TParam(id), actual) => [(id, actual)]
+    (TData(_, xs), TData(_, ys)) => concat_map(bindings_of, zip(xs, ys))
+    (TThunk(x), TThunk(y)) => bindings_of((x, y))
+    (TFunction(_, xs, a), TFunction(_, ys, b)) =>
+      concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
+    _ => []
+
+pub fn instantiation(
+  ids : List(Int),
+  declared : CoreType,
+  actual : CoreType
+) : List(CoreType) ! {Refusal} =
+  let bindings = bindings_of((declared, actual))
+  let types = map(\(id) -> type_arg(id, bindings), ids)
+  if not(replace_types(zip(ids, types), declared) == actual) then
+    reject("inconsistent function instantiation")
+  types
+
+fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
+  let fields =
+    match info.scheme.body of
+      VThunk(CFun(args, _)) => map(core_type, args)
+      VCon(_, _) => []
+      _ => reject("unsupported constructor {info.name}")
+  Variant {
+    name = info.name,
+    tag = tag,
+    parent = info.parent,
+    params = variables(info.scheme),
+    fields = fields
+  }
+
+fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
+  let cs = filter(\(c) -> c.parent == name, ctors)
+  let first :: _ = cs else reject("no layout for {name}")
+  DataDef {
+    name = name,
+    params = variables(first.scheme),
+    variants = zip_with(variant, cs, range(0, length(cs)))
+  }
+
+fn names(t : VTy) : List(String) =
+  match t of
+    VCon(n, args) => Cons(n, concat_map(names, args))
+    VThunk(CFun(args, CRet(ret, _))) => concat_map(names, Cons(ret, args))
+    _ => []
+
+pub fn layouts(
+  items : List(Item),
+  ctors : List(CtorInfo),
+  infos : List(Inferred)
+) : List(DataDef) ! {Refusal} =
+  let declared = concat_map(
+      \(i) -> match i of { IData { name = n, .. } => [n], _ => [] },
+      items,
+    )
+  let used =
+    concat_map(\(i) -> concat_map(\(p) -> names(snd(p)), i.nodes), infos)
+  let fields = concat_map(
+      \(c) -> names(c.scheme.body),
+      filter(\(c) -> elem(c.parent, declared), ctors),
+    )
+  let wired = filter(\(n) -> elem(n, used) || elem(n, fields), [
+      "List",
+      "Option",
+      "Result",
+    ])
+  map(\(name) -> layout(name, ctors), append(declared, wired))
+
+pub fn variant_named(data : List(DataDef), key : String) : Option(Variant) =
+  match (filter(\(v) -> v.name == key, concat_map(\(d) -> d.variants, data))) of
+    [v] => Some(v)
+    _ => None

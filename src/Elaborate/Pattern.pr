@@ -1,0 +1,123 @@
+-- | Compile ordered pattern rows into shallow Core cases. A column is
+-- destructured only when at least one remaining row inspects its value.
+import Control.Fresh (Fresh)
+import Core (..)
+import Data.List (..)
+import Data.Foldable (length, all)
+import Elaborate.Types (Term)
+import Refusal (Refusal, reject)
+import Syntax.Ast (..)
+
+type Clause = Clause {
+  patterns: List(Pat),
+  bindings: List((String, Local)),
+  body: Term
+}
+
+type Matrix = Matrix {
+  data: List(DataDef),
+  emit: (List((String, Local)), Term) -> Comp ! {Fresh, Refusal}
+}
+
+fn first_pat(row : Clause) : Pat ! {Refusal} =
+  match row.patterns of
+    p :: _ => p
+    [] => reject("missing pattern column")
+
+fn plain(p : Pat) =
+  match p of
+    PVar(_) | PWild => true
+    _ => false
+
+fn consume(x : Local, row : Clause, more : List(Pat)) : Clause ! {Refusal} =
+  let p :: rest = row.patterns else reject("empty pattern row")
+  let bindings =
+    match p of
+      PVar(key) => Cons((key, x), row.bindings)
+      _ => row.bindings
+  { row | patterns = append(more, rest), bindings = bindings }
+
+fn specialize(x : Local, v : Variant, row : Clause) : List(Clause) ! {Refusal} =
+  match first_pat(row) of
+    PCtor(name, fields) =>
+      if name == v.name then
+        [consume(x, row, map(node_of, fields))]
+      else
+        []
+    PVar(_) | PWild => [consume(x, row, replicate(length(v.fields), PWild))]
+    _ => reject("unsupported constructor pattern")
+
+fn case_arm(
+  m : Matrix,
+  x : Local,
+  args : List(CoreType),
+  rest : List(Local),
+  rows : List(Clause),
+  v : Variant
+) : (Branch, Comp) ! {Fresh, Refusal} =
+  let fields = map(\(t) -> local("field", t), field_types(v, args))
+  let next = concat_map(\(row) -> specialize(x, v, row), rows)
+  let body = decide(m, append(fields, rest), next)
+  (Unpack(v, args, map(Some, fields)), body)
+
+fn boolean_rows(
+  x : Local,
+  rows : List(Clause),
+  flag : Bool
+) : List(Clause) ! {Refusal} =
+  concat_map(
+      \(row) -> match first_pat(row) of { PBool(b) => if b == flag then [consume(x, row, [])] else [], PWild | PVar(_) => [consume(x, row, [])], _ => reject("unsupported boolean pattern") },
+      rows,
+    )
+
+fn decide(
+  m : Matrix,
+  columns : List(Local),
+  rows : List(Clause)
+) : Comp ! {Fresh, Refusal} =
+  let first :: _ = rows else reject("non-exhaustive Core match")
+  match columns of
+    [] =>
+      let emit_body = m.emit
+      emit_body(first.bindings, first.body)
+    x :: rest =>
+      if all(plain, map(first_pat, rows)) then
+        decide(m, rest, map(\(row) -> consume(x, row, []), rows))
+      else
+        match x.ty of
+          TData(name, args) =>
+            let [d] = filter(\(d) -> d.name == name, m.data)
+            else
+              reject("missing match layout {name}")
+            let arms =
+              map(\(v) -> case_arm(m, x, args, rest, rows, v), d.variants)
+            let (_, body) :: _ = arms else reject("empty datatype")
+            Comp { result = body.result, node = Switch(use_local(x), arms) }
+          TBool =>
+            let yes = decide(m, rest, boolean_rows(x, rows, true))
+            let no = decide(m, rest, boolean_rows(x, rows, false))
+            Comp {
+              result = yes.result,
+              node = IfThenElse(use_local(x), yes, no)
+            }
+          _ => reject("unsupported Core pattern")
+
+fn clause(arm : Arm, body : Term) : Clause ! {Refusal} =
+  match arm.guard of
+    Some(_) => reject("unsupported Core guard")
+    None => Clause { patterns = [arm.pat.node], bindings = [], body = body }
+
+pub fn compile_match(
+  data : List(DataDef),
+  x : Local,
+  arms : List(Arm),
+  bodies : List(Term),
+  emit : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal}
+) : Comp ! {Fresh, Refusal} =
+  if not(length(arms) == length(bodies)) then
+    reject("unsupported guarded match")
+  decide(
+      Matrix { data = data, emit = emit },
+      [x],
+      zip_with(clause, arms, bodies),
+    )

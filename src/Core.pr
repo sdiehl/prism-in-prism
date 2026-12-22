@@ -1,8 +1,9 @@
--- | Monomorphic Core. A computation's result type is explicit.
+-- | Typed Core. A computation's result type is explicit.
 -- Suspensions and callable closures are distinct even at arity zero.
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
-import Data.List (map)
+import Data.List (map, zip, concat_map, is_nil)
+import Data.Foldable (length)
 
 pub type LocalSpace = LocalTag
 
@@ -10,9 +11,52 @@ pub type CoreType
   = TUnit
   | TInt
   | TBool
+  | TParam(Int)
+  | TData(String, List(CoreType))
   | TThunk(CoreType)
-  | TFunction(List(CoreType), CoreType)
+  | TFunction(List(Int), List(CoreType), CoreType)
   deriving (Eq, Show)
+
+pub type Variant = Variant {
+  name: String,
+  parent: String,
+  tag: Int,
+  params: List(Int),
+  fields: List(CoreType)
+}
+
+pub type DataDef = DataDef {
+  name: String,
+  params: List(Int),
+  variants: List(Variant)
+}
+
+pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
+  match t of
+    TParam(n) => replacement(n, env)
+    TData(name, args) =>
+      TData(name, map(\(arg) -> replace_types(env, arg), args))
+    TThunk(result) => TThunk(replace_types(env, result))
+    TFunction(ids, args, result) =>
+      TFunction(
+          ids,
+          map(\(arg) -> replace_types(env, arg), args),
+          replace_types(env, result),
+        )
+    _ => t
+
+fn replacement(n : Int, env : List((Int, CoreType))) : CoreType =
+  match env of
+    [] => TParam(n)
+    (k, ty) :: rest =>
+      if k == n then
+        ty
+      else
+        replacement(n, rest)
+
+pub fn field_types(v : Variant, args : List(CoreType)) : List(CoreType) =
+  let env = zip(v.params, args)
+  map(\(field) -> replace_types(env, field), v.fields)
 
 pub type Local = Local { binder: Binder(LocalSpace), ty: CoreType }
 
@@ -23,10 +67,11 @@ pub type Value
   = UnitVal
   | IntVal(Int)
   | BoolVal(Bool)
-  | Var(Name(LocalSpace), CoreType)
+  | Var(Name(LocalSpace), CoreType, List(CoreType))
   | Thunk(Comp)
+  | Packed(Variant, List(CoreType), List(Value))
 
-pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty)
+pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
 
 pub type Comp = Comp { result: CoreType, node: CompNode }
 
@@ -42,19 +87,30 @@ pub fn op_result(op : IntOp) : CoreType =
     IntEq | IntLt => TBool
     IntAdd | IntSub | IntMul => TInt
 
+pub type Branch
+  = Otherwise
+  | Whole(Local)
+  | Unpack(Variant, List(CoreType), List(Option(Local)))
+
 pub type CompNode
   = Return(Value)
   | Bind(Comp, Local, Comp)
   | Force(Value)
-  | Lam(List(Local), Comp)
+  | Lam(List(Int), List(Local), Comp)
   | App(Comp, List(Value))
   | IfThenElse(Value, Comp, Comp)
   | IntPrim(IntOp, Value, Value)
-  | Direct(String, List(Value))
+  | Direct(String, List(CoreType), List(Value))
+  | Switch(Value, List((Branch, Comp)))
   | PrintInt(Value)
   | Newline
 
-pub type CoreFn = CoreFn { name: String, params: List(Local), body: Comp }
+pub type CoreFn = CoreFn {
+  name: String,
+  variables: List(Int),
+  params: List(Local),
+  body: Comp
+}
 
 pub type CoreError
   = Unbound(Name(LocalSpace))
@@ -102,13 +158,31 @@ fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
     UnitVal => TUnit
     IntVal(_) => TInt
     BoolVal(_) => TBool
-    Var(key, claimed) =>
+    Var(key, claimed, types) =>
       match lookup(scope.locals, key) of
         None => reject_core(Unbound(key))
         Some(ty) =>
-          expect_type(ty, claimed)
-          ty
+          let actual =
+            match ty of
+              TThunk(TFunction(ids, args, result)) =>
+                if not(length(ids) == length(types)) then
+                  reject_core(WrongArity)
+                replace_types(
+                    zip(ids, types),
+                    TThunk(TFunction([], args, result)),
+                  )
+              _ =>
+                if not(is_nil(types)) then
+                  reject_core(WrongArity)
+                ty
+          expect_type(actual, claimed)
+          actual
     Thunk(body) => TThunk(check_comp(scope, body))
+    Packed(variant, types, fields) =>
+      if not(length(variant.params) == length(types)) then
+        reject_core(WrongArity)
+      arguments(scope, field_types(variant, types), fields)
+      TData(variant.parent, types)
 
 fn arguments(
   scope : Scope,
@@ -137,12 +211,12 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
       match value_type(scope, v) of
         TThunk(result) => result
         other => reject_core(ExpectedThunk(other))
-    Lam(xs, body) =>
+    Lam(ids, xs, body) =>
       let result = check_comp(parameters(scope, xs), body)
-      TFunction(map(\(x) -> x.ty, xs), result)
+      TFunction(ids, map(\(x) -> x.ty, xs), result)
     App(callee, args) =>
       match check_comp(scope, callee) of
-        TFunction(params, result) =>
+        TFunction([], params, result) =>
           arguments(scope, params, args)
           result
         other => reject_core(ExpectedFunction(other))
@@ -151,10 +225,24 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
       let result = check_comp(scope, yes)
       expect_type(result, check_comp(scope, no))
       result
-    Direct(name, args) =>
+    Direct(name, types, args) =>
       let target = find_function(scope.functions, name)
-      arguments(scope, map(\(x) -> x.ty, target.params), args)
-      target.body.result
+      if not(length(target.variables) == length(types)) then
+        reject_core(WrongArity)
+      let sub = zip(target.variables, types)
+      arguments(
+          scope,
+          map(\(x) -> replace_types(sub, x.ty), target.params),
+          args,
+        )
+      replace_types(sub, target.body.result)
+    Switch(value, arms) =>
+      let ty = value_type(scope, value)
+      let first :: rest = arms else reject_core(WrongArity)
+      let result = check_arm(scope, ty, first)
+      let _checked =
+        map(\(arm) -> expect_type(result, check_arm(scope, ty, arm)), rest)
+      result
     PrintInt(v) =>
       expect_type(TInt, value_type(scope, v))
       TUnit
@@ -163,6 +251,32 @@ fn node_type(scope : Scope, node : CompNode) : CoreType ! {InvalidCore} =
       expect_type(TInt, value_type(scope, a))
       expect_type(TInt, value_type(scope, b))
       op_result(op)
+
+fn check_arm(
+  scope : Scope,
+  ty : CoreType,
+  arm : (Branch, Comp)
+) : CoreType ! {InvalidCore} =
+  let inner =
+    match fst(arm) of
+      Otherwise => scope
+      Whole(x) =>
+        expect_type(ty, x.ty)
+        extend(scope, x)
+      Unpack(variant, args, fields) =>
+        expect_type(ty, TData(variant.parent, args))
+        let types = field_types(variant, args)
+        if not(length(fields) == length(types)) then
+          reject_core(WrongArity)
+        parameters(scope, concat_map(check_field, zip(types, fields)))
+  check_comp(inner, snd(arm))
+
+fn check_field(pair : (CoreType, Option(Local))) : List(Local) ! {InvalidCore} =
+  match snd(pair) of
+    None => []
+    Some(x) =>
+      expect_type(fst(pair), x.ty)
+      [x]
 
 fn find_function(fs : List(CoreFn), name : String) : CoreFn ! {InvalidCore} =
   match fs of

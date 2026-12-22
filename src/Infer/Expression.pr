@@ -683,8 +683,19 @@ fn infer_index(
       check_expr(v, elem, ambient, scope)
       receiver
 
--- lint: allow(L0102, L0103)
 fn infer_mode(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let ty = infer_node(sp, expected, ambient, scope)
+  if scope.record_types then
+    tell(NodeType(sp, ty))
+  ty
+
+-- lint: allow(L0102, L0103)
+fn infer_node(
   sp : Sp(Expr),
   expected : Option(VTy),
   ambient : Solve.Row,
@@ -794,6 +805,8 @@ fn infer_mode(
       let value_ty = synth_expr(value, ambient, scope)
       let value_scheme =
         generalize_with(value_ty, \() -> held_metas(ambient, scope.env))
+      if scope.record_types then
+        tell(LetScheme(name, value_scheme))
       in_context(
           body,
           expected,
@@ -1482,6 +1495,7 @@ fn contradictory_named_dispatch() : Unit ! {Infer} =
   }
   let scope =
     InferScope {
+      record_types = false,
       inputs = Inputs { params = [], result = VUnit, rows = [] },
       env = [],
       ctors = [],

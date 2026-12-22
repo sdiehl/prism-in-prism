@@ -6,7 +6,7 @@ import Test (expect_equal)
 -- Function tokens from the Rust prism.typed-core/1 fixture interchange/unit.json.
 test fn unit_matches_rust_interchange() =
   let body = Comp { result = TUnit, node = Return(UnitVal) }
-  let f = CoreFn { name = "main", params = [], body = body }
+  let f = CoreFn { variables = [], name = "main", params = [], body = body }
   match function_tokens(f) of
     Err(_) => fail()
     Ok(tokens) =>
@@ -17,7 +17,7 @@ test fn unit_matches_rust_interchange() =
 
 test fn invalid_core_cannot_be_exported() =
   let body = Comp { result = TBool, node = Return(UnitVal) }
-  let f = CoreFn { name = "main", params = [], body = body }
+  let f = CoreFn { variables = [], name = "main", params = [], body = body }
   match function_tokens(f) of
     Err(problem) => expect_equal(WrongType(TBool, TUnit), problem)
     Ok(_) => fail()

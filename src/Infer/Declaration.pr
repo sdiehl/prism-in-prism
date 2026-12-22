@@ -129,6 +129,14 @@ pub fn check_seed(
   env : List(EnvEntry),
   ctors : List(CtorInfo)
 ) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
+  check_body(seed, env, ctors, false)
+
+fn check_body(
+  seed : Seed,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo),
+  record : Bool
+) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
   let decl = seed.decl
   let result = seed.result
   let ambient = seed.ambient
@@ -140,6 +148,7 @@ pub fn check_seed(
       None => None
   let scope =
     InferScope {
+      record_types = record,
       inputs = Inputs { params = seed.params, result = result, rows = annotation.rows },
       env = Cons(BGiven(seed.goals), self_env),
       ctors = ctors,
@@ -150,10 +159,28 @@ pub fn check_seed(
   unify_v(body_ty, result)
   evidence
 
+fn let_scheme(e : Evidence) : List((String, Scheme)) =
+  match e of
+    LetScheme(n, s) => [(n, s)]
+    _ => []
+
+fn typed_node(e : Evidence) : List((Sp(Expr), VTy)) =
+  match e of
+    NodeType(sp, t) => [(sp, t)]
+    _ => []
+
 pub fn finish_decl(
   seed : Seed,
   evidence : List(Evidence),
   env : List(EnvEntry)
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
+  finish_body(seed, evidence, env, false)
+
+fn finish_body(
+  seed : Seed,
+  evidence : List(Evidence),
+  env : List(EnvEntry),
+  record : Bool
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   let _defaults = map(default_int, evidence)
   let decl = seed.decl
@@ -169,12 +196,20 @@ pub fn finish_decl(
   -- Keep the latent row even when it will be hidden in the report.
   let latent = free_row_metas_row(zonk_row(ambient))
   let keep = append(written, append(callbacks, latent))
-  let inferred = generalize_member(close_rows_v_except(keep, self_ty))
+  let nodes =
+    if record then
+      concat_map(typed_node, evidence)
+    else
+      []
+  let (inferred, witnesses) =
+    generalize_with_nodes(close_rows_v_except(keep, self_ty), map(snd, nodes))
   let vars =
     append(inferred.tyvars, used_binders(annotation.tyvars, inferred.body))
   let qualified =
     map(\(g) -> { g | cls = nominal_name(g.cls, annotation.tys) }, assumptions)
   Inferred {
+    lets = if record then concat_map(let_scheme, evidence) else [],
+    nodes = zip(map(fst, nodes), witnesses),
     qualified = qualified,
     scheme = { inferred | tyvars = vars },
     predicates = assumptions,
@@ -335,24 +370,31 @@ fn infer_component(
     )
 
 pub fn infer_group(inputs : List(SourceDecl)) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
+  infer_group_nodes(inputs, false)
+
+pub fn infer_group_nodes(
+  inputs : List(SourceDecl),
+  record : Bool
+) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
   let seeds = map(\(d) -> seed_decl(d.decl, d.constant, d.scope), inputs)
   let recursive = map(seed_binding, seeds)
   let pairs = zip(seeds, inputs)
   let checked = map(
-      \(p) -> check_seed(fst(p), append(recursive, Cons(BClosed, snd(p).scope)), snd(p).ctors),
+      \(p) -> check_body(fst(p), append(recursive, Cons(BClosed, snd(p).scope)), snd(p).ctors, record),
       pairs,
     )
   map(
-      \(p) -> finish_input(fst(fst(p)), snd(fst(p)).scope, snd(p)),
+      \(p) -> finish_input(fst(fst(p)), snd(fst(p)).scope, snd(p), record),
       zip(pairs, checked),
     )
 
 fn finish_input(
   seed : Seed,
   env : List(EnvEntry),
-  evidence : List(Evidence)
+  evidence : List(Evidence),
+  record : Bool
 ) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
-  (seed.decl.name, finish_decl(seed, evidence, env))
+  (seed.decl.name, finish_body(seed, evidence, env, record))
 
 pub fn check_components(
   groups : List(List((Decl, Bool))),

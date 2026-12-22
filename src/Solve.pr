@@ -885,14 +885,23 @@ pub fn generalize_with(
 -- | Generalize one closed declaration without assigning its binders to
 -- sibling declarations. Only roots still unsolved after zonking are touched.
 pub fn generalize_member(ty : VTy) : Scheme ! {Solve(Sol), Fresh} =
+  fst(generalize_with_nodes(ty, []))
+
+-- Quantify only roots visible in the signature. Reify uses while those
+-- same rigid variables are installed, before restoring the recursive group.
+pub fn generalize_with_nodes(
+  ty : VTy,
+  nodes : List(VTy)
+) : (Scheme, List(VTy)) ! {Solve(Sol), Fresh} =
   let body = zonk_v(ty)
   let free = fm_v(body, free_empty())
   let rows = seen_ids(free.rows)
   let values = seen_ids(free.tys)
   let result = gen_rows(rows, [], values, body)
+  let witnesses = map(zonk_v, nodes)
   restore_roots(rows, RowUnsolved)
   restore_roots(values, TyUnsolved)
-  result
+  (result, witnesses)
 
 fn restore_roots(ids : List(Int), unsolved : Sol) : Unit ! {Solve(Sol)} =
   match ids of

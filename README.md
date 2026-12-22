@@ -60,14 +60,16 @@ With the development checkout of Prism, run
 ```sh
 just native fixtures/core/Factorial.pr target/factorial
 target/factorial  # 720
+just native fixtures/core/Map.pr target/map
+target/map        # 6
 just core-test
 ```
 
 Use `target/prism-in-prism core FILE.pr` to inspect the JSON sent to Rust.
-The subset covers one module of monomorphic functions, direct calls and
-recursion, local bindings, conditionals, integer arithmetic and comparisons,
-and a final integer `println` in `main`. Rust verifies the document before
-optimization, lowering and native linking.
+The native subset supports a single module with recursive data types,
+nested constructor patterns, polymorphic functions and closures. It includes
+integer arithmetic, comparisons and a final integer `println` in `main`.
+Rust verifies the module before optimization, lowering and native linking.
 
 ## Bootstrap
 
