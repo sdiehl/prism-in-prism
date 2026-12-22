@@ -175,6 +175,20 @@ fn list_literal(
     )
   comp(ty, Return(xs))
 
+fn pair_projection(
+  key : String,
+  first : Comp,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let TTuple([a, b]) = first.result else reject("expected pair")
+  let x = local("first", a)
+  let y = local("second", b)
+  let pair = local("pair", first.result)
+  let result = comp(ty, Return(use_local(if key == "fst" then x else y)))
+  bind_result(first, pair, comp(ty, Switch(use_local(pair), [
+      (Split([x, y]), result),
+    ])))
+
 fn reference_value(
   ctx : Context,
   key : String,
@@ -192,20 +206,31 @@ fn reference_value(
       match variant_named(ctx.data, ty, key) of
         Some(v) => construct(v, ty, [])
         None =>
-          let h = function_in(ctx.functions, key)
           let TThunk(TFunction([], args, ret, _)) = ty
           else
             reject("not a function {key}")
           let params = map(\(t) -> local("arg", t), args)
-          let types = call_types(h, TThunk(TFunction([], args, ret, [])))
-          let ds = dictionaries(ctx.evidence, zip(h.variables, types), h.needs)
-          let body = Direct(
-              h.name,
-              types,
-              append(ds, map(use_local, params)),
-              substitute_row(zip(h.variables, types), h.row),
-            )
-          suspend([], params, comp(ret, body))
+          let values = map(use_local, params)
+          let body =
+            match (variant_named(ctx.data, ret, key), params) of
+              (Some(v), _) => construct(v, ret, values)
+              (None, [x]) if key == "fst" || key == "snd" =>
+                pair_projection(key, comp(x.ty, Return(use_local(x))), ret)
+              _ =>
+                let h = function_in(ctx.functions, key)
+                let types = call_types(h, TThunk(TFunction([], args, ret, [])))
+                let env = zip(h.variables, types)
+                let ds = dictionaries(ctx.evidence, env, h.needs)
+                comp(
+                    ret,
+                    Direct(
+                        h.name,
+                        types,
+                        append(ds, values),
+                        substitute_row(env, h.row),
+                      ),
+                  )
+          suspend([], params, body)
 
 fn lambda(
   ctx : Context,
@@ -350,16 +375,17 @@ fn call(
       else
         reject("ambiguous operation")
       perform_call(op, inputs, ty)
+    (EMarker(marker), [first]) if marker == "interp" =>
+      if first.result == TString then
+        first
+      else
+        let x = local("hole", first.result)
+        bind_result(first, x, invoke(ctx.evidence, Need(Render, first.result), [
+            use_local(x),
+          ]))
     (EVar(key), [first]) if key == "println" => print_line(first)
     (EVar(key), [first]) if key == "fst" || key == "snd" =>
-      let TTuple([a, b]) = first.result else reject("expected pair")
-      let x = local("first", a)
-      let y = local("second", b)
-      let pair = local("pair", first.result)
-      let result = comp(ty, Return(use_local(if key == "fst" then x else y)))
-      bind_result(first, pair, comp(ty, Switch(use_local(pair), [
-          (Split([x, y]), result),
-        ])))
+      pair_projection(key, first, ty)
     (EVar(key), [first]) if key == "not" =>
       let b = local("flag", TBool)
       bind_result(
@@ -649,6 +675,7 @@ pub fn elaborate_module(
   wired : List(CtorInfo),
   items : List(Item),
   inputs : List(SourceDecl),
+  library : List(SourceDecl),
   checked : List((String, Inferred)),
   owned : List(CtorInfo),
   methods : List(Implementation)
@@ -660,10 +687,19 @@ pub fn elaborate_module(
     let rules =
       append(available_methods(methods), available_derives(items, data))
     let (fs, errors) = available_headers(rules, inputs, checked, [], [])
-    body_lines(ops, rules, data, fs, fs, errors)
+    let (imports, _) = available_headers(rules, library, checked, [], [])
+    body_lines(ops, rules, data, append(fs, imports), fs, errors)
   else
     let _checked = map(check_item, items)
-    emit_module(ops, items, inputs, checked, owned, wired, methods)
+    emit_module(
+        ops,
+        items,
+        append(inputs, library),
+        checked,
+        owned,
+        wired,
+        methods,
+      )
 
 fn method_header(m : Implementation) : Header ! {Refusal} =
   header([], m.input, [(m.input.decl.name, m.info)])
@@ -716,7 +752,11 @@ fn emit_module(
   wired : List(CtorInfo),
   methods : List(Implementation)
 ) : String ! {Fresh, Refusal} =
-  let data = layouts(owned, append(owned, wired), map(snd, checked))
+  let data = layouts(
+      owned,
+      append(owned, wired),
+      append(map(snd, checked), map(\(m) -> m.info, methods)),
+    )
   let implementations = map(method_header, methods)
   let manual = zip_with(instance_rule, methods, implementations)
   let fs = append(

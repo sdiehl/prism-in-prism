@@ -1,8 +1,10 @@
 -- | Checked expression witnesses and positional constructor layouts.
 import Core (..)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Set (set_member, set_from_list)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
-import Data.Foldable (length, elem)
+import Data.Foldable (length)
 import Infer.Annotation (unique_strings)
 import Infer.Environment (CtorInfo)
 import Infer.Instance (Inferred)
@@ -42,6 +44,7 @@ pub fn effect_row(row : Solve.Row) : List((String, List(CoreType))) ! {Refusal} 
 pub fn core_type(t : VTy) : CoreType ! {Refusal} =
   match t of
     VInt => TInt
+    VFloat => TFloat
     VString => TString
     VTuple(xs) => TTuple(map(core_type, xs))
     VUnit => TUnit
@@ -122,7 +125,11 @@ fn names(t : VTy) : List(String) =
   match t of
     VTuple(xs) => concat_map(names, xs)
     VCon(n, args) => Cons(n, concat_map(names, args))
-    VThunk(CFun(args, CRet(ret, _))) => concat_map(names, Cons(ret, args))
+    VThunk(CFun(args, CRet(ret, row))) =>
+      concat_map(
+          names,
+          Cons(ret, append(args, concat_map(\(l) -> l.args, row.labels))),
+        )
     _ => []
 
 pub fn layouts(
@@ -131,18 +138,24 @@ pub fn layouts(
   infos : List(Inferred)
 ) : List(DataDef) ! {Refusal} =
   let declared = unique_strings(map(\(c) -> c.parent, owned))
-  let used =
-    concat_map(\(i) -> concat_map(\(p) -> names(snd(p)), i.nodes), infos)
-  let fields = concat_map(
-      \(c) -> names(c.scheme.body),
-      filter(\(c) -> elem(c.parent, declared), ctors),
+  -- Include imported types even when their only use is a field of
+  -- another imported type. Recursive declarations form cycles here.
+  let root = "$layouts"
+  let used = concat_map(
+      \(i) -> append(names(i.scheme.body), concat_map(\(p) -> names(snd(p)), i.nodes)),
+      infos,
     )
-  let wired = filter(\(n) -> elem(n, used) || elem(n, fields), [
-      "List",
-      "Option",
-      "Result",
-    ])
-  map(\(name) -> layout(name, ctors), append(declared, wired))
+  let starts = map(\(n) -> (root, n), unique_strings(append(declared, used)))
+  let edges =
+    concat_map(\(c) -> map(\(n) -> (c.parent, n), names(c.scheme.body)), ctors)
+  let needed = set_from_list(
+      graph_reachable(graph_from_edges(append(starts, edges)), root),
+    )
+  let available = unique_strings(map(\(c) -> c.parent, ctors))
+  map(
+      \(n) -> layout(n, ctors),
+      filter(\(n) -> set_member(n, needed), available),
+    )
 
 pub fn variant_named(
   data : List(DataDef),

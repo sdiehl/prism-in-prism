@@ -10,6 +10,7 @@ pub type LocalSpace = LocalTag
 pub type CoreType
   = TUnit
   | TInt
+  | TFloat
   | TString
   | TTuple(List(CoreType))
   | TBool

@@ -384,11 +384,27 @@ fn infer_interpolation(
   }
   let combine = mono(v_fun([VString, VString], result))
   let local = env_put(display, printer, env_put(join, combine, scope.env))
-  synth_expr(
-      join_parts(interpolation_parts(args, display), join),
-      ambient,
-      with_bindings(scope, local),
-    )
+  let expanded = join_parts(interpolation_parts(args, display), join)
+  let inner = with_bindings(scope, local)
+  if scope.record_types then
+    let ty = VString
+    let events = checked_events(expanded, ty, ambient, inner)
+    tells(map(\(ev) -> interpolation_event(ev, display, join), events))
+    ty
+  else
+    synth_expr(expanded, ambient, inner)
+
+-- The private helpers exist only in the inference scope. Replace their
+-- checked occurrences with the resolved primitives, leaving holes alone.
+fn interpolation_event(ev : Evidence, display : String, join : String) =
+  match ev of
+    NodeType(sp, t) =>
+      match sp.node of
+        EVar(n) if n == display =>
+          NodeType({ sp | node = EMarker("interp") }, t)
+        EVar(n) if n == join => NodeType({ sp | node = EVar("concat") }, t)
+        _ => ev
+    _ => ev
 
 -- The solver owns the cell type. The declaration packet only identifies
 -- its private effect, which can also occur in an open callback argument.
@@ -725,6 +741,12 @@ fn infer_mode(
       infer_mode(install_values(body, arms, partial), expected, ambient, scope)
     _ => record_node(sp, expected, ambient, scope)
 
+-- Each alternative is checked under its own pattern bindings.
+fn checked_arms(a : Arm) =
+  match a.pat.node of
+    POr(ps) => map(\(p) -> { a | pat = p }, ps)
+    _ => [a]
+
 fn record_node(
   sp : Sp(Expr),
   expected : Option(VTy),
@@ -734,7 +756,18 @@ fn record_node(
   let ty = infer_node(sp, expected, ambient, scope)
   if scope.record_types then
     match sp.node of
-      EVarDecl(_, _, _) => tell(NodeType(sp, ty))
+      EMatch(x, arms) =>
+        tell(
+            NodeType(
+                { sp | node = EMatch(x, concat_map(checked_arms, arms)) },
+                ty,
+              ),
+          )
+      ECall(
+        Sp { node = EMarker(_), .. },
+        _
+      ) | EPipe(_, _) | EIndexAssign(_, _, _) =>
+        ()
       EVar(n) if not(cell_ops(n, scope.env) == None) => ()
       EAssign(_, _) => ()
       _ => tell(NodeType(sp, ty))

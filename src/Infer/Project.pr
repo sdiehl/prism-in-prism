@@ -119,7 +119,9 @@ pub fn infer_program(
       elif not(is_nil(failures)) then
         Err(str_join("\n", failures))
       elif mode == CoreCoverage || mode == EmitCore then
-        match (attempt(\() -> emit_project(deps.entry, mode, wired, plans, run))) of
+        match (attempt(
+              \() -> emit_project(deps.entry, mode, wired, plans, length(files), run),
+            )) of
           Err(msg) => Err(msg)
           Ok(text) => Ok(Report { text = text, complete = true })
       elif mode == ShowSchemes then
@@ -139,6 +141,7 @@ fn emit_project(
   mode : ReportMode,
   wired : List(CtorInfo),
   plans : List(FilePlan),
+  count : Int,
   run : Run
 ) : String ! {Fresh, Refusal} =
   let methods = concat_map(
@@ -151,14 +154,23 @@ fn emit_project(
     )
   let cells =
     concat_map(\(p) -> concat_map(cell_operations, snd(p).cells), run.checked)
+  let (sources, library) = split_at(count, plans)
+  let folds = fold_inputs(library)
+  let concrete = concat_map(\(input) -> list_evidence(input, run.solved), folds)
+  let replaced = set_from_list(map(fst, concrete))
+  let checked = append(
+      concrete,
+      filter(\(p) -> not(set_member(fst(p), replaced)), run.checked),
+    )
   elaborate_module(
       append(operations, cells),
       mode == CoreCoverage,
-      wired,
+      append(wired, concat_map(\(p) -> p.local, library)),
       concat_map(\(p) -> p.source.items, plans),
-      concat_map(inputs_of, plans),
-      run.checked,
-      concat_map(\(p) -> p.local, plans),
+      concat_map(inputs_of, sources),
+      concat_map(inputs_of, library),
+      checked,
+      concat_map(\(p) -> p.local, sources),
       methods,
     )
 
@@ -306,8 +318,54 @@ fn import_key(i : Item) : List(String) =
     IImport { path = parts, .. } => [str_join(".", parts)]
     _ => []
 
+-- The prelude implements Foldable(List) by forwarding to Data.List.
+-- Retain the source body of each combinator and check its specialized
+-- signature again. The generic scheme remains in scope for all callers.
+let folds_module = "Data.Foldable"
+
+let list_module = "Data.List"
+
+fn fold_inputs(library : List(FilePlan)) =
+  concat_map(inputs_of, filter(\(p) -> p.source.path == folds_module, library))
+
+fn list_fold(d : Decl) : Option(Decl) =
+  let ECall(head, args) = d.body.node else None
+  let EVar(method) = head.node else None
+  let target =
+    if method == "fold_l" then
+      Some("{list_module}.foldl")
+    elif method == "fold_r" then
+      Some("{list_module}.foldr")
+    else
+      None
+  let Some(key) = target else None
+  let (folds, rest) = partition(\(c) -> c.cls == "Foldable", d.constraints)
+  let [Constraint { ty = TyVar(f), .. }] = folds else None
+  let params = map(
+      \(p) -> match p.ty of { Some(TyApp(k, ts)) if k == f => { p | ty = Some(TyCon("List", ts)) }, _ => p },
+      d.params,
+    )
+  let body = { d.body | node = ECall({ head | node = EVar(key) }, args) }
+  Some({ d | body = body, params = params, constraints = rest })
+
+fn list_evidence(
+  input : SourceDecl,
+  solved : List(EnvEntry)
+) : List((String, Inferred)) ! {Fresh, Refusal} =
+  match list_fold(input.decl) of
+    None => []
+    Some(d) =>
+      let local = { input | decl = d, scope = append(solved, input.scope) }
+      match run_tc(\() -> infer_group_nodes([local], true)) of
+        Err(err) => reject("{d.name}: {diagnostic(err)}")
+        Ok(done) => done
+
 fn module_edges(m : ModuleSource) =
-  map(\(key) -> (m.path, key), concat_map(import_key, m.items))
+  let edges = map(\(key) -> (m.path, key), concat_map(import_key, m.items))
+  if m.path == folds_module then
+    Cons((m.path, list_module), edges)
+  else
+    edges
 
 fn library_slice(p : FilePlan, used : Map(String, Unit)) : List(FilePlan) =
   let members = filter(
@@ -318,11 +376,11 @@ fn library_slice(p : FilePlan, used : Map(String, Unit)) : List(FilePlan) =
       \(item) -> match item of { IEffect { .. } => true, _ => false },
       p.source.items,
     )
-  if is_nil(members) && is_nil(effects) then
+  if is_nil(members) && is_nil(effects) && is_nil(p.local) then
     []
   else
     let source = { p.source | items = effects }
-    [{ p | members = members, source = source, local = [] }]
+    [{ p | members = members, source = source }]
 
 fn body_edges(d : SourceDecl) =
   map(\(key) -> (d.decl.name, key), variable_names(d.decl.body))
@@ -340,8 +398,15 @@ fn link_inputs(
     )
   let library = map(\(m) -> plan_file(m, project, CheckCoverage), deps)
   let roots = concat_map(inputs_of, sources)
-  let edges =
-    concat_map(body_edges, append(roots, concat_map(inputs_of, library)))
+  let folds = fold_inputs(library)
+  let extra = concat_map(
+      \(input) -> match list_fold(input.decl) of { Some(d) => body_edges({ input | decl = d }), None => [] },
+      folds,
+    )
+  let edges = append(
+      extra,
+      concat_map(body_edges, append(roots, concat_map(inputs_of, library))),
+    )
   let root = "$project"
   let start = map(\(d) -> (root, d.decl.name), roots)
   let used =
@@ -354,7 +419,7 @@ fn solve_project(
 ) : (List(FilePlan), Run) ! {Fresh, Refusal} =
   let sources = map(\(m) -> plan_file(m, project, mode), project.files)
   let plans =
-    if mode == EmitCore then
+    if mode == EmitCore || mode == CoreCoverage then
       link_inputs(project, sources)
     else
       sources

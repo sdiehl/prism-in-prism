@@ -18,8 +18,12 @@ EFFECTS = {
     "Fresh": 42, "Install": "1\n2\n42", "Once": 42, "Reader": 42,
 }
 MODULES = {"LibraryFresh": 42, "LibraryWriter": 42, "LibraryState": 42, "RefusalMain": 42}
+LINKED = {
+    "Callbacks": 42, "Folds": 42, "Lists": 42, "Layouts": 42, "JsonFields": 42,
+    "SyntaxTypes": 42,
+}
 CASES = {
-    **EFFECTS,
+    **EFFECTS, "Interp": "value 42", "ManyTags": 42,
     "Adder": 42, "Boxed": 42, "Branch": 45, "Capture": 23, "Compose": 42,
     "Arithmetic": 42, "Derived": 22, "Dictionaries": 35, "Instance": 42,
     "Render": "Score { points = 42, live = true }",
@@ -64,6 +68,12 @@ def check_frontend():
             if version == 3:
                 tokens = {t for f in module["functions"] for t in f["tokens"]}
                 assert {"Do", "Handle"} <= tokens, path
+            if path.stem == "ManyTags":
+                methods = {f["tokens"][0]: f["tokens"] for f in module["functions"]}
+                for method, patterns in [("Eq", 60), ("Ord", 90)]:
+                    tokens = methods[f"$derive.{method}.Many"]
+                    assert tokens.count("Ctor") == patterns
+                    assert tokens.count("Wild") == 30
             if path.stem == "Map":
                 assert version == 2
                 tokens = [t for f in module["functions"] for t in f["tokens"]]
@@ -99,6 +109,37 @@ def check_frontend():
             result = emit(path, empty)
             assert result.returncode == 0, (path, result.stderr)
             assert json.loads(result.stdout)["schema"] == "prism.typed-core/3"
+        for name in LINKED:
+            path = ROOT / "fixtures/link" / f"{name}.pr"
+            result = emit(path, empty)
+            assert result.returncode == 0, (path, result.stderr)
+            module = json.loads(result.stdout)
+            names = {f["tokens"][0] for f in module["functions"]}
+            if name == "SyntaxTypes":
+                assert {"Syntax.Ast.Ty", "Syntax.Ast.CField", "Syntax.Ast.Row"} <= set(module["declarations"])
+                assert "Syntax.Ast.Expr" not in module["declarations"]
+            if name == "Layouts":
+                assert {"Syntax.Ast.Sp", "Syntax.Source.Span"} <= set(module["declarations"])
+                assert "Syntax.Source.span_len" in names
+            if name == "Folds":
+                assert {"Data.List.foldl", "Data.Foldable.any", "Data.Foldable.length"} <= names
+            if name == "Lists":
+                assert {"Data.List.map", "Data.List.filter", "Data.List.foldl"} <= names
+            report = subprocess.check_output(
+                [FRONTEND, "core-coverage", "--lib", RUST / "lib", path], text=True,
+            )
+            assert all("\telaborated" in row for row in report.splitlines()), report
+            assert len(report.splitlines()) == (2 if name in {"Layouts", "JsonFields", "SyntaxTypes"} else 1)
+        for cls in ["Plate", "Traverse"]:
+            path = empty / "Unsupported.pr"
+            path.write_text(f"type Tree = Tip | Fork(Tree, Tree) deriving ({cls})\nfn main() = println(1)\n")
+            bad = emit(path, empty)
+            assert bad.returncode and not bad.stdout and f"unsupported derive {cls}".encode() in bad.stderr, bad
+        # The linked Foldable implementation is specialized for List.
+        path = empty / "NonList.pr"
+        path.write_text("import Data.Foldable (length)\nfn main() = println(length(Some(1)))\n")
+        bad = emit(path, empty)
+        assert bad.returncode and not bad.stdout and b"inconsistent function instantiation" in bad.stderr
         partial = empty / "Partial.pr"
         partial.write_text("fn ok() = 1\nfn bad() = 1.0\n")
         report = subprocess.check_output(
@@ -132,7 +173,8 @@ def check_native(compiler, bridge):
         empty = folder / "empty"
         empty.mkdir()
         modules = {p.stem: p for p in effect_modules(folder)}
-        for name, value in {**CASES, **MODULES}.items():
+        modules.update({n: ROOT / "fixtures/link" / f"{n}.pr" for n in LINKED})
+        for name, value in {**CASES, **MODULES, **LINKED}.items():
             expected = f"{value}\n".encode()
             path = modules.get(name, fixture(name))
             result = emit(path, empty)

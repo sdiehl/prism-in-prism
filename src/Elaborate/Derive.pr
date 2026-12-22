@@ -18,7 +18,7 @@ fn uses(id : Int, t : CoreType) : Bool =
     TData(_, args) | TTuple(args) => any(\(a) -> uses(id, a), args)
     _ => false
 
-fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) =
+fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) ! {Refusal} =
   let method =
     if cls == "Eq" then
       Some(EqualTo)
@@ -29,7 +29,7 @@ fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) =
     else
       None
   match method of
-    None => []
+    None => reject("unsupported derive {cls} for {d.name}")
     Some(m) =>
       let fields = concat_map(\(v) -> v.fields, d.variants)
       let used = filter(\(id) -> any(\(t) -> uses(id, t), fields), d.params)
@@ -141,41 +141,36 @@ fn unpack(v : Variant) : (Branch, List(Local)) ! {Fresh} =
   let xs = map(\(t) -> local("field", t), v.fields)
   (Unpack(v, map(TParam, v.params), map(Some, xs)), xs)
 
-fn right_arm(
-  env : EvidenceScope,
-  m : DictMethod,
-  v : Variant,
-  xs : List(Local),
-  w : Variant
-) : (Branch, Comp) ! {Fresh, Refusal} =
-  let (pat, ys) = unpack(w)
-  let body =
-    if v.tag == w.tag then
-      compare_fields(env, m, zip(xs, ys))
-    elif m == EqualTo then
-      comp(TBool, Return(BoolVal(false)))
-    else
-      comp(TInt, Return(IntVal(if v.tag < w.tag then -1 else 1)))
-  (pat, body)
+-- Compute the right tag once. Every left constructor then needs just
+-- its matching field pattern and a default for all other constructors.
+fn tag_arm(v : Variant) : (Branch, Comp) =
+  let pat = Unpack(v, map(TParam, v.params), map(\(_) -> None, v.fields))
+  (pat, comp(TInt, Return(IntVal(v.tag))))
 
 fn left_arm(
   env : EvidenceScope,
-  s : Spec,
+  m : DictMethod,
   others : List(Local),
+  tag : Option(Local),
   v : Variant
 ) : (Branch, Comp) ! {Fresh, Refusal} =
   let (pat, xs) = unpack(v)
   match others of
     [] => (pat, render_fields(env, v, xs))
     [y] =>
-      let m = s.rule.method
-      let arms = map(\(w) -> right_arm(env, m, v, xs, w), s.layout.variants)
+      let (same, ys) = unpack(v)
+      let fields = compare_fields(env, m, zip(xs, ys))
+      let different =
+        match tag of
+          None => comp(TBool, Return(BoolVal(false)))
+          Some(n) =>
+            invoke(env, Need(CompareTo, TInt), [IntVal(v.tag), use_local(n)])
       (
           pat,
-          comp(
-              if m == EqualTo then TBool else TInt,
-              Switch(use_local(y), arms),
-            ),
+          comp(fields.result, Switch(use_local(y), [
+              (same, fields),
+              (Otherwise, different),
+            ])),
         )
     _ => reject("invalid derived signature")
 
@@ -191,8 +186,23 @@ pub fn derive_body(
     reject("invalid method")
   let xs = map(\(t) -> local("input", t), args)
   let x :: rest = xs else reject("missing receiver")
-  let arms = map(\(v) -> left_arm(env, s, rest, v), s.layout.variants)
-  let body = comp(ret, Switch(use_local(x), arms))
+  let tag =
+    if r.method == CompareTo then
+      Some(local("tag", TInt))
+    else
+      None
+  let arms =
+    map(\(v) -> left_arm(env, r.method, rest, tag, v), s.layout.variants)
+  let compare = comp(ret, Switch(use_local(x), arms))
+  let body =
+    match (tag, rest) of
+      (Some(n), [y]) =>
+        bind_result(
+            comp(TInt, Switch(use_local(y), map(tag_arm, s.layout.variants))),
+            n,
+            compare,
+          )
+      _ => compare
   (
       CoreFn {
         name = r.name,

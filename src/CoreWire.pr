@@ -34,6 +34,7 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
   match t of
     TUnit => tag("Unit")
     TInt => tag("Int")
+    TFloat => tag("Float")
     TString => tag("Str")
     TTuple(xs) =>
       tag("Tuple")
