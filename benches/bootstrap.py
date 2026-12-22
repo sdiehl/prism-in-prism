@@ -1,0 +1,128 @@
+"""Run after just build and just schemes. Each pair uses a fresh directory.
+
+Cold means the first command with empty build outputs, warm the identical
+command repeated. No OS cache flush. RSS is the largest process high-water
+mark reported by wait4, not the sum across parallel compiler processes.
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST = ROOT.parent / "prism"
+TARGET = ROOT / "target"
+STAGE1 = TARGET / "prism-in-prism"
+
+
+def sample(command, cwd, env, output):
+    with output.open("wb") as stream:
+        start = perf_counter()
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream) as proc:
+            _, status, usage = os.wait4(proc.pid, 0)
+            elapsed = perf_counter() - start
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, command)
+    scale = 1024**2 if sys.platform == "darwin" else 1024
+    return elapsed, usage.ru_maxrss / scale
+
+
+def measure(name, count, command, cwd, validate=None):
+    samples = {"cold": [], "warm": []}
+    for _ in range(count):
+        with TemporaryDirectory(dir=TARGET) as tmp:
+            work = Path(tmp)
+            output = work / "output"
+            args, env = command(work)
+            for state in samples:
+                elapsed, rss = sample(args, cwd, env, output)
+                if validate:
+                    validate(output)
+                samples[state].append((elapsed, rss))
+                print(name, state, elapsed, rss, file=sys.stderr, flush=True)
+    for state, runs in samples.items():
+        print(json.dumps(dict(phase=name, state=state, seconds=median(t for t, _ in runs),
+                              peak_mib=max(r for _, r in runs), runs=runs)), flush=True)
+
+
+def rust(work):
+    return (["cargo", "build", "--release", "--locked"],
+            dict(os.environ, CARGO_TARGET_DIR=str(work / "cargo")))
+
+
+def stage1(work):
+    compiler = Path(os.environ.get("PRISM", RUST / "target/release/prism")).resolve()
+    return ([compiler, "src/Main.pr", "-o", work / "stage1"],
+            dict(os.environ, PRISM_SCC_BACKEND="0", PRISM_STORE_PATH=str(work / "store")))
+
+
+def frontend(verb, entry):
+    def command(work):
+        (work / "empty").mkdir()
+        shutil.copytree(ROOT / "src", work / "src")
+        shutil.copytree(RUST / "lib", work / "lib")
+        source = work / "src" / entry
+        env = {"PATH": str(work / "empty"), "HOME": str(work)}
+        if verb == "rust-check":
+            return [TARGET / "scheme-oracle", source, "--check"], env
+        return [STAGE1, verb, "--lib", work / "lib", source], env
+    return command
+
+
+def revision(path):
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("phase", choices=["rust", "stage1", "frontend", "all"])
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("at least one pair is required")
+    TARGET.mkdir(exist_ok=True)
+    print(json.dumps(dict(machine=platform.platform(), rust=revision(RUST),
+                          frontend=revision(ROOT))), flush=True)
+    if args.phase != "rust" and not STAGE1.is_file():
+        parser.error("run just build first")
+    if args.phase in ("rust", "all"):
+        measure("rust", args.runs, rust, RUST)
+    if args.phase in ("stage1", "all"):
+        def check_binary(output):
+            # Each compiler must be runnable. Keep validation outside the timer.
+            binary = output.parent / "stage1"
+            subprocess.run([binary, "--primitives"], check=True, stdout=subprocess.DEVNULL)
+
+        measure("stage1", args.runs, stage1, ROOT, check_binary)
+    if args.phase in ("frontend", "all"):
+        if not (TARGET / "scheme-oracle").is_file():
+            parser.error("run just schemes first")
+        for entry in ["Main.pr", "CoreWire.pr"]:
+            for verb in ["parse", "coverage", "rust-check"]:
+                reference = None
+
+                def validate(output):
+                    nonlocal reference
+                    text = output.read_text()
+                    digest = hashlib.sha256(text.encode()).hexdigest()
+                    if reference is None:
+                        reference = digest
+                        print(json.dumps(dict(entry=entry, command=verb,
+                                              result=text.splitlines()[-1], sha256=digest)), flush=True)
+                    if reference != digest:
+                        raise RuntimeError(f"{entry}: nondeterministic {verb}")
+
+                measure(f"{verb} {entry}", args.runs, frontend(verb, entry), TARGET, validate)
+
+
+if __name__ == "__main__":
+    main()

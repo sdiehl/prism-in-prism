@@ -24,7 +24,7 @@ def build_oracle():
              for f in a["filenames"]]
     deps = sorted({f.parent for f in files})
     library, = [f for f in files if f.name == "libprism.rlib"]
-    subprocess.run(["rustc", "--edition=2021", "--extern", f"prism={library}",
+    subprocess.run(["rustc", "--edition=2021", "-O", "--extern", f"prism={library}",
                     *(f"-Ldependency={d}" for d in deps),
                     Path(__file__).resolve().with_name("schemes.rs"), "-o", ORACLE],
                    cwd=RUST, check=True)

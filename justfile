@@ -31,3 +31,7 @@ test: build
 # Compare the built frontend with the Rust library from the same checkout.
 schemes:
     python3 tests/differential/structured.py "{{compiler}}"
+
+# Run after just build and just schemes. Select rust, stage1, frontend or all.
+benchmark phase="frontend" runs="3":
+    python3 benches/bootstrap.py "{{phase}}" --runs "{{runs}}"

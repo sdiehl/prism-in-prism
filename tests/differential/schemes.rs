@@ -77,6 +77,10 @@ fn main() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let checked = result.map_err(|e| format!("{e:?}"))?;
+    if env::args().nth(2).as_deref() == Some("--check") {
+        println!("{} declarations", checked.defs.decls.len());
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut expected = BTreeMap::new();
     for decl in &checked.defs.decls {
         let owner = module_of(&decl.name);
