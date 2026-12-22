@@ -41,7 +41,7 @@ import Data.String (str_join)
 import Data.Char (is_lower)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.Foldable (length)
-import Data.List (map, reverse, foldl, append, filter, split_at)
+import Data.List (is_nil, map, reverse, foldl, append, filter, split_at)
 import Data.Map (map_empty, map_delete, map_lookup, map_insert, map_to_list)
 import Data.Set (set_insert, set_member)
 
@@ -49,7 +49,7 @@ import Data.Set (set_insert, set_member)
 -- stand where a row identity belongs.
 
 -- | The brand for rigid type-variable identities. A marker type carries no
--- instances of its own; the payload's instances do the work.
+-- instances of its own. The payload's instances do the work.
 -- lint: allow(L0203)
 pub type TyVarSpace = TyVarTag
 
@@ -144,7 +144,7 @@ pub fn row_open(labels : List(Label), tail : Tail) : Row =
 
 -- The solver: type and row metavariable classes in one forest behind the
 -- `Solve` effect, sharing one key supply. Every class root owns its solution
--- knowledge; `run_tc` installs the join policy once, at the checking region's
+-- knowledge. `run_tc` installs the join policy once, at the checking region's
 -- edge, so no rule below ever names the forest.
 
 -- | What a metavariable class knows: nothing yet, or its solution.
@@ -265,8 +265,8 @@ fn zonk_labels(ls : List(Label)) : List(Label) ! {Solve(Sol)} =
       Cons(Label { name = l.name, args = zonk_each(l.args) }, zonk_labels(rest))
 
 -- Rigid substitution: finite maps from rigid identities to types and rows,
--- with application and composition. This is the instrument of instantiation;
--- metavariable solving goes through the forests above instead.
+-- with application and composition. This is the instrument of instantiation.
+-- Metavariable solving goes through the forests above instead.
 
 -- | A rigid substitution: finite maps from rigid type and row identities to
 -- the types and rows they stand for.
@@ -666,69 +666,54 @@ fn solve_row_tail(
 pub fn unify_row(left : Row, right : Row) : Unit ! {Solve(Sol), TcFail} =
   let a = row_sorted(zonk_row(left))
   let b = row_sorted(zonk_row(right))
-  match split_common(a.labels, b.labels) of
-    (both, extra_a, extra_b) =>
-      unify_label_args(both)
-      match (a.tail, b.tail) of
-        (TailClosed, TailClosed) =>
-          match (extra_a, extra_b) of
-            ([], []) => ()
-            _ => row_mismatch(a, b)
-        (TailMeta(x), TailClosed) =>
-          match extra_b2_closed(extra_a) of
-            true => solve_row_tail(x, extra_b, TailClosed)
-            false => row_mismatch(a, b)
-        (TailClosed, TailMeta(y)) =>
-          match extra_b2_closed(extra_b) of
-            true => solve_row_tail(y, extra_a, TailClosed)
-            false => row_mismatch(a, b)
-        (TailMeta(x), TailMeta(y)) =>
-          if sv_equiv(x, y) then
-            if closed_extras(extra_a, extra_b) then
-              ()
-            else
-              row_mismatch(a, b)
-          else
-            match (extra_a, extra_b) of
-              ([], []) => sv_union(x, y)
-              ([], _) => solve_row_tail(x, extra_b, b.tail)
-              (_, []) => solve_row_tail(y, extra_a, a.tail)
-              _ =>
-                let middle = fresh_row_meta()
-                solve_row_tail(x, extra_b, middle)
-                solve_row_tail(y, extra_a, middle)
-        (TailVar(x), TailVar(y)) =>
-          if x == y && closed_extras(extra_a, extra_b) then
-            ()
-          else
-            row_mismatch(a, b)
-        (TailMeta(x), TailVar(_v)) =>
-          if closed_only(extra_a) then
-            solve_row_tail(x, extra_b, b.tail)
-          else
-            row_mismatch(a, b)
-        (TailVar(_v), TailMeta(y)) =>
-          if closed_only(extra_b) then
-            solve_row_tail(y, extra_a, a.tail)
-          else
-            row_mismatch(a, b)
-        _ => row_mismatch(a, b)
+  let (both, extra_a, extra_b) = split_common(a.labels, b.labels)
+  unify_label_args(both)
+  match (a.tail, b.tail) of
+    (TailMeta(x), TailMeta(y)) =>
+      if sv_equiv(x, y) then
+        require_no_extras(a, b, extra_a, extra_b)
+      else
+        reconcile_open(x, y, extra_a, extra_b)
+    (TailMeta(x), fixed) if is_nil(extra_a) => solve_row_tail(x, extra_b, fixed)
+    (fixed, TailMeta(y)) if is_nil(extra_b) => solve_row_tail(y, extra_a, fixed)
+    (TailClosed, TailClosed) => require_no_extras(a, b, extra_a, extra_b)
+    (TailVar(x), TailVar(y)) if x == y =>
+      require_no_extras(a, b, extra_a, extra_b)
+    _ => row_mismatch(a, b)
 
-fn closed_extras(extra_a : List(Label), extra_b : List(Label)) : Bool =
-  closed_only(extra_a) && closed_only(extra_b)
+-- Equal tails cannot absorb a difference between the two prefixes.
+fn require_no_extras(
+  a : Row,
+  b : Row,
+  left : List(Label),
+  right : List(Label)
+) : Unit ! {TcFail} =
+  match (left, right) of
+    ([], []) => ()
+    _ => row_mismatch(a, b)
 
-fn closed_only(extra : List(Label)) : Bool =
-  match extra of
-    [] => true
-    _ => false
-
-fn extra_b2_closed(extra : List(Label)) : Bool = closed_only(extra)
+-- Distinct flexible tails each absorb the opposite prefix. Share a fresh
+-- residual only when both prefixes contribute labels.
+fn reconcile_open(
+  x : Int,
+  y : Int,
+  left : List(Label),
+  right : List(Label)
+) : Unit ! {Solve(Sol), TcFail} =
+  match (left, right) of
+    ([], []) => sv_union(x, y)
+    ([], _) => solve_row_tail(x, right, TailMeta(y))
+    (_, []) => solve_row_tail(y, left, TailMeta(x))
+    _ =>
+      let middle = fresh_row_meta()
+      solve_row_tail(x, right, middle)
+      solve_row_tail(y, left, middle)
 
 -- | Absorb `used` into the ambient row `have`: everything `used` performs must
 -- already be admitted by `have`, while `have` stays free to admit more. This is
 -- containment, not equality, which is what lets a pure callee stand in an
 -- effectful caller. A closed `used` is reconciled over a fresh residual tail
--- that soaks up whatever `have` admits beyond it; an open `used` has no fixed
+-- that soaks up whatever `have` admits beyond it. An open `used` has no fixed
 -- extent to contain and unifies outright, growing both sides to their union.
 pub fn row_absorb(have : Row, used : Row) : Unit ! {Solve(Sol), TcFail} =
   match zonk_row(used) of
@@ -756,7 +741,7 @@ fn absorb_nonempty(have : Row, u : Row) : Unit ! {Solve(Sol), TcFail} =
 
 -- | The pure part of handling: drop every label whose effect name is in
 -- `handled`, keeping the tail, so an open row stays open to whatever its tail
--- admits. A handler's residual row is this subtraction; folding the residual
+-- admits. A handler's residual row is this subtraction. Folding the residual
 -- back into the ambient row is ordinary unification at the use site.
 pub fn row_discharge(r : Row, handled : List(String)) : Row =
   Row {
@@ -779,7 +764,7 @@ fn handled_name(handled : List(String), name : String) : Bool =
 --
 -- Top-level declaration inference uses this before `generalize` to default
 -- unwritten residual rows. Local generalization may instead quantify a row
--- class explicitly; the kind-separated collectors keep that operation safe.
+-- class explicitly. The kind-separated collectors keep that operation safe.
 pub fn close_rows_v(ty : VTy) : VTy ! {Solve(Sol)} = close_tails_v(zonk_v(ty))
 
 -- | Zonk `ty` and close every surviving row metavariable except the listed
@@ -866,7 +851,7 @@ fn close_tails_except_label(keep : List(Int), l : Label) : Label =
 
 -- Generalization and instantiation. Generalizing promotes every metavariable
 -- free in the zonked type but not in the held sets to a fresh rigid binder of
--- the same kind; instantiating opens rows before types.
+-- the same kind. Instantiating opens rows before types.
 
 -- | Generalize a value type over every type and row metavariable free in it
 -- and not held by the surrounding environment or ambient effect row.

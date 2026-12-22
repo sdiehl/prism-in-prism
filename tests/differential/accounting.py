@@ -103,6 +103,15 @@ def check_coverage(run, reference):
                     (line.split("\t") for line in details) if owner == "Entry"}
         assert statuses == {"first": "rejected", "good": "checked",
                             "second": "rejected", "after": "checked"}, statuses
+        # The graph sorts names, but the report preserves source order
+        # within a recursive group and emits dependencies before their users.
+        entry.write_text("fn z(n : Int) : Int = a(n)\n"
+                         "fn caller(n : Int) = z(n)\n"
+                         "fn a(n : Int) : Int = z(n)\n")
+        recursive = run("infer", "--lib", lib.resolve(), entry.resolve())
+        assert recursive.returncode == 0, recursive
+        names = [line.partition(" : ")[0] for line in recursive.stdout.splitlines()]
+        assert names == ["z", "a", "caller"], names
         entry.write_text("import Dep (good)\nfn start() = good()\n")
         helpers.write_text("pub fn helper() = 1\nfn blocked() = absent()\n")
         skipped = check_report(run, reference, entry, lib)

@@ -1,6 +1,7 @@
 -- The independent frontend parses its own declarations. The differential
 -- harness checks them against the installed compiler's public index.
-import Data.List (concat_map)
+import Data.List (concat_map, map)
+import Refusal (Refusal, attempt, reject)
 import Syntax.Ast (Ty)
 import Syntax.Lex (lex_raw)
 import Syntax.Cursor (cursor_of, cursor_at_end)
@@ -283,19 +284,16 @@ fn vectors() : List((String, String)) =
 -- Read the compiler's declared primitive interfaces with the Prism parser.
 -- No inferred bindings or checked expression types enter this environment.
 pub fn primitive_types(entries : List((String, String))) : Result(List((String, Ty)), String) =
-  match entries of
-    [] => Ok([])
-    (name, text) :: rest =>
-      let failure = Err("invalid primitive signature for {name}")
-      match lex_raw(text) of
-        Err(_) => failure
-        Ok(raw) =>
-          match (parse_type(cursor_of(raw.tokens, byte_len(text)), depth_budget())) of
-            PTook(ty, c) =>
-              if cursor_at_end(c) then
-                match primitive_types(rest) of
-                  Err(e) => Err(e)
-                  Ok(entries) => Ok(Cons((name, ty), entries))
-              else
-                failure
-            _ => failure
+  attempt(\() -> map(parse_signature, entries))
+
+fn parse_signature(entry : (String, String)) : (String, Ty) ! {Refusal} =
+  let (name, text) = entry
+  let message = "invalid primitive signature for {name}"
+  let raw =
+    match lex_raw(text) of
+      Ok(tokens) => tokens
+      Err(_) => reject(message)
+  let cursor = cursor_of(raw.tokens, byte_len(text))
+  match parse_type(cursor, depth_budget()) of
+    PTook(ty, rest) if cursor_at_end(rest) => (name, ty)
+    _ => reject(message)

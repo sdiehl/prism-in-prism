@@ -1,0 +1,354 @@
+-- | Lexical bindings, constructor metadata and lookup precedence.
+
+import Control.Fresh (Fresh, gensym)
+import Control.Solve (Solve)
+import Data.Map (map_from_list, map_lookup)
+import Test (expect_equal)
+import Data.List (..)
+import Syntax.Ast (..)
+import Solve (..)
+import Json (Json)
+
+-- The refusals the checker raises as a `Mismatch` whose expected side names a
+-- subset boundary rather than a type. `unsupported_tc_error` reads them back
+-- and turns each into a coverage row, so the two ends are one table and a
+-- rename cannot silently turn a refusal into a disagreement.
+pub let want_t1_binding : String = "known T1 binding"
+
+pub let want_instance = "known instance"
+
+pub let want_constructor : String = "known constructor"
+
+pub let want_record_constructor : String = "known record constructor"
+
+pub let want_t1_operation : String = "known T1 operation"
+
+pub let want_unapplied_operation : String = "unapplied T1 operation"
+
+pub let want_annotation_row : String = "known declaration row"
+
+-- A constructor whose fields use a type shape outside T1 stays in this table
+-- only so a use of it can be reported as uncovered. Its approximate scheme is
+-- never handed to inference.
+pub type CtorInfo = CtorInfo {
+  name: String,
+  parent: String,
+  fields: List(String),
+  scheme: Scheme,
+  refusal: Option((String, String))
+}
+
+-- A named handler is the surface view of desugar's private effect. Its source
+-- effect selects operation schemes. Its private effect is what directed calls
+-- perform and the enclosing named handler alone discharges.
+pub type InstanceInfo = InstanceInfo {
+  source_effect: String,
+  private_effect: String,
+  args: List(VTy),
+  ops: List((String, Scheme))
+}
+
+-- Values and named handler instances share one source namespace. Keeping both
+-- in one first-match environment makes ordinary lexical shadowing authoritative
+-- while handler frames remain invisible to source lookup.
+pub type Origin = Global(String) | Bound(String) | Mutable(String, String)
+
+pub type EnvEntry
+  = BValue(String, Scheme, Origin, List(Goal))
+  | BScope(List(Item))
+  | BCells(List((String, Json)))
+  | BPending(Map(String, Unit))
+  | BGiven(List(Goal))
+  -- The tail contains only closed declarations. Lexical cells, solver
+  -- metavariables and handler frames live strictly above this boundary.
+  | BClosed
+  | BGlobals(Map(String, EnvEntry))
+  | BTypes(List((String, VTy)))
+  | BOperation(String, String, Scheme)
+  | BInstance(String, InstanceInfo)
+  | BHandlerFrame(List((String, List(VTy))))
+
+pub fn mono(ty : VTy) : Scheme = Scheme { tyvars = [], rowvars = [], body = ty }
+
+pub fn lookup_scheme(name : String, env : List(EnvEntry)) : Option(Scheme) =
+  match env of
+    [] => None
+    entry :: rest =>
+      match entry of
+        BValue(key, value, _, _) =>
+          if key == name then
+            Some(value)
+          else
+            lookup_scheme(name, rest)
+        BOperation(key, _, value) =>
+          if key == name then
+            Some(value)
+          else
+            lookup_scheme(name, rest)
+        BInstance(key, _info) =>
+          if key == name then
+            None
+          else
+            lookup_scheme(name, rest)
+        BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
+          lookup_scheme(name, rest)
+        BGlobals(index) =>
+          match map_lookup(name, index) of
+            Some(BValue(_, scheme, _, _)) | Some(BOperation(_, _, scheme)) =>
+              Some(scheme)
+            _ => None
+        BHandlerFrame(_frame) => lookup_scheme(name, rest)
+
+pub fn instance_get(name : String, env : List(EnvEntry)) : Option(InstanceInfo) =
+  match env of
+    [] => None
+    entry :: rest =>
+      match entry of
+        BValue(key, _value, _, _) =>
+          if key == name then
+            None
+          else
+            instance_get(name, rest)
+        BOperation(_key, _, _value) => instance_get(name, rest)
+        BInstance(key, info) =>
+          if key == name then
+            Some(info)
+          else
+            instance_get(name, rest)
+        BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
+          instance_get(name, rest)
+        BGlobals(_) | BHandlerFrame(_) => instance_get(name, rest)
+
+pub fn env_put(
+  name : String,
+  scheme : Scheme,
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  Cons(BValue(name, scheme, Global(name), []), env)
+
+pub fn local_put(
+  name : String,
+  scheme : Scheme,
+  env : List(EnvEntry)
+) : List(EnvEntry) ! {Fresh} =
+  Cons(BValue(name, scheme, Bound(gensym(name)), []), env)
+
+pub fn scope_items(env : List(EnvEntry)) : List(Item) =
+  match env of
+    [] => []
+    BScope(items) :: _ => items
+    _ :: rest => scope_items(rest)
+
+pub fn env_put_instance(
+  name : String,
+  info : InstanceInfo,
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  Cons(BInstance(name, info), env)
+
+pub fn env_put_operation(
+  name : String,
+  scheme : Scheme,
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  Cons(BOperation(name, name, scheme), env)
+
+-- Handler heads are resolved in the operation namespace, independently of
+-- ordinary values and instances that reuse the same source spelling.
+pub fn operation_get(name : String, env : List(EnvEntry)) : Option(Scheme) =
+  match env of
+    [] => None
+    entry :: rest =>
+      match entry of
+        BOperation(key, _, scheme) =>
+          if key == name then
+            Some(scheme)
+          else
+            operation_get(name, rest)
+        _ => operation_get(name, rest)
+
+pub fn env_put_frame(
+  frame : List((String, List(VTy))),
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  Cons(BHandlerFrame(frame), env)
+
+pub fn ctor_get(name : String, ctors : List(CtorInfo)) : Option(CtorInfo) =
+  match ctors of
+    [] => None
+    info :: rest =>
+      if info.name == name then
+        match info.refusal of
+          Some(_) => None
+          None => Some(info)
+      else
+        ctor_get(name, rest)
+
+pub fn ctor_named_refusal(
+  name : String,
+  ctors : List(CtorInfo)
+) : Option((String, String)) =
+  match ctors of
+    [] => None
+    info :: rest =>
+      if info.name == name then
+        info.refusal
+      else
+        ctor_named_refusal(name, rest)
+
+-- Classes owned by the surrounding scope cannot be generalized at a local
+-- binding. Keep the two solver kinds separate: type arguments inside the
+-- ambient effect row hold type classes, while its tail holds row classes.
+pub fn held_metas(
+  ambient : Solve.Row,
+  env : List(EnvEntry)
+) : (List(Int), List(Int)) ! {Solve(Sol)} =
+  let ambient_z = zonk_row(ambient)
+  match env_metas(env) of
+    (env_ty, env_row) =>
+      (
+          append(free_ty_metas_row(ambient_z), env_ty),
+          append(free_row_metas_row(ambient_z), env_row),
+        )
+
+fn env_metas(env : List(EnvEntry)) : (List(Int), List(Int)) ! {Solve(Sol)} =
+  match env of
+    [] | BClosed :: _ => ([], [])
+    entry :: rest =>
+      let outer = env_metas(rest)
+      match entry of
+        BValue(_, scheme, _, _) | BOperation(_, _, scheme) =>
+          append_metas(vtys_metas([scheme.body]), outer)
+        BInstance(_, info) => append_metas(vtys_metas(info.args), outer)
+        BHandlerFrame(frame) => append_metas(frame_metas(frame), outer)
+        _ => outer
+
+fn append_metas(
+  left : (List(Int), List(Int)),
+  right : (List(Int), List(Int))
+) : (List(Int), List(Int)) =
+  (append(fst(left), fst(right)), append(snd(left), snd(right)))
+
+fn vtys_metas(tys : List(VTy)) : (List(Int), List(Int)) ! {Solve(Sol)} =
+  match tys of
+    [] => ([], [])
+    ty :: rest =>
+      let zonked = zonk_v(ty)
+      append_metas(
+          (free_ty_metas_v(zonked), free_row_metas_v(zonked)),
+          vtys_metas(rest),
+        )
+
+fn frame_metas(frame : List((String, List(VTy)))) : (List(Int), List(Int)) ! {Solve(Sol)} =
+  match frame of
+    [] => ([], [])
+    (_effect, args) :: rest => append_metas(vtys_metas(args), frame_metas(rest))
+
+-- Lexical extensions share the constructor table and annotation binders.
+pub type Inputs = Inputs {
+  params: List(VTy),
+  result: VTy,
+  rows: List((String, Tail))
+}
+
+pub type InferScope = InferScope {
+  inputs: Inputs,
+  env: List(EnvEntry),
+  ctors: List(CtorInfo),
+  names: List((String, VTy))
+}
+
+pub fn with_bindings(scope : InferScope, bindings : List(EnvEntry)) : InferScope =
+  { scope | env = bindings }
+
+pub fn cell_ops(name : String, env : List(EnvEntry)) : Option((String, String)) =
+  match env of
+    [] | BClosed :: _ => None
+    BValue(key, _, origin, _) :: rest =>
+      if key == name then
+        match origin of
+          Mutable(get, put) => Some((get, put))
+          _ => None
+      else
+        cell_ops(name, rest)
+    BOperation(key, _, _) :: rest | BInstance(key, _) :: rest =>
+      if key == name then
+        None
+      else
+        cell_ops(name, rest)
+    _ :: rest => cell_ops(name, rest)
+
+pub fn frame_args(effect_name : String, env : List(EnvEntry)) : Option(List(VTy)) =
+  match env of
+    [] | BClosed :: _ => None
+    entry :: rest =>
+      match entry of
+        BHandlerFrame(frame) =>
+          match frame_get(effect_name, frame) of
+            Some(args) => Some(args)
+            None => frame_args(effect_name, rest)
+        _ => frame_args(effect_name, rest)
+
+pub fn frame_get(
+  effect_name : String,
+  frame : List((String, List(VTy)))
+) : Option(List(VTy)) =
+  match frame of
+    [] => None
+    (name, args) :: rest =>
+      if name == effect_name then
+        Some(args)
+      else
+        frame_get(effect_name, rest)
+
+pub fn string_member(x : String, xs : List(String)) : Bool =
+  match xs of
+    [] => false
+    y :: rest => x == y || string_member(x, rest)
+
+pub fn int_member(x : Int, xs : List(Int)) : Bool =
+  match xs of
+    [] => false
+    y :: rest => x == y || int_member(x, rest)
+
+-- A qualified scheme opens its predicates and its body with one substitution.
+-- Keep the wanted types live until the enclosing body's equations are solved.
+pub type Goal = Goal { cls: String, arg: VTy }
+
+-- Build one immutable index for the closed tail. Insert oldest first so
+-- the nearest binding wins, including an instance hiding an ordinary value.
+-- Operation-only lookup and ordered evidence still use the original list.
+pub fn global_pair(entry : EnvEntry) : List((String, EnvEntry)) =
+  match entry of
+    BValue(key, _, _, _) | BOperation(key, _, _) | BInstance(key, _) =>
+      [(key, entry)]
+    _ => []
+
+pub fn indexed_globals(env : List(EnvEntry)) : List(EnvEntry) =
+  Cons(BGlobals(map_from_list(reverse(concat_map(global_pair, env)))), env)
+
+pub fn type_scope(env : List(EnvEntry)) : List((String, VTy)) =
+  match env of
+    [] => []
+    BTypes(names) :: _ => names
+    _ :: rest => type_scope(rest)
+
+test fn closed_scope_stops_lexical_lookup() =
+  let local = BValue("x", mono(VUnit), Mutable("read", "write"), [])
+  let frame = BHandlerFrame([("E", [VUnit])])
+  let outer = [BClosed, local, frame]
+  let inner = Cons(local, Cons(frame, outer))
+  expect_equal(None, cell_ops("x", outer))
+  expect_equal(None, frame_args("E", outer))
+  expect_equal(Some(("read", "write")), cell_ops("x", inner))
+  expect_equal(Some([VUnit]), frame_args("E", inner))
+
+test fn globals_keep_precedence_across_local_extensions() =
+  let older = env_put("name", mono(VTuple([])), [])
+  let base = indexed_globals(env_put("name", mono(VUnit), older))
+  let branch = env_put("name", mono(VTuple([])), base)
+  let Some(current) = lookup_scheme("name", base) else fail()
+  let Some(changed) = lookup_scheme("name", branch) else fail()
+  expect_equal(VUnit, current.body)
+  expect_equal(VTuple([]), changed.body)
+  expect_equal(None, lookup_scheme("missing", base))

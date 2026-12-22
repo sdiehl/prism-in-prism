@@ -7,7 +7,7 @@
 -- fixed pool) because the laws are structural, not adversarial.
 
 -- Meta identities and arities in the law fixtures are arbitrary test seeds,
--- not thresholds; naming each would only obscure the shapes under test.
+-- not thresholds. Naming each would only obscure the shapes under test.
 -- lint: allow-file(L0108)
 
 import Solve (..)
@@ -409,8 +409,8 @@ test fn selective_close_empty_keep_matches_close_all() =
     _ => fail()
 
 -- A written open callback row remains flexible during inference. Meeting a
--- body row with a different label widens both sides over one fresh residual;
--- selective closing keeps that residual, and generalization makes exactly one
+-- body row with a different label widens both sides over one fresh residual.
+-- Selective closing keeps that residual, and generalization makes exactly one
 -- rigid row binder shared by both widened rows.
 fn selective_widening_witness() : Bool ! {Solve(Sol), TcFail, Fresh} =
   let written = fresh_row_meta()

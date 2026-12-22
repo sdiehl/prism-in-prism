@@ -1,0 +1,518 @@
+-- | Classify unsupported syntax and distinguish missing coverage from type errors.
+
+import Syntax.Walk (expr_children)
+import Data.Char (is_upper)
+import Data.Foldable (length)
+import Data.List (..)
+import Syntax.Ast (..)
+import Syntax.Source (Span)
+import Solve (..)
+import Infer.Environment (..)
+import Infer.Annotation (..)
+
+pub fn kind_of_expr(e : Expr) : String =
+  match e of
+    EHole(_) => "hole"
+    EUnboxedTuple(_) => "unboxed-tuple"
+    EUnboxedRecord(_) => "unboxed-record"
+    EUnboxedField(_, _) => "unboxed-field"
+    EPathUpdate(_, updates) =>
+      match field_writes(updates) of
+        None => "record-update-path"
+        Some(_) => "supported"
+    EInst(_, _) => "inst"
+    EMarker(_) => "marker"
+    EThrow(_, _) | ETryCatch(_, _) => "error"
+    EReturn(_) => "return"
+    EComp(_, _, _, _) => "comprehension"
+    EDefault(_, _) | ETransact(_, _) | EProbe(_, _) | EReflect(_, _) =>
+      "advanced"
+    EOptChain(_, _) | ERange(_, _) | ECompose(_, _, _) | EReadPath(_, _) =>
+      "surface-sugar"
+    EPathJoin(_, _) => "surface-sugar"
+    _ => "supported"
+
+fn first_unsupported(
+  sp : Sp(Expr),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  let own = kind_of_expr(sp.node)
+  if not(own == "supported") then
+    Some((own, sp.span, "outside the T1 pure first-order subset"))
+  else
+    match sp.node of
+      EAnn(value, ty) =>
+        match decl_ty_refusal(ty, row_data) of
+          Some((kind, reason)) => Some((kind, sp.span, reason))
+          None => first_unsupported(value, row_data)
+      _ => first_unsupported_supported(sp.node, row_data)
+
+fn first_unsupported_supported(
+  e : Expr,
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match e of
+    EBreak | EContinue | EInt(
+      _,
+      _
+    ) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EStr(_) | EVar(_) =>
+      None
+    EFor(_, seq, quals, body) =>
+      first_unsupported_list(
+          Cons(seq, Cons(body, map(qual_value, quals))),
+          row_data,
+        )
+    EIndex(
+      left,
+      right
+    ) | EWhile(left, right) | EBin(_, left, right) | ECons(left, right) =>
+      first_some(
+          first_unsupported(left, row_data),
+          first_unsupported(right, row_data),
+        )
+    EIndexSet(base, key, value) | EIndexAssign(base, key, value) =>
+      first_unsupported_list([base, key, value], row_data)
+    ELoop(value) | EField(value, _) | ENeg(value) | EMask(_, value) =>
+      first_unsupported(value, row_data)
+    EIf(cond, yes, no) =>
+      first_some(
+          first_unsupported(cond, row_data),
+          first_some(
+              first_unsupported(yes, row_data),
+              first_unsupported(no, row_data),
+            ),
+        )
+    EAssign(_, value) => first_unsupported(value, row_data)
+    ELet(_, value, body) | EVarDecl(_, value, body) =>
+      first_some(
+          first_unsupported(value, row_data),
+          first_unsupported(body, row_data),
+        )
+    ELam(params, body) =>
+      match unsupported_params(params, row_data) of
+        None => first_unsupported(body, row_data)
+        some => some
+    ECall(Sp { node = EMarker(marker), .. }, args) =>
+      if marker == "interp" then
+        first_unsupported_list(args, row_data)
+      else
+        Some(("marker", Span { lo = 0, hi = 0 }, "unsupported call marker"))
+    ECall(callee, args) =>
+      first_some(
+          first_unsupported(callee, row_data),
+          first_unsupported_list(args, row_data),
+        )
+    EPipe(value, callee) =>
+      first_some(
+          first_unsupported(value, row_data),
+          first_unsupported(callee, row_data),
+        )
+    EMatch(scrutinee, arms) =>
+      first_some(
+          first_unsupported(scrutinee, row_data),
+          unsupported_arms(arms, row_data),
+        )
+    EHandle(body, arms, _partial) =>
+      first_some(
+          first_unsupported(body, row_data),
+          unsupported_handler_arms(arms, row_data),
+        )
+    ENamedHandle(_name, body, arms) =>
+      first_some(
+          first_unsupported(body, row_data),
+          unsupported_handler_arms(arms, row_data),
+        )
+    ETuple(items) | EList(items) => first_unsupported_list(items, row_data)
+    ERecord(_name, fields) => first_unsupported_named(fields, row_data)
+    ERecordUpdate(base, _, fields) =>
+      first_some(
+          first_unsupported(base, row_data),
+          first_unsupported_named(fields, row_data),
+        )
+    EPathUpdate(base, updates) =>
+      match field_writes(updates) of
+        Some(fields) =>
+          first_some(
+              first_unsupported(base, row_data),
+              first_unsupported_named(fields, row_data),
+            )
+        None =>
+          Some(("record-update-path", base.span, "unsupported optic path"))
+    EAnn(value, _ty) => first_unsupported(value, row_data)
+    _ =>
+      Some((
+          kind_of_expr(e),
+          Span { lo = 0, hi = 0 },
+          "outside the T1 pure first-order subset",
+        ))
+
+fn first_unsupported_list(
+  xs : List(Sp(Expr)),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match xs of
+    [] => None
+    x :: rest =>
+      first_some(
+          first_unsupported(x, row_data),
+          first_unsupported_list(rest, row_data),
+        )
+
+fn first_unsupported_named(
+  xs : List(NamedExpr),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match xs of
+    [] => None
+    x :: rest =>
+      first_some(
+          first_unsupported(x.value, row_data),
+          first_unsupported_named(rest, row_data),
+        )
+
+fn unsupported_params(
+  params : List(Param),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match unsupported_param_shapes(params) of
+    Some(found) => Some(found)
+    None => unsupported_param_types(params, row_data)
+
+fn unsupported_param_shapes(params : List(Param)) : Option((String, Span, String)) =
+  match params of
+    [] => None
+    p :: rest =>
+      -- Borrow changes ownership at the call boundary, not the inferred scheme.
+      match (p.pat, p.dflt) of
+        (Some(pat), _) =>
+          Some(("pattern-parameter", pat.span, "pattern parameters are not T1"))
+        (_, Some(value)) =>
+          Some((
+              "default-parameter",
+              value.span,
+              "default parameters are not T1",
+            ))
+        _ => unsupported_param_shapes(rest)
+
+fn unsupported_param_types(
+  params : List(Param),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match params of
+    [] => None
+    param :: rest =>
+      let own =
+        match param.ty of
+          None => None
+          Some(ty) => decl_ty_refusal(ty, row_data)
+      match own of
+        Some((kind, reason)) => Some((kind, Span { lo = 0, hi = 0 }, reason))
+        None => unsupported_param_types(rest, row_data)
+
+-- A row the shadow can put in a canonical scheme carries no open tail: that is
+-- a row binder the scheme spelling has no quantifier for, so the two checkers'
+-- spellings would be free to drift apart. A label's type arguments are fine,
+-- because they are ordinary types the canonical renderer already spells.
+fn row_refusal(
+  row : Syntax.Ast.Row,
+  row_data : List(String)
+) : Option((String, String)) =
+  if not(row.tail == None) then
+    Some(("effect-row-open", "open effect rows are not T1"))
+  else
+    label_refusal(row.labels, row_data)
+
+fn label_refusal(
+  labels : List(EffLabel),
+  row_data : List(String)
+) : Option((String, String)) =
+  match labels of
+    [] => None
+    label :: rest =>
+      if not(is_upper(char_at(label.name, 0))) then
+        -- A label position spelled in lower case is a row variable, not an
+        -- effect: it stands for whatever the caller performs, so it needs the
+        -- same binder an open tail does and is refused for the same reason.
+        Some(("effect-row-open", "effect row variables are not T1"))
+      else
+        -- Label arguments use the same admission rules as other annotations.
+        first_some(
+            tys_refusal(label.args, row_data),
+            label_refusal(rest, row_data),
+          )
+
+-- The same restriction reaching inside a signature: a function type written in
+-- a parameter or a result carries a row of its own, and that row lands in the
+-- scheme just as the declaration's does.
+fn ty_refusal(ty : Ty, row_data : List(String)) : Option((String, String)) =
+  match ty of
+    TyApp(_, args) => tys_refusal(args, row_data)
+    TyCon(_, args) => tys_refusal(args, row_data)
+    TyTuple(args) => tys_refusal(args, row_data)
+    TyForall(_, body) => ty_refusal(body, row_data)
+    -- These source forms have no faithful VTy representation. Refuse them at
+    -- the one conversion boundary rather than erase a row/usage qualifier or
+    -- change an unboxed product's canonical shape and field identity.
+    TyState(_) =>
+      Some(("internal-state-type", "internal state types are not T1"))
+    TyShape(_row) => None
+    TyRowLit(row) => row_refusal(row, row_data)
+    TyUnboxedTuple(_) | TyUnboxedRecord(_) =>
+      Some(("unboxed-type", "unboxed types are not T1"))
+    TyUsage(body, _) => ty_refusal(body, row_data)
+    TyFun(params, row, ret) =>
+      first_some(
+          row_refusal(row, row_data),
+          first_some(tys_refusal(params, row_data), ty_refusal(ret, row_data)),
+        )
+    _ => None
+
+fn tys_refusal(
+  tys : List(Ty),
+  row_data : List(String)
+) : Option((String, String)) =
+  match tys of
+    [] => None
+    ty :: rest =>
+      first_some(ty_refusal(ty, row_data), tys_refusal(rest, row_data))
+
+fn signature_refusal(
+  decl : Decl,
+  row_data : List(String)
+) : Option((String, String)) =
+  first_some(
+      eff_refusal(decl.eff, row_data),
+      first_some(
+          decl_tys_refusal(concat_map(param_ty_list, decl.params), row_data),
+          result_refusal(decl.ret, row_data),
+        ),
+    )
+
+fn eff_refusal(
+  eff : Option(Syntax.Ast.Row),
+  row_data : List(String)
+) : Option((String, String)) =
+  match eff of
+    None => None
+    Some(row) => decl_row_refusal(row, row_data)
+
+fn result_refusal(
+  ty : Option(Ty),
+  row_data : List(String)
+) : Option((String, String)) =
+  match ty of
+    None => None
+    Some(t) => decl_ty_refusal(t, row_data)
+
+pub fn param_ty_list(param : Param) : List(Ty) =
+  match param.ty of
+    None => []
+    Some(ty) => [ty]
+
+-- A flat refusal table over the declaration forms outside the checked subset.
+-- The nesting is one case per form, not control flow.
+-- lint: allow(L0101)
+fn unsupported_decl(
+  decl : Decl,
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match unsupported_param_shapes(decl.params) of
+    Some(found) => Some(found)
+    None =>
+      if not(supported_constraints(decl.constraints)) then
+        Some(("constraint", decl.span, "expected variable constraints"))
+      elif length(decl.reqs) > 0 || length(decl.enss) > 0 then
+        Some(("contract", decl.span, "contracts are not T1"))
+      else
+        match decl.measure of
+          Some(_) =>
+            Some(("decreases", decl.span, "termination measures are not T1"))
+          None =>
+            if unsupported_modifier(decl) then
+              Some(("modifier", decl.span, "resource modifiers are not T1"))
+            else
+              match signature_refusal(decl, row_data) of
+                Some((kind, reason)) => Some((kind, decl.span, reason))
+                None => None
+
+fn unsupported_modifier(decl : Decl) : Bool =
+  if decl.is_replayable || decl.is_bounded_stack || decl.is_linear then
+    true
+  else
+    match decl.fip_word of
+      Some(_) => true
+      None => false
+
+-- Two checker failures report the shadow's own horizon rather than a
+-- disagreement: a name and a constructor the shadow's environment does not
+-- reach. Both come from outside the module under check, so nothing the shadow
+-- could conclude about the declaration would be evidence either way, and the
+-- declaration counts as uncovered instead of divergent.
+pub fn unsupported_tc_error(
+  err : TcError,
+  ctors : List(CtorInfo),
+  operations : List((String, String))
+) : Option((String, String)) =
+  match err of
+    Mismatch(want, got) =>
+      if want == want_t1_binding then
+        if operation_declared(got, operations) then
+          Some((
+              "external-operation",
+              "operation `{got}` outside the T1 subset",
+            ))
+        else
+          match ctor_named_refusal(got, ctors) of
+            Some(found) => Some(found)
+            None =>
+              Some((
+                  "external-binding",
+                  "external or unresolved binding `{got}`",
+                ))
+      elif want == want_instance then
+        Some(("external-instance", "missing instance for {got}"))
+      elif (want == want_constructor || want == want_record_constructor) then
+        match ctor_named_refusal(got, ctors) of
+          Some(found) => Some(found)
+          None =>
+            Some((
+                "external-constructor",
+                "external or unresolved constructor `{got}`",
+              ))
+      elif want == want_t1_operation then
+        Some(("external-operation", "operation `{got}` outside the T1 subset"))
+      elif want == want_unapplied_operation then
+        Some((
+            "handle-applied",
+            "handling `{got}` needs the effect's type arguments, which are not T1",
+          ))
+      else
+        None
+    _ => None
+
+fn unsupported_arms(
+  arms : List(Arm),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match arms of
+    [] => None
+    arm :: rest =>
+      let guard_problem =
+        match arm.guard of
+          Some(g) => first_unsupported(g, row_data)
+          None => None
+      first_some(
+          unsupported_arm_pattern(arm.pat),
+          first_some(
+              guard_problem,
+              first_some(
+                  first_unsupported(arm.body, row_data),
+                  unsupported_arms(rest, row_data),
+                ),
+            ),
+        )
+
+fn unsupported_handler_arms(
+  arms : List(HandlerArm),
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match arms of
+    [] => None
+    arm :: rest =>
+      first_some(
+          unsupported_handler_arm(arm, row_data),
+          unsupported_handler_arms(rest, row_data),
+        )
+
+-- Every clause form binds its own names and then an ordinary expression, so
+-- the only thing to look for is what that expression contains.
+fn unsupported_handler_arm(
+  arm : HandlerArm,
+  row_data : List(String)
+) : Option((String, Span, String)) =
+  match arm of
+    HReturn(_name, body) => first_unsupported(body, row_data)
+    HOp(_op, _params, _resume, body) => first_unsupported(body, row_data)
+    HOnce(_op, _params, body) => first_unsupported(body, row_data)
+    HVal(_op, init) => first_unsupported(init, row_data)
+    HNever(_op, _params, body) => first_unsupported(body, row_data)
+    HFinally(body) => first_unsupported(body, row_data)
+
+fn unsupported_arm_pattern(pat : Sp(Pat)) : Option((String, Span, String)) =
+  match pat.node of
+    POr(alts) => unsupported_pats(alts)
+    _ => unsupported_pat(pat)
+
+fn unsupported_pat(sp : Sp(Pat)) : Option((String, Span, String)) =
+  match sp.node of
+    POr(_) =>
+      Some((
+          "pattern-alternative",
+          sp.span,
+          "nested pattern alternatives are unsupported",
+        ))
+    PCtor(_, args) | PTuple(args) => unsupported_pats(args)
+    PRecord(_, fields, _) => unsupported_pat_fields(fields)
+    _ => None
+
+fn unsupported_pats(xs : List(Sp(Pat))) : Option((String, Span, String)) =
+  match xs of
+    [] => None
+    x :: rest => first_some(unsupported_pat(x), unsupported_pats(rest))
+
+fn unsupported_pat_fields(xs : List(PatField)) : Option((String, Span, String)) =
+  match xs of
+    [] => None
+    x :: rest =>
+      first_some(unsupported_pat(x.pat), unsupported_pat_fields(rest))
+
+pub fn qual_value(q : Qual) : Sp(Expr) =
+  match q of
+    QGuard(g) => g
+    QBind(_, value) => value
+
+-- The ambient row joins the same three environments, for the same reason: a
+-- field expression is checked where the literal is written.
+-- lint: allow(L0103)
+-- A direct field set shares the receiver type with a constructor spread.
+-- Other optic paths can introduce extra constraints and effects.
+pub fn field_writes(updates : List(PathUpdate)) : Option(List(NamedExpr)) =
+  match updates of
+    [] => Some([])
+    PathUpdate { path = [PSField(name)], op = POSet(value) } :: rest =>
+      match field_writes(rest) of
+        None => None
+        Some(fields) =>
+          Some(Cons(NamedExpr { name = name, value = value }, fields))
+    _ => None
+
+fn supported_constraints(cs : List(Constraint)) : Bool =
+  match cs of
+    [] => true
+    Constraint { ty = TyVar(_), .. } :: rest => supported_constraints(rest)
+    _ => false
+
+-- Conservative dependency edges only determine scheduling. Parameters
+-- and local binders still take precedence at each occurrence.
+pub fn variable_names(e : Sp(Expr)) : List(String) =
+  match e.node of
+    EVar(n) => [n]
+    ELet(n, value, body) | EVarDecl(n, value, body) =>
+      append(
+          variable_names(value),
+          filter(\(x) -> not(x == n), variable_names(body)),
+        )
+    ELam(ps, body) => without_params(ps, variable_names(body))
+    _ => concat_map(variable_names, expr_children(e))
+
+pub fn without_params(ps : List(Param), refs : List(String)) : List(String) =
+  let bound = map(\(p) -> p.name, ps)
+  filter(\(n) -> not(string_member(n, bound)), refs)
+
+pub fn refusal(d : Decl, rows : List(String)) : Option((String, Span, String)) =
+  first_some(unsupported_decl(d, rows), first_unsupported(d.body, rows))
+
+pub fn can_check(p : (Decl, Bool), rows : List(String)) : Bool =
+  match refusal(fst(p), rows) of
+    None => true
+    Some(_) => false

@@ -24,7 +24,7 @@ def run(*args):
 
 
 fixtures = Path("tests")
-for path in [*sorted((fixtures / "positive").glob("*.pr")), *sorted(Path("src").glob("*.pr"))]:
+for path in [*sorted((fixtures / "positive").glob("*.pr")), *sorted(Path("src").rglob("*.pr"))]:
     result = run(path.resolve())
     if result.returncode or json.loads(result.stdout) != reference("surface-syntax", path):
         sys.exit(f"{path}: surface syntax mismatch {result.stderr}")

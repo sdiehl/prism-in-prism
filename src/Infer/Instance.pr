@@ -1,0 +1,380 @@
+-- | Resolve class goals and record the evidence used by a declaration.
+
+import Control.Fresh (Fresh)
+import Control.Writer (Writer, tell)
+import Control.Solve (Solve)
+import Data.Map (map_lookup)
+import Data.Set (set_member)
+import Data.Foldable (length)
+import Data.List (..)
+import Data.Name (Binder, name_id)
+import Data.String (str_join)
+import Syntax.Ast (..)
+import Solve (..)
+import Infer.Environment (..)
+import Infer.Annotation (..)
+
+pub type Evidence
+  = Used(Use)
+  | Applied(String)
+  | DefaultInt(VTy)
+  | DefaultNeg(VTy)
+
+pub fn tell_use(u : Use) : Unit ! {Writer(Evidence)} = tell(Used(u))
+
+pub fn evidence_use(ev : Evidence) : List(Use) =
+  match ev of
+    Used(u) => [u]
+    Applied(_) | DefaultInt(_) | DefaultNeg(_) => []
+
+pub fn evidence_rule(ev : Evidence) : List(String) =
+  match ev of
+    Applied(rule) => [rule]
+    Used(_) | DefaultInt(_) | DefaultNeg(_) => []
+
+pub fn default_int(ev : Evidence) : Unit ! {Solve(Sol), TcFail} =
+  match ev of
+    DefaultInt(t) | DefaultNeg(t) =>
+      match zonk_v(t) of
+        VMeta(_) => unify_v(t, VInt)
+        VCon(n, []) if n == "U64" =>
+          match ev of
+            DefaultNeg(_) => tc_fail(Mismatch("signed operand", n))
+            _ => ()
+        _ => ()
+    _ => ()
+
+pub type Use = Use {
+  at: Int,
+  name: String,
+  local: Option(String),
+  goals: List(Goal)
+}
+
+pub type Proof = Proof { at: Int, target: String, dictionaries: List(String) }
+
+pub type Inferred = Inferred {
+  scheme: Scheme,
+  predicates: List(Goal),
+  qualified: List(Goal),
+  constraints: List(String),
+  rules: List(String),
+  proofs: List(Proof)
+}
+
+pub fn goal_of(c : Constraint, names : List((String, VTy))) : Goal ! {Fresh} =
+  Goal { cls = c.cls, arg = ty_of(c.ty, names) }
+
+-- Declaration variables are numbered by first use in the written types.
+-- Keep parameter order for dispatch even though the comparison sorts the set.
+pub fn constraint_key(goal : Goal, vars : List(Binder(TyVarSpace))) : String =
+  match goal.arg of
+    VVar(v) =>
+      match binder_index(name_id(v), vars, 0) of
+        Some(i) => "{goal.cls}(${i})"
+        None => tc_fail(Mismatch("bound constraint variable", goal.cls))
+    _ => tc_fail(Mismatch("variable constraint", goal.cls))
+
+pub fn publish(
+  name : String,
+  info : Inferred,
+  env : List(EnvEntry)
+) : List(EnvEntry) =
+  Cons(BValue(name, info.scheme, Global(name), info.predicates), env)
+
+pub fn open_use(
+  name : String,
+  at : Int,
+  env : List(EnvEntry)
+) : VTy ! {Solve(Sol), TcFail, Writer(Evidence)} =
+  match env of
+    [] => tc_fail(Mismatch(want_t1_binding, name))
+    BValue(key, scheme, local, goals) :: rest =>
+      if name == key then
+        let bundle = VTuple(Cons(scheme.body, map(\(g) -> g.arg, goals)))
+        match instantiate({ scheme | body = bundle }) of
+          VTuple(body :: args) =>
+            let fresh = zip_with(\(g, t) -> { g | arg = t }, goals, args)
+            match local of
+              Global(symbol) =>
+                tell_use(
+                    Use { at = at, name = symbol, local = None, goals = fresh },
+                  )
+              Mutable(_, _) => tc_fail(Mismatch("cell access", name))
+              Bound(id) =>
+                tell_use(
+                    Use {
+                      at = at,
+                      name = name,
+                      local = Some(id),
+                      goals = fresh
+                    },
+                  )
+            body
+          _ => tc_fail(Mismatch("qualified scheme", name))
+      else
+        open_use(name, at, rest)
+    BOperation(key, symbol, scheme) :: rest =>
+      if name == key then
+        tell_use(Use { at = at, name = symbol, local = None, goals = [] })
+        instantiate(scheme)
+      else
+        open_use(name, at, rest)
+    BInstance(key, _) :: rest =>
+      if name == key then
+        tc_fail(Mismatch(want_t1_binding, name))
+      else
+        open_use(name, at, rest)
+    BGlobals(index) :: _ =>
+      match map_lookup(name, index) of
+        Some(entry) => open_use(name, at, [entry])
+        None => tc_fail(Mismatch(want_t1_binding, name))
+    BPending(pending) :: rest =>
+      if set_member(name, pending) then
+        tc_fail(Mismatch(want_t1_binding, name))
+      else
+        open_use(name, at, rest)
+    _ :: rest => open_use(name, at, rest)
+
+-- Match without mutating the inference store. Repeated variables in the
+-- instance head must refer to the same solved type.
+fn match_head(
+  head : Ty,
+  arg : VTy,
+  names : List((String, VTy))
+) : Option(List((String, VTy))) ! {Fresh} =
+  match (head, arg) of
+    (TyVar(x), t) =>
+      match tyname_get(x, names) of
+        None => Some(Cons((x, t), names))
+        Some(u) =>
+          if t == u then
+            Some(names)
+          else
+            None
+    (TyCon(x, xs), VCon(y, ys)) =>
+      if x == y then
+        match_args(xs, ys, names)
+      else
+        None
+    (TyTuple(xs), VTuple(ys)) => match_args(xs, ys, names)
+    _ =>
+      if ty_of(head, names) == arg then
+        Some(names)
+      else
+        None
+
+fn match_args(
+  xs : List(Ty),
+  ys : List(VTy),
+  names : List((String, VTy))
+) : Option(List((String, VTy))) ! {Fresh} =
+  match (xs, ys) of
+    ([], []) => Some(names)
+    (x :: xt, y :: yt) =>
+      match match_head(x, y, names) of
+        None => None
+        Some(next) => match_args(xt, yt, next)
+    _ => None
+
+pub fn candidates(
+  items : List(Item),
+  goal : Goal
+) : List((String, List(Goal))) ! {Fresh} =
+  match items of
+    [] => []
+    IInstance {
+      name = name,
+      cls = cls,
+      head = head,
+      context = context,
+      ..
+    } :: rest =>
+      let others = candidates(rest, goal)
+      if cls == goal.cls then
+        match match_head(head, goal.arg, []) of
+          None => others
+          Some(names) =>
+            Cons((name, map(\(c) -> goal_of(c, names), context)), others)
+      else
+        others
+    _ :: rest => candidates(rest, goal)
+
+fn parents(items : List(Item), key : String) : List(String) =
+  match items of
+    [] => []
+    IClass { name = cls, supers = supers, .. } :: rest =>
+      if cls == key then
+        supers
+      else
+        parents(rest, key)
+    _ :: rest => parents(rest, key)
+
+pub fn project(
+  items : List(Item),
+  from : String,
+  to : String,
+  dict : String,
+  seen : List(String)
+) : Option(String) =
+  if from == to then
+    Some(dict)
+  elif string_member(from, seen) then
+    None
+  else
+    project_parents(items, parents(items, from), to, dict, (
+        Cons(from, seen),
+        0,
+      ))
+
+fn project_parents(
+  items : List(Item),
+  supers : List(String),
+  to : String,
+  dict : String,
+  cursor : (List(String), Int)
+) : Option(String) =
+  let (seen, i) = cursor
+  match supers of
+    [] => None
+    cls :: rest =>
+      let sub =
+        match seen of
+          x :: _ => x
+          [] => cls
+      match project(items, cls, to, "Super({dict}, {sub}, {i})", seen) of
+        Some(d) => Some(d)
+        None => project_parents(items, rest, to, dict, (seen, i + 1))
+
+fn assumption(
+  items : List(Item),
+  goal : Goal,
+  given_goals : List(Goal),
+  i : Int
+) : Option(String) =
+  match given_goals of
+    [] => None
+    g :: rest =>
+      let found =
+        if g.arg == goal.arg then
+          project(items, g.cls, goal.cls, "Param({i})", [])
+        else
+          None
+      match found of
+        Some(d) => Some(d)
+        None => assumption(items, goal, rest, i + 1)
+
+fn select_instance(
+  items : List(Item),
+  goal : Goal,
+  choices : List((String, List(Goal)))
+) : List((String, List(Goal))) ! {Fresh} =
+  match items of
+    [] => choices
+    ICanonical { cls = cls, head = head, name = name, .. } :: rest =>
+      if cls == goal.cls && match_head(head, goal.arg, []) /= None then
+        filter(\(pair) -> fst(pair) == name, choices)
+      else
+        select_instance(rest, goal, choices)
+    _ :: rest => select_instance(rest, goal, choices)
+
+let instance_depth_limit = 32
+
+pub fn solve_goal(
+  items : List(Item),
+  assumptions : List(Goal),
+  goal : Goal,
+  seen : List(Goal)
+) : String ! {Fresh, TcFail} =
+  let direct =
+    position(\(g) -> g.cls == goal.cls && g.arg == goal.arg, assumptions)
+  let evidence =
+    match direct of
+      Some(i) => Some("Param({i})")
+      None => assumption(items, goal, assumptions, 0)
+  match evidence of
+    Some(d) => d
+    None =>
+      if length(seen) > instance_depth_limit then
+        tc_fail(Mismatch("instance depth", goal.cls))
+      match (position(\(g) -> g.cls == goal.cls && g.arg == goal.arg, seen)) of
+        Some(_) => tc_fail(Mismatch("cyclic instance", goal.cls))
+        None =>
+          match (goal.cls == "Show", goal.arg) of
+            (true, VTuple(ts)) =>
+              let fields = map(\(t) -> Goal { cls = goal.cls, arg = t }, ts)
+              let ds = solve_goals(items, assumptions, fields, Cons(goal, seen))
+              "Tuple([{str_join(", ", ds)}])"
+            _ => solve_instance(items, assumptions, goal, seen)
+
+fn solve_instance(
+  items : List(Item),
+  assumptions : List(Goal),
+  goal : Goal,
+  seen : List(Goal)
+) : String ! {Fresh, TcFail} =
+  match select_instance(items, goal, candidates(items, goal)) of
+    [(name, context)] =>
+      let supers = map(
+          \(cls) -> Goal { cls = cls, arg = goal.arg },
+          parents(items, goal.cls),
+        )
+      let args = solve_goals(
+          items,
+          assumptions,
+          append(context, supers),
+          Cons(goal, seen),
+        )
+      "Global({name}, [{str_join(", ", args)}])"
+    [] => tc_fail(Mismatch(want_instance, goal.cls))
+    _ => tc_fail(Mismatch("ambiguous instance", goal.cls))
+
+fn solve_goals(
+  items : List(Item),
+  assumptions : List(Goal),
+  goals : List(Goal),
+  seen : List(Goal)
+) : List(String) ! {Fresh, TcFail} =
+  match goals of
+    [] => []
+    g :: rest =>
+      let d = solve_goal(items, assumptions, g, seen)
+      Cons(d, solve_goals(items, assumptions, rest, seen))
+
+fn settled(goals : List(Goal)) : List(Goal) ! {Solve(Sol)} =
+  match goals of
+    [] => []
+    g :: rest => Cons({ g | arg = zonk_v(g.arg) }, settled(rest))
+
+-- Handlers and pipelines can be inferred in a different order from their
+-- spelling. Number locals by first source use in either checker.
+pub fn insert_use(u : Use, uses : List(Use)) : List(Use) =
+  match uses of
+    [] => [u]
+    v :: rest =>
+      if u.at <= v.at then
+        Cons(u, uses)
+      else
+        Cons(v, insert_use(u, rest))
+
+pub fn prove(
+  uses : List(Use),
+  assumptions : List(Goal),
+  items : List(Item),
+  locals : List(String)
+) : List(Proof) ! {Fresh, Solve(Sol), TcFail} =
+  match uses of
+    [] => []
+    u :: rest =>
+      let ds = solve_goals(items, assumptions, settled(u.goals), [])
+      let (target, next) =
+        match u.local of
+          None => (u.name, locals)
+          Some(key) =>
+            match position(\(x) -> x == key, locals) of
+              Some(i) => ("#{i}", locals)
+              None => ("#{length(locals)}", append(locals, [key]))
+      Cons(
+          Proof { at = u.at, target = target, dictionaries = ds },
+          prove(rest, assumptions, items, next),
+        )

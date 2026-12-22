@@ -1,0 +1,501 @@
+-- | Resolve the source graph and check its dependency groups in order.
+
+import Coverage (..)
+import Refusal (Refusal, reject, attempt)
+import Desugar (desugar_decl)
+import Resolve (ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types, missing_signature_names)
+import Control.Fresh (Fresh, gensym)
+import Data.Map (map_from_list, map_lookup)
+import Data.Set (set_from_list, set_size)
+import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Foldable (length, all, any)
+import Data.List (..)
+import Data.String (str_join)
+import Syntax.Ast (..)
+import Primitives (primitive_names)
+import Solve (..)
+import Infer.Environment (..)
+import Infer.Annotation (..)
+import Infer.Eligibility (..)
+import Infer.Instance (..)
+import Infer.Expression (..)
+import Infer.Declaration (..)
+import Infer.Module (..)
+
+pub fn infer_program(
+  items : List(Item),
+  deps : Sources,
+  prelude : List(Item),
+  types : List((String, Ty)),
+  mode : ReportMode
+) : Result(Report, String) ! {Fresh} =
+  let coverage = mode == CheckCoverage
+  let wired = ctor_infos(
+      prelude,
+      FieldScope {
+        annotations = annotation_scope(prelude),
+        rows = [],
+        declarations = item_data(prelude)
+      },
+      [],
+    )
+  let initial = with_failure(primitive_env(types, []))
+  let standard = concat_map(module_instances, deps.library)
+  let builtin = concat_map(\(i) -> instance_items([], i), item_data(prelude))
+  let initial_scope = Cons(
+      BScope(append(standard, append(builtin, prelude))),
+      class_methods(prelude, ctor_env(wired, op_env(prelude, [], initial))),
+    )
+  -- The prelude and its implicit imports depend on one another. Seed
+  -- library inference with closed helpers, then retry the remaining bodies
+  -- against imported schemes. Count each body only on its final attempt.
+  let ds = item_decls(prelude)
+  let seeds = support_solutions(ds, wired, initial_scope)
+  let seeded = foldl(publish_solution, initial_scope, seeds)
+  let first = infer_modules(deps.library, wired, seeded, [], [])
+  let (implicit, layouts) = imported_scope(prelude, first)
+  let ctors = append(wired, layouts)
+  let pending = filter(\(p) -> lookup_scheme(fst(p).name, seeded) == None, ds)
+  let retry = support_solutions(pending, ctors, append(implicit, seeded))
+  let base = foldl(publish_solution, seeded, retry)
+  let (exports, library) =
+    library_pass(deps.library, wired, base, [], [], Some([]), mode)
+  let entry = ModuleSource { path = deps.entry, items = items }
+  let files = append(deps.modules, [entry])
+  let modules = append(deps.library, files)
+  let own = concat_map(\(i) -> imported_instance([], i), items)
+  let imported = concat_map(module_instances, deps.modules)
+  let project_env = with_instances(base, append(own, imported))
+  let headers =
+    concat_map(\(m) -> source_headers(m, modules, wired, project_env), files)
+  let project =
+    Project {
+      files = files,
+      modules = modules,
+      wired = wired,
+      base = project_env,
+      exports = append(headers, exports),
+      entry = deps.entry
+    }
+  match attempt(\() -> solve_project(project, mode)) of
+    Err(msg) => Err(msg)
+    Ok((plans, run)) =>
+      let methods = map(
+          \(p) -> check_methods(p.source.items, { p.methods | env = append(run.solved, p.methods.env) }),
+          plans,
+        )
+      let prelude_scope = MethodScope {
+        env = append(implicit, base),
+        ctors = ctors,
+        globals = None,
+        dependencies = deps.library
+      }
+      let errors =
+        concat_map(\(i) -> import_errors(i, deps.library, exports, []), prelude)
+      let core = library_audit(
+          mode,
+          ModuleSource { path = "<prelude>", items = prelude },
+          ds,
+          append(seeds, retry),
+          ctors,
+          append(
+              errors,
+              instance_issues(prelude, wired, prelude_scope.env, deps.library),
+            ),
+          check_methods(prelude, prelude_scope),
+        )
+      let support = Cons(core, library)
+      let failures = append(
+          concat_map(audit_errors, support),
+          concat_map(body_error, foldr(append, [], methods)),
+        )
+      if coverage then
+        let results = map_from_list(run.statuses)
+        let files_checked =
+          map(\(p) -> file_report(fst(p), results, snd(p)), zip(plans, methods))
+        Ok(render_coverage(append(support, files_checked)))
+      elif not(is_nil(failures)) then
+        Err(str_join("\n", failures))
+      elif mode == ShowSchemes then
+        let lines =
+          append(concat_map(\(m) -> m.schemes, support), reverse(run.lines))
+        Ok(Report { text = str_join("\n", lines), complete = true })
+      else
+        Ok(
+            Report {
+              text = str_join("\n", reverse(run.lines)),
+              complete = true
+            },
+          )
+
+fn audit_errors(report : Audit) : List(String) =
+  let errors = append(report.issues, concat_map(body_error, report.findings))
+  map(\(msg) -> "{report.owner}: {msg}", errors)
+
+fn body_error(f : Finding) : List(String) =
+  match f.verdict of
+    Rejected(msg) => ["{f.name}: {msg}"]
+    _ => []
+
+type Project = Project {
+  files: List(ModuleSource),
+  modules: List(ModuleSource),
+  wired: List(CtorInfo),
+  base: List(EnvEntry),
+  exports: List(Export),
+  entry: String
+}
+
+-- Headers for data and operations do not depend on inferred function
+-- bodies. Value imports are bound to declarations before solving any SCC.
+fn source_headers(
+  m : ModuleSource,
+  modules : List(ModuleSource),
+  wired : List(CtorInfo),
+  base : List(EnvEntry)
+) : List(Export) ! {Fresh} =
+  let ctx = prepare_module(m, modules, wired, base, [])
+  let methods =
+    concat_map(\(i) -> method_exports(m.path, ctx.names, i), m.items)
+  append(
+      methods,
+      append(exported_ctors(m, ctx.local), exported_operations(m, ctx.scope)),
+    )
+
+type FilePlan = FilePlan {
+  methods: MethodScope,
+  source: ModuleSource,
+  members: List((Decl, Result(SourceDecl, Verdict))),
+  issues: List(String)
+}
+
+-- Follow resolved calls so a local function named like a capability does
+-- not trigger the implicit world handler.
+fn world_entry(
+  owner : String,
+  inputs : List(SourceDecl)
+) : List(SourceDecl) ! {Fresh} =
+  let key = "{owner}.main"
+  match filter(\(d) -> d.decl.name == key, inputs) of
+    [entry] =>
+      let edges = concat_map(
+          \(d) -> map(\(n) -> (d.decl.name, n), variable_names(d.decl.body)),
+          inputs,
+        )
+      let reachable = graph_reachable(graph_from_edges(edges), key)
+      let wrappers = [
+          "read_int",
+          "read_line",
+          "read_file",
+          "read_file_bytes",
+          "file_exists",
+          "rand",
+          "entropy",
+          "getenv",
+          "args_count",
+          "arg",
+          "args",
+        ]
+      if (any(\(w) -> string_member(w, reachable), wrappers)
+          && not(lookup_scheme("run_io", entry.scope) == None)) then
+        let body =
+          generated_call("run_io", [state_lambda(gensym("@"), entry.decl.body)])
+        map(
+            \(d) -> if d.decl.name == key then { d | decl = { d.decl | body = body } } else d,
+            inputs,
+          )
+      else
+        inputs
+    _ => inputs
+
+fn inputs_of(plan : FilePlan) : List(SourceDecl) =
+  concat_map(\(p) -> accepted(snd(p)), plan.members)
+
+fn accepted(result : Result(SourceDecl, Verdict)) : List(SourceDecl) =
+  match result of
+    Ok(input) => [input]
+    Err(_) => []
+
+fn file_report(
+  plan : FilePlan,
+  index : Map(String, Verdict),
+  methods : List(Finding)
+) : Audit =
+  let findings =
+    map(\(p) -> source_finding(fst(p), snd(p), index), plan.members)
+  audit(
+      plan.source.path,
+      plan.source.items,
+      append(findings, methods),
+      plan.issues,
+    )
+
+fn source_finding(
+  d : Decl,
+  result : Result(SourceDecl, Verdict),
+  index : Map(String, Verdict)
+) : Finding =
+  match result of
+    Err(status) => finding(d, status)
+    Ok(input) =>
+      match map_lookup(input.decl.name, index) of
+        Some(status) => finding(d, status)
+        None =>
+          finding(d, Skipped("missing-result", "solver returned no result"))
+
+fn first_issue(plan : FilePlan) : Option(String) =
+  match plan.issues of
+    msg :: _ => Some(msg)
+    [] => member_issue(plan.members)
+
+fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(String) =
+  match members of
+    [] => None
+    (_, Err(MissingBinding(name))) :: _ => Some("missing binding {name}")
+    (_, Err(Rejected(msg))) :: _ => Some(msg)
+    (d, Err(Skipped(_, msg))) :: _ =>
+      Some("unsupported declaration {d.name}: {msg}")
+    _ :: rest => member_issue(rest)
+
+type Run = Run {
+  solved: List(EnvEntry),
+  lines: List(String),
+  statuses: List((String, Verdict))
+}
+
+fn solve_project(
+  project : Project,
+  mode : ReportMode
+) : (List(FilePlan), Run) ! {Fresh, Refusal} =
+  let plans = map(\(m) -> plan_file(m, project, mode), project.files)
+  let inputs = world_entry(project.entry, concat_map(inputs_of, plans))
+  let decls = map(\(p) -> (p.decl, p.constant), inputs)
+  let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
+  let empty = Run { solved = [], lines = [], statuses = [] }
+  let run = foldl(
+      \(acc, group) -> check_group(acc, group, index, mode),
+      empty,
+      components(decls),
+    )
+  (plans, run)
+
+fn plan_file(
+  m : ModuleSource,
+  project : Project,
+  mode : ReportMode
+) : FilePlan ! {Fresh, Refusal} =
+  let context = prepare_module(
+      if m.path == project.entry then { m | path = "" } else m,
+      project.modules,
+      project.wired,
+      project.base,
+      project.exports,
+    )
+  let plan = resolve_file(m, context, project)
+  match first_issue(plan) of
+    Some(msg) if not(mode == CheckCoverage) => reject("{m.path}: {msg}")
+    _ => plan
+
+fn check_group(
+  run : Run,
+  group : List((Decl, Bool)),
+  index : Map(String, SourceDecl),
+  mode : ReportMode
+) : Run ! {Fresh, Refusal} =
+  let inputs = map(\(p) -> source_input(fst(p).name, index, run.solved), group)
+  match run_tc(\() -> infer_group(inputs)) of
+    Err(err) if mode == CheckCoverage =>
+      let failures =
+        map(\(d) -> (d.decl.name, failure_status(err, d.ctors, [])), inputs)
+      { run | statuses = append(failures, run.statuses) }
+    Err(err) =>
+      let names = str_join(", ", map(\(input) -> input.decl.name, inputs))
+      reject("{names}: {diagnostic(err)}")
+    Ok(done) =>
+      let solved =
+        foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
+      if mode == CheckCoverage then
+        let statuses = map(\(p) -> (fst(p), Checked), done)
+        { run | solved = solved, statuses = append(statuses, run.statuses) }
+      else
+        let output =
+          if mode == ShowSchemes then
+            foldl(
+                \(acc, p) -> Cons(scheme_line(fst(p), snd(p).scheme, snd(p).qualified), acc),
+                run.lines,
+                done,
+              )
+          else
+            report_group(zip(inputs, done), run.lines)
+        { run | solved = solved, lines = output }
+
+fn source_input(
+  name : String,
+  index : Map(String, SourceDecl),
+  solved : List(EnvEntry)
+) : SourceDecl ! {Refusal} =
+  match map_lookup(name, index) of
+    None => reject("missing declaration context")
+    Some(d) => { d | scope = append(solved, d.scope) }
+
+fn report_group(
+  pairs : List((SourceDecl, (String, Inferred))),
+  lines : List(String)
+) : List(String) =
+  match pairs of
+    [] => lines
+    (d, (_, info)) :: rest =>
+      match d.display of
+        Some(name) =>
+          let constraints =
+            map(\(g) -> "{g.cls}({show_vty(g.arg)})", info.predicates)
+          let suffix =
+            if is_nil(constraints) then
+              ""
+            else
+              concat(" given ", str_join(", ", constraints))
+          report_group(
+              rest,
+              "{name} : {show_scheme(info.scheme)}{suffix}" :: lines,
+            )
+        None => report_group(rest, lines)
+
+fn local_symbols(i : Item, owner : String) : List((String, String)) =
+  match i of
+    IEffect { ops = ops, .. } => map(\(o) -> (o.name, o.name), ops)
+    IData { ctors = cs, .. } => map(\(c) -> (c.name, c.name), cs)
+    IDecl { decl = d, .. } => [(d.name, "{owner}.{d.name}")]
+    _ => []
+
+fn project_imports(
+  i : Item,
+  files : List(ModuleSource)
+) : List((String, String)) =
+  match i of
+    IImport { path = parts, .. } =>
+      let key = str_join(".", parts)
+      let selected = filter(\(m) -> m.path == key, files)
+      let names =
+        concat_map(public_value, concat_map(\(m) -> m.items, selected))
+      concat_map(
+          \(n) -> map(\(nickname) -> (nickname, "{key}.{n}"), import_spellings(i, key, n, n)),
+          names,
+        )
+    _ => []
+
+fn resolve_file(
+  m : ModuleSource,
+  context : ModuleContext,
+  project : Project
+) : FilePlan ! {Fresh} =
+  let decls = item_decls(m.items)
+  let rows = row_kind_data_names(m.items)
+  let own = concat_map(\(i) -> local_symbols(i, m.path), m.items)
+  let globals = map(fst, concat_map(global_pair, context.scope))
+  let values = concat_map(\(i) -> project_imports(i, project.files), m.items)
+  let opened =
+    append(values, map(canonical_import, imports_of(m.items, project.exports)))
+  let known = append(
+      primitive_names(),
+      append(
+          map(fst, context.names),
+          nominal_names(scope_items(context.scope)),
+        ),
+    )
+  let missing = unknown_types(filter(is_header, m.items), known)
+  let errors = concat_map(
+      \(i) -> import_errors(i, project.modules, project.exports, project.files),
+      m.items,
+    )
+  let duplicate = set_size(set_from_list(map(fst, own))) < length(own)
+  let issues = append(
+      errors,
+      append(
+          file_issues(m.items, missing, duplicate),
+          instance_issues(
+              m.items,
+              context.local,
+              context.scope,
+              project.modules,
+            ),
+        ),
+    )
+  let scope = module_scope(own, opened, globals)
+  let env = indexed_globals(context.scope)
+  let members = map(
+      \(p) -> (fst(p), resolve_member(p, scope, env, context.ctors, rows, m.path == project.entry, duplicate, known)),
+      decls,
+    )
+  FilePlan {
+    source = m,
+    members = members,
+    issues = issues,
+    methods = MethodScope {
+      env = env,
+      ctors = context.ctors,
+      globals = Some(scope),
+      dependencies = project.modules
+    }
+  }
+
+fn is_header(i : Item) : Bool =
+  match i of
+    IDecl { .. } => false
+    _ => true
+
+fn file_issues(
+  items : List(Item),
+  missing : List(String),
+  duplicate : Bool
+) : List(String) =
+  let names = str_join(", ", missing)
+  let types =
+    if is_nil(missing) then
+      []
+    else
+      ["unknown type or effect {names}"]
+  let unsupported =
+    if all(source_item, items) then
+      []
+    else
+      ["unsupported module item"]
+  let duplicates =
+    if duplicate then
+      ["duplicate declaration"]
+    else
+      []
+  append(types, append(unsupported, duplicates))
+
+fn resolve_member(
+  p : (Decl, Bool),
+  scope : Names,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo),
+  rows : List(String),
+  entry : Bool,
+  duplicate : Bool,
+  known : List(String)
+) : Result(SourceDecl, Verdict) ! {Fresh} =
+  let d = fst(p)
+  let missing = missing_signature_names(d, known)
+  if not(is_nil(missing)) then
+    let names = str_join(", ", missing)
+    Err(Rejected("unknown type or effect {names}"))
+  elif duplicate then
+    Err(Skipped("duplicate", "duplicate declaration in module"))
+  else
+    match refusal(d, rows) of
+      Some((kind, _, reason)) => Err(Skipped(kind, reason))
+      None =>
+        match resolve_one(p, scope) of
+          Err(msg) => Err(Rejected(msg))
+          Ok((resolved, constant)) =>
+            Ok(
+                SourceDecl {
+                  decl = desugar_decl(resolved),
+                  constant = constant,
+                  scope = env,
+                  ctors = ctors,
+                  display = if entry then Some(d.name) else None
+                },
+              )

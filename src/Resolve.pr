@@ -227,18 +227,17 @@ fn lookup(n : String, bs : List(Binder(Local))) : Option(Binder(Local)) =
 fn reference(n : String, s : Scope) : String ! {Refusal} =
   match lookup(n, s.locals) of
     Some(b) => render_binder(b)
+    None => global_reference(n, s.globals)
+
+fn global_reference(n : String, names : Names) : String ! {Refusal} =
+  match map_lookup(n, names.own) of
+    Some(key) => key
     None =>
-      match map_lookup(n, s.globals.own) of
-        Some(key) => key
-        None =>
-          match map_lookup(n, s.globals.opened) of
-            Some(Some(key)) => key
-            Some(None) => reject("ambiguous name {n}")
-            None =>
-              if set_member(n, s.globals.available) then
-                n
-              else
-                reject("unbound name {n}")
+      match map_lookup(n, names.opened) of
+        Some(Some(key)) => key
+        Some(None) => reject("ambiguous name {n}")
+        None if set_member(n, names.available) => n
+        None => reject("unbound name {n}")
 
 fn params(
   ps : List(Param),
