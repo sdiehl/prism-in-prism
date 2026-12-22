@@ -10,8 +10,8 @@ Core and generates native code.
 
 ## Build and run
 
-Check out Prism alongside this repository at `../prism`. Install Prism’s
-native build tools, `just` and Python 3.
+Check out Prism v0.34.0 (Frost) at `../prism`. Install Prism’s native
+build tools, `just` and Python 3.
 
 ```sh
 just build

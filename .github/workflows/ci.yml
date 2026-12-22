@@ -19,19 +19,23 @@ jobs:
           path: prism-in-prism
           persist-credentials: false
 
+      - name: Read pinned Prism version
+        run: echo "PRISM_VERSION=$(cat prism-in-prism/prism-version)" >> "$GITHUB_ENV"
+
       - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14 # v1.0.0
         id: prism
+        with:
+          version: ${{ env.PRISM_VERSION }}
 
       - name: Select the installed compiler
         run: |
           echo "PRISM=${{ steps.prism.outputs.path }}" >> "$GITHUB_ENV"
-          echo "PRISM_VERSION=${{ steps.prism.outputs.version }}" >> "$GITHUB_ENV"
 
       - name: Fetch matching library sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: sdiehl/prism
-          ref: refs/tags/v${{ steps.prism.outputs.version }}
+          ref: refs/tags/v${{ env.PRISM_VERSION }}
           path: prism
           persist-credentials: false
 

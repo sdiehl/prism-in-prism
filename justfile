@@ -1,7 +1,6 @@
 checkout := "../prism"
 compiler := env("PRISM", checkout + "/target/release/prism")
-# Released stage zero still emits a separate LLVM module for every recursive group.
-backend := env("PRISM_SCC_BACKEND", if env("PRISM", "") == "" { "1" } else { "0" })
+backend := env("PRISM_SCC_BACKEND", "1")
 
 # Build the development checkout unless an explicit stage-zero binary was supplied.
 stage0:
@@ -15,8 +14,9 @@ stage0:
         echo "Invalid Prism version: $stamp" >&2
         exit 1
     fi
-    if [[ -n "${PRISM_VERSION:-}" && "$stamp" != "prism $PRISM_VERSION" ]]; then
-        echo "Expected prism $PRISM_VERSION, got $stamp" >&2
+    expected=${PRISM_VERSION:-$(cat prism-version)}
+    if [[ "$stamp" != "prism $expected" ]]; then
+        echo "Expected prism $expected, got $stamp" >&2
         exit 1
     fi
     printf -- '-- | Version of the compiler used to build this frontend.\npub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
