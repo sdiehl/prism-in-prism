@@ -11,6 +11,7 @@ import Syntax.Ast (..)
 type Clause = Clause {
   patterns: List(Pat),
   bindings: List((String, Local)),
+  condition: Option(Term),
   body: Term
 }
 
@@ -102,11 +103,22 @@ fn decide(
   columns : List(Local),
   rows : List(Clause)
 ) : Comp ! {Fresh, Refusal} =
-  let first :: _ = rows else reject("non-exhaustive Core match")
+  let first :: more = rows else reject("non-exhaustive Core match")
   match columns of
     [] =>
       let emit_body = m.emit
-      emit_body(first.bindings, first.body)
+      match first.condition of
+        None => emit_body(first.bindings, first.body)
+        Some(test) =>
+          let guard_value = emit_body(first.bindings, test)
+          let flag = local("guard", TBool)
+          let yes = emit_body(first.bindings, first.body)
+          let no = decide(m, [], more)
+          let branch = Comp {
+            result = yes.result,
+            node = IfThenElse(use_local(flag), yes, no)
+          }
+          Comp { result = yes.result, node = Bind(guard_value, flag, branch) }
     x :: rest =>
       if all(plain, map(first_pat, rows)) then
         decide(m, rest, map(\(row) -> consume(x, row, []), rows))
@@ -137,10 +149,28 @@ fn decide(
             }
           _ => reject("unsupported Core pattern")
 
-fn clause(arm : Arm, body : Term) : Clause ! {Refusal} =
-  match arm.guard of
-    Some(_) => reject("unsupported Core guard")
-    None => Clause { patterns = [arm.pat.node], bindings = [], body = body }
+-- Inference records a guard immediately before its body. They share
+-- bindings, but only the body is evaluated when the guard succeeds.
+fn clauses(arms : List(Arm), terms : List(Term)) : List(Clause) ! {Refusal} =
+  match (arms, terms) of
+    ([], []) => []
+    (a :: rest, t :: ts) =>
+      let (condition, body, remaining) =
+        match a.guard of
+          None => (None, t, ts)
+          Some(_) =>
+            let b :: tail = ts else reject("missing guarded body")
+            (Some(t), b, tail)
+      Cons(
+          Clause {
+            patterns = [a.pat.node],
+            bindings = [],
+            condition = condition,
+            body = body
+          },
+          clauses(rest, remaining),
+        )
+    _ => reject("missing match evidence")
 
 pub fn compile_match(
   data : List(DataDef),
@@ -149,10 +179,4 @@ pub fn compile_match(
   bodies : List(Term),
   emit : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal}
 ) : Comp ! {Fresh, Refusal} =
-  if not(length(arms) == length(bodies)) then
-    reject("unsupported guarded match")
-  decide(
-      Matrix { data = data, emit = emit },
-      [x],
-      zip_with(clause, arms, bodies),
-    )
+  decide(Matrix { data = data, emit = emit }, [x], clauses(arms, bodies))

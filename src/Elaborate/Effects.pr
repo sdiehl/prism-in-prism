@@ -108,9 +108,14 @@ type ArmPlan = ArmPlan {
   term: Term
 }
 
+fn owns(l : CoreEffect, op : Operation) =
+  match l of
+    NamedEffect(n, _) => n == op.owner
+    _ => false
+
 fn plan(
   ops : List(Operation),
-  row : List((String, List(CoreType))),
+  row : List(CoreEffect),
   name : String,
   ns : List(String),
   k : Option(String),
@@ -123,8 +128,8 @@ fn plan(
   if op.grade == Some("once") && not(once) then
     reject("once operation requires a tail clause")
   let args =
-    match filter(\(l) -> fst(l) == op.owner, row) of
-      (_, ts) :: _ => ts
+    match filter(\(l) -> owns(l, op), row) of
+      NamedEffect(_, ts) :: _ => ts
       [] if op.arity == 0 => []
       _ => reject("cannot determine handler parameters for {name}")
   let extra = length(op.variables) - op.arity
@@ -143,7 +148,7 @@ fn plan(
 
 fn clause_plan(
   ops : List(Operation),
-  row : List((String, List(CoreType))),
+  row : List(CoreEffect),
   p : (HandlerArm, Term)
 ) : List(ArmPlan) ! {Refusal} =
   let t = snd(p)
@@ -167,7 +172,7 @@ fn widen_answer(want : CoreType, c : Comp) : Comp =
 
 fn build_clause(
   result : CoreType,
-  row : List((String, List(CoreType))),
+  row : List(CoreEffect),
   lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
   p : ArmPlan
 ) : ClauseBody ! {Fresh, Refusal} =
@@ -194,11 +199,11 @@ fn build_clause(
 fn handled_labels(
   ops : List(Operation),
   plans : List(ArmPlan)
-) : List((String, List(CoreType))) ! {Refusal} =
+) : List(CoreEffect) ! {Refusal} =
   let labels =
     foldl(\(ls, p) -> merge_rows(ls, [request_label(p.request)]), [], plans)
   let missing = filter(
-      \(op) -> any(\(l) -> fst(l) == op.owner, labels) && not(any(\(p) -> p.request.op.name == op.name, plans)),
+      \(op) -> any(\(l) -> owns(l, op), labels) && not(any(\(p) -> p.request.op.name == op.name, plans)),
       ops,
     )
   if not(is_nil(missing)) then

@@ -61,7 +61,7 @@ fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
       signature(result, [])
     TFunction(ids, params, result, row) =>
       tag("Function")
-      function_sig(ids, params, result, row)
+      function_sig(ids, [], params, result, row)
     _ =>
       tag("Source")
       source_type(t)
@@ -74,10 +74,13 @@ fn type_argument(ty : CoreType) =
   tag("Type")
   source_type(ty)
 
-fn write_row(row : List((String, List(CoreType)))) : Unit ! {Writer(Json)} =
+fn write_row(row : List(CoreEffect)) : Unit ! {Writer(Json)} =
   match row of
     [] => tag("Empty")
-    (name, ts) :: rest =>
+    OpenTail(id) :: _ =>
+      tag("Var")
+      tag("r{id}")
+    NamedEffect(name, ts) :: rest =>
       tag("Extend")
       tag(name)
       vector(source_type, ts)
@@ -85,18 +88,29 @@ fn write_row(row : List((String, List(CoreType)))) : Unit ! {Writer(Json)} =
 
 fn signature(
   result : CoreType,
-  row : List((String, List(CoreType)))
+  row : List(CoreEffect)
 ) : Unit ! {Writer(Json)} =
   write_type(result)
   write_row(row)
 
+fn row_quantifier(id : Int) =
+  tag("Row")
+  tag("r{id}")
+
+fn row_argument(row : List(CoreEffect)) =
+  tag("Row")
+  write_row(row)
+
 fn function_sig(
   variables : List(Int),
+  rows : List(Int),
   params : List(CoreType),
   result : CoreType,
-  row : List((String, List(CoreType)))
+  row : List(CoreEffect)
 ) : Unit ! {Writer(Json)} =
-  vector(quantifier, variables)
+  tell(JInt(length(variables) + length(rows)))
+  write_items(quantifier, variables)
+  write_items(row_quantifier, rows)
   vector(write_type, params)
   signature(result, row)
 
@@ -204,10 +218,12 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Case")
       write_value(value)
       vector(write_arm, arms)
-    Direct(name, types, args, _) =>
+    Direct(name, types, rows, args, _) =>
       tag("Call")
       tag(name)
-      vector(type_argument, types)
+      tell(JInt(length(types) + length(rows)))
+      write_items(type_argument, types)
+      write_items(row_argument, rows)
       vector(write_value, args)
     PrintText(v) =>
       tag("Io")
@@ -287,6 +303,7 @@ fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
   write_comp(f.body)
   function_sig(
       f.variables,
+      f.rows,
       map(\(x) -> x.ty, f.params),
       f.body.result,
       effects_of(f.body),

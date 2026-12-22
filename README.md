@@ -70,12 +70,13 @@ just core-test
 
 Use `target/prism-in-prism core FILE.pr` to inspect the JSON sent to Rust.
 The native subset includes project imports, recursive data types, records,
-tuples, nested patterns, polymorphism, closures and class dictionaries.
+tuples, guarded matches, polymorphism, closures and class dictionaries.
 It also supports local variables, effect operations and full handlers,
-including multiple resumptions and cleanup. The linker follows imported
-data layouts and library calls, including list-specialized folds. Partial
-handlers, resumable operations with their own type parameters and derived
-Plate or Traverse methods are still unsupported.
+including multiple resumptions, cleanup and effect-polymorphic callbacks.
+Derived Traverse visits immediate children in field order. The linker
+follows imported data layouts and library calls, including list-specialized
+folds. Partial handlers, resumable operations with their own type parameters
+and derived Plate methods are still unsupported.
 Rust verifies the module before optimization and linking.
 
 `core-coverage` reports each project function that elaborates in isolation

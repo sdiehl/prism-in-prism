@@ -2,10 +2,11 @@
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh)
 import Core (..)
-import Data.Name (bound_name)
+import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
+import Data.Name (bound_name, name_id)
 import CoreWire (document)
 import Data.List (..)
-import Data.Foldable (length, all, any)
+import Data.Foldable (length, all, any, elem)
 import Infer.Environment (CtorInfo, EnvEntry)
 import Infer.Module (Implementation)
 import Infer.Declaration (SourceDecl)
@@ -28,7 +29,8 @@ let max_immediate : Int = 4611686018427387903
 
 type Header = Header {
   scope: List(EnvEntry),
-  row: List((String, List(CoreType))),
+  row: List(CoreEffect),
+  rows: List(Int),
   needs: List(Need),
   key: String,
   name: String,
@@ -41,6 +43,7 @@ type Header = Header {
 }
 
 type Context = Context {
+  visitors: List(Traversal),
   ops: List(Operation),
   evidence: EvidenceScope,
   functions: List(Header),
@@ -70,16 +73,27 @@ fn header(
     reject("unsupported signature for {name}")
   if name == "main" && any(\(l) -> not(l.name == "IO"), row.labels) then
     reject("unhandled effect in main")
+  let params = map(core_type, args)
+  let answer = core_type(result)
+  let used = value_rows(Cons(answer, params))
+  let rows = filter(
+      \(id) -> elem(id, used),
+      map(\(b) -> name_id(bound_name(b)), scheme.rowvars),
+    )
   Header {
     scope = input.scope,
-    row = effect_row(row),
+    row = filter(
+        \(l) -> match l of { OpenTail(id) => elem(id, rows), _ => true },
+        effect_row(row),
+      ),
+    rows = rows,
     needs = concat_map(\(g) -> obligations(rules, g), info.qualified),
     key = d.name,
     name = name,
-    params = map(core_type, args),
-    result = core_type(result),
+    params = params,
+    result = answer,
     variables = variables(scheme),
-    body = checked_term(info),
+    body = checked_term(info, rows),
     lets = info.lets,
     decl = d
   }
@@ -141,11 +155,15 @@ fn direct_type(t : VTy) : CoreType ! {Refusal} =
     reject("missing direct call signature")
   TThunk(TFunction([], map(core_type, args), core_type(ret), []))
 
-fn call_types(h : Header, use_ty : CoreType) : List(CoreType) ! {Refusal} =
+fn call_types(
+  h : Header,
+  use_ty : CoreType
+) : (List(CoreType), List(List(CoreEffect))) ! {Refusal} =
   if h.name == "main" then
     reject("cannot call Core main")
-  instantiation(
+  call_arguments(
       h.variables,
+      h.rows,
       TThunk(TFunction([], h.params, h.result, [])),
       use_ty,
     )
@@ -218,7 +236,8 @@ fn reference_value(
                 pair_projection(key, comp(x.ty, Return(use_local(x))), ret)
               _ =>
                 let h = function_in(ctx.functions, key)
-                let types = call_types(h, TThunk(TFunction([], args, ret, [])))
+                let (types, rows) =
+                  call_types(h, TThunk(TFunction([], args, ret, [])))
                 let env = zip(h.variables, types)
                 let ds = dictionaries(ctx.evidence, env, h.needs)
                 comp(
@@ -226,8 +245,9 @@ fn reference_value(
                     Direct(
                         h.name,
                         types,
+                        rows,
                         append(ds, values),
-                        substitute_row(env, h.row),
+                        substitute_row(env, zip(h.rows, rows), h.row),
                       ),
                   )
           suspend([], params, body)
@@ -375,6 +395,8 @@ fn call(
       else
         reject("ambiguous operation")
       perform_call(op, inputs, ty)
+    (EVar(key), [node, visitor]) if key == "traverse_children" =>
+      visit_call(ctx.visitors, node, visitor)
     (EMarker(marker), [first]) if marker == "interp" =>
       if first.result == TString then
         first
@@ -425,7 +447,7 @@ fn call(
               let target = function_in(ctx.functions, key)
               let actual =
                 TThunk(TFunction([], map(\(arg) -> arg.result, inputs), ty, []))
-              let types = call_types(target, actual)
+              let (types, rows) = call_types(target, actual)
               let ds = dictionaries(
                   ctx.evidence,
                   zip(target.variables, types),
@@ -437,9 +459,11 @@ fn call(
                     Direct(
                         target.name,
                         types,
+                        rows,
                         append(ds, vs),
                         substitute_row(
                             zip(target.variables, types),
+                            zip(target.rows, rows),
                             target.row,
                           ),
                       ),
@@ -567,6 +591,7 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
     _ => reject("unsupported Core expression at {at}")
 
 fn function_body(
+  visitors : List(Traversal),
   ops : List(Operation),
   data : List(DataDef),
   fs : List(Header),
@@ -578,6 +603,7 @@ fn function_body(
   let ds = map(evidence_param, h.needs)
   let ctx =
     Context {
+      visitors = visitors,
       ops = visible_ops(ops, h.scope),
       evidence = EvidenceScope { params = ds, rules = rules },
       data = data,
@@ -590,6 +616,7 @@ fn function_body(
     reject("Core result mismatch in {h.name}")
   (
       CoreFn {
+        rows = h.rows,
         variables = h.variables,
         name = h.name,
         params = append(map(snd, ds), map(snd, params)),
@@ -653,6 +680,7 @@ fn available_headers(
             )
 
 fn body_lines(
+  visitors : List(Traversal),
   ops : List(Operation),
   rules : List(Rule),
   data : List(DataDef),
@@ -664,10 +692,10 @@ fn body_lines(
     [] => str_join("\n", reverse(lines))
     h :: rest =>
       let line =
-        match attempt(\() -> function_body(ops, data, fs, rules, h)) of
+        match (attempt(\() -> function_body(visitors, ops, data, fs, rules, h))) of
           Err(msg) => "{h.key}\trefused\t{msg}"
           Ok(_) => "{h.key}\telaborated"
-      body_lines(ops, rules, data, fs, rest, Cons(line, lines))
+      body_lines(visitors, ops, rules, data, fs, rest, Cons(line, lines))
 
 pub fn elaborate_module(
   ops : List(Operation),
@@ -684,11 +712,22 @@ pub fn elaborate_module(
     let cs = append(owned, wired)
     let names = unique_strings(map(\(c) -> c.parent, cs))
     let data = available_layouts(names, cs)
-    let rules =
-      append(available_methods(methods), available_derives(items, data))
+    let derives = available_derives(items, data)
+    let rules = append(
+        available_methods(methods),
+        map(\(s) -> s.rule, methods_of(derives)),
+      )
     let (fs, errors) = available_headers(rules, inputs, checked, [], [])
     let (imports, _) = available_headers(rules, library, checked, [], [])
-    body_lines(ops, rules, data, append(fs, imports), fs, errors)
+    body_lines(
+        visitors_of(derives),
+        ops,
+        rules,
+        data,
+        append(fs, imports),
+        fs,
+        errors,
+      )
   else
     let _checked = map(check_item, items)
     emit_module(
@@ -713,13 +752,13 @@ fn available_methods(methods : List(Implementation)) : List(Rule) =
         Ok(rule) => Cons(rule, tail)
         Err(_) => tail
 
-fn available_derives(items : List(Item), data : List(DataDef)) : List(Rule) =
+fn available_derives(items : List(Item), data : List(DataDef)) : List(Derived) =
   match items of
     [] => []
     i :: rest =>
       let tail = available_derives(rest, data)
       match attempt(\() -> derive_specs([i], data)) of
-        Ok(specs) => append(map(\(s) -> s.rule, specs), tail)
+        Ok(specs) => append(specs, tail)
         Err(_) => tail
 
 fn instance_rule(impl : Implementation, h : Header) : Rule ! {Refusal} =
@@ -766,11 +805,16 @@ fn emit_module(
   match filter(\(f) -> f.name == "main", fs) of
     [f] if is_nil(f.params) && f.result == TUnit => ()
     _ => reject("Core requires main() returning Unit")
-  let specs = derive_specs(items, data)
+  let derives = derive_specs(items, data)
+  let visitors = visitors_of(derives)
+  let specs = methods_of(derives)
   let rules = append(manual, map(\(s) -> s.rule, specs))
   let derived = map(\(s) -> derive_body(s, rules), specs)
   document(
       ops,
       data,
-      append(map(\(f) -> function_body(ops, data, fs, rules, f), fs), derived),
+      append(
+          map(\(f) -> function_body(visitors, ops, data, fs, rules, f), fs),
+          append(derived, concat_map(traversal_functions, visitors)),
+        ),
     )

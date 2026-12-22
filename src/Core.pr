@@ -3,9 +3,14 @@
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
 import Data.List (..)
-import Data.Foldable (length)
+import Data.Foldable (length, elem)
 
 pub type LocalSpace = LocalTag
+
+pub type CoreEffect
+  = NamedEffect(String, List(CoreType))
+  | OpenTail(Int)
+  deriving (Eq, Show)
 
 pub type CoreType
   = TUnit
@@ -17,7 +22,7 @@ pub type CoreType
   | TParam(Int)
   | TData(String, List(CoreType))
   | TThunk(CoreType)
-  | TFunction(List(Int), List(CoreType), CoreType, List((String, List(CoreType))))
+  | TFunction(List(Int), List(CoreType), CoreType, List(CoreEffect))
   deriving (Eq, Show)
 
 pub type Variant = Variant {
@@ -37,18 +42,25 @@ pub type DataDef = DataDef {
 }
 
 pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
+  specialize_type(env, [], t)
+
+pub fn specialize_type(
+  env : List((Int, CoreType)),
+  rows : List((Int, List(CoreEffect))),
+  t : CoreType
+) : CoreType =
   match t of
-    TTuple(xs) => TTuple(map(\(x) -> replace_types(env, x), xs))
+    TTuple(xs) => TTuple(map(\(x) -> specialize_type(env, rows, x), xs))
     TParam(n) => replacement(n, env)
     TData(name, args) =>
-      TData(name, map(\(arg) -> replace_types(env, arg), args))
-    TThunk(result) => TThunk(replace_types(env, result))
+      TData(name, map(\(arg) -> specialize_type(env, rows, arg), args))
+    TThunk(result) => TThunk(specialize_type(env, rows, result))
     TFunction(ids, args, result, row) =>
       TFunction(
           ids,
-          map(\(arg) -> replace_types(env, arg), args),
-          replace_types(env, result),
-          substitute_row(env, row),
+          map(\(arg) -> specialize_type(env, rows, arg), args),
+          specialize_type(env, rows, result),
+          substitute_row(env, rows, row),
         )
     _ => t
 
@@ -145,13 +157,29 @@ pub type ClauseBody = ClauseBody {
   body: Comp
 }
 
+fn row_value(id : Int, rows : List((Int, List(CoreEffect)))) =
+  match rows of
+    [] => [OpenTail(id)]
+    (k, r) :: rest =>
+      if k == id then
+        r
+      else
+        row_value(id, rest)
+
 pub fn substitute_row(
   sub : List((Int, CoreType)),
-  row : List((String, List(CoreType)))
-) : List((String, List(CoreType))) =
-  map(\(l) -> (fst(l), map(\(t) -> replace_types(sub, t), snd(l))), row)
+  rows : List((Int, List(CoreEffect))),
+  row : List(CoreEffect)
+) : List(CoreEffect) =
+  ordered_row(
+      concat_map(
+          \(l) -> match l of { NamedEffect(n, ts) => [NamedEffect(n, map(\(t) -> specialize_type(sub, rows, t), ts))], OpenTail(id) => row_value(id, rows) },
+          row,
+        ),
+    )
 
-pub fn request_label(r : Request) = (r.op.owner, take(r.op.arity, r.types))
+pub fn request_label(r : Request) =
+  NamedEffect(r.op.owner, take(r.op.arity, r.types))
 
 pub fn request_args(r : Request) =
   map(\(t) -> replace_types(zip(r.op.variables, r.types), t), r.op.inputs)
@@ -160,10 +188,7 @@ pub fn request_result(r : Request) =
   replace_types(zip(r.op.variables, r.types), r.op.answer)
 
 -- Sequential composition takes the maximum demand at each handler depth.
-fn remove_label(
-  label : (String, List(CoreType)),
-  xs : List((String, List(CoreType)))
-) : List((String, List(CoreType))) =
+fn remove_label(label : CoreEffect, xs : List(CoreEffect)) : List(CoreEffect) =
   match xs of
     [] => []
     y :: ys =>
@@ -174,39 +199,35 @@ fn remove_label(
 
 -- Insertion preserves repeated labels. The equivalent Rust row builder
 -- sorts by the rendered label, with the effect name first.
-fn insert_label(
-  l : (String, List(CoreType)),
-  xs : List((String, List(CoreType)))
-) : List((String, List(CoreType))) =
+fn precedes(l : CoreEffect, x : CoreEffect) =
+  match (l, x) of
+    (NamedEffect(a, _), NamedEffect(b, _)) => a <= b
+    (OpenTail(_), _) => false
+    _ => true
+
+fn insert_label(l : CoreEffect, xs : List(CoreEffect)) : List(CoreEffect) =
   match xs of
     [] => [l]
     x :: rest =>
-      if fst(l) <= fst(x) then
+      if precedes(l, x) then
         Cons(l, xs)
       else
         Cons(x, insert_label(l, rest))
 
-pub fn ordered_row(xs : List((String, List(CoreType)))) =
-  foldr(insert_label, [], xs)
+pub fn ordered_row(xs : List(CoreEffect)) = foldr(insert_label, [], xs)
 
-pub fn merge_rows(
-  a : List((String, List(CoreType))),
-  b : List((String, List(CoreType)))
-) : List((String, List(CoreType))) =
+pub fn merge_rows(a : List(CoreEffect), b : List(CoreEffect)) : List(CoreEffect) =
   match a of
     [] => b
     x :: xs => insert_label(x, merge_rows(xs, remove_label(x, b)))
 
-pub fn residual(
-  row : List((String, List(CoreType))),
-  handled : List((String, List(CoreType)))
-) =
+pub fn residual(row : List(CoreEffect), handled : List(CoreEffect)) =
   foldl(\(xs, l) -> remove_label(l, xs), row, handled)
 
-pub fn effects_of(c : Comp) : List((String, List(CoreType))) =
+pub fn effects_of(c : Comp) : List(CoreEffect) =
   match c.node of
     Perform(r, _) => [request_label(r)]
-    Handle(_, _, _, _, _, row) | Direct(_, _, _, row) => row
+    Handle(_, _, _, _, _, row) | Direct(_, _, _, _, row) => row
     App(f, _) =>
       match f.result of
         TFunction(_, _, _, row) => merge_rows(effects_of(f), row)
@@ -215,20 +236,20 @@ pub fn effects_of(c : Comp) : List((String, List(CoreType))) =
     IfThenElse(_, a, b) => merge_rows(effects_of(a), effects_of(b))
     Switch(_, arms) =>
       foldl(\(xs, p) -> merge_rows(xs, effects_of(snd(p))), [], arms)
-    PrintInt(_) | PrintText(_) | Newline => [("IO", [])]
+    PrintInt(_) | PrintText(_) | Newline => [NamedEffect("IO", [])]
     _ => []
 
 pub type CompNode
   = Return(Value)
   | Perform(Request, List(Value))
-  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List((String, List(CoreType))))
+  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List(CoreEffect))
   | Bind(Comp, Local, Comp)
   | Force(Value)
   | Lam(List(Int), List(Local), Comp)
   | App(Comp, List(Value))
   | IfThenElse(Value, Comp, Comp)
   | IntPrim(IntOp, Value, Value)
-  | Direct(String, List(CoreType), List(Value), List((String, List(CoreType))))
+  | Direct(String, List(CoreType), List(List(CoreEffect)), List(Value), List(CoreEffect))
   | Switch(Value, List((Branch, Comp)))
   | PrintInt(Value)
   | PrintText(Value)
@@ -236,6 +257,7 @@ pub type CompNode
   | Newline
 
 pub type CoreFn = CoreFn {
+  rows: List(Int),
   name: String,
   variables: List(Int),
   params: List(Local),
@@ -249,6 +271,7 @@ pub type CoreError
   | ExpectedThunk(CoreType)
   | ExpectedFunction(CoreType)
   | UnknownFunction(String)
+  | InvalidRow
   | WrongArity
   deriving (Eq, Show)
 
@@ -264,9 +287,37 @@ fn lookup(scope : List(Local), key : Name(LocalSpace)) : Option(CoreType) =
       else
         lookup(rest, key)
 
-type Scope = Scope { locals: List(Local), functions: List(CoreFn) }
+type Scope = Scope {
+  rows: List(Int),
+  locals: List(Local),
+  functions: List(CoreFn)
+}
+
+-- A wire row ends in at most one bound variable. Reject incompatible
+-- tails before encoding rather than discarding one of them.
+fn check_row(scope : Scope, row : List(CoreEffect)) : Unit ! {InvalidCore} =
+  match row of
+    [] => ()
+    [OpenTail(id)] if elem(id, scope.rows) => ()
+    NamedEffect(_, args) :: rest =>
+      let _args = map(\(t) -> check_type_rows(scope, t), args)
+      check_row(scope, rest)
+    _ => reject_core(InvalidRow)
+
+fn check_type_rows(scope : Scope, t : CoreType) : Unit ! {InvalidCore} =
+  match t of
+    TFunction(_, args, result, row) =>
+      check_row(scope, row)
+      let _args = map(\(ty) -> check_type_rows(scope, ty), Cons(result, args))
+      ()
+    TTuple(ts) | TData(_, ts) =>
+      let _items = map(\(ty) -> check_type_rows(scope, ty), ts)
+      ()
+    TThunk(body) => check_type_rows(scope, body)
+    _ => ()
 
 fn extend(scope : Scope, x : Local) : Scope ! {InvalidCore} =
+  check_type_rows(scope, x.ty)
   let key = bound_name(x.binder)
   match lookup(scope.locals, key) of
     None => { scope | locals = Cons(x, scope.locals) }
@@ -331,6 +382,8 @@ fn arguments(
     _ => reject_core(WrongArity)
 
 fn check_comp(scope : Scope, c : Comp) : CoreType ! {InvalidCore} =
+  check_type_rows(scope, c.result)
+  check_row(scope, effects_of(c))
   let actual = node_type(scope, c.result, c.node)
   match c.node of
     Lam(_, _, _) => expect_answer(TThunk(c.result), TThunk(actual))
@@ -379,17 +432,23 @@ fn node_type(
       let result = check_comp(scope, yes)
       expect_type(result, check_comp(scope, no))
       result
-    Direct(name, types, args, row) =>
+    Direct(name, types, effects, args, row) =>
       let target = find_function(scope.functions, name)
       if not(length(target.variables) == length(types)) then
         reject_core(WrongArity)
+      if not(length(target.rows) == length(effects)) then
+        reject_core(WrongArity)
+      let _checked = map(\(r) -> check_row(scope, r), effects)
+      let rows = zip(target.rows, effects)
       let sub = zip(target.variables, types)
+      if (not(row == substitute_row(sub, rows, effects_of(target.body)))) then
+        reject_core(InvalidRow)
       arguments(
           scope,
-          map(\(x) -> replace_types(sub, x.ty), target.params),
+          map(\(x) -> specialize_type(sub, rows, x.ty), target.params),
           args,
         )
-      replace_types(sub, target.body.result)
+      specialize_type(sub, rows, target.body.result)
     Switch(value, arms) =>
       let ty = value_type(scope, value)
       let first :: rest = arms else reject_core(WrongArity)
@@ -424,7 +483,7 @@ fn expect_answer(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
 fn check_clause(
   scope : Scope,
   result : CoreType,
-  row : List((String, List(CoreType))),
+  row : List(CoreEffect),
   arm : ClauseBody
 ) : Unit ! {InvalidCore} =
   let r = arm.request
@@ -486,7 +545,7 @@ fn find_function(fs : List(CoreFn), name : String) : CoreFn ! {InvalidCore} =
 pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f], f)
 
 pub fn verify_in(fs : List(CoreFn), f : CoreFn) : Result(CoreType, CoreError) =
-  let scope = Scope { locals = [], functions = fs }
+  let scope = Scope { rows = f.rows, locals = [], functions = fs }
   handle check_comp(parameters(scope, f.params), f.body) with
     never reject_core(problem) => Err(problem)
     return ty => Ok(ty)

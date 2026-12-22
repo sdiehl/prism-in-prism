@@ -14,15 +14,18 @@ FRONTEND = ROOT / "target/prism-in-prism"
 
 
 EFFECTS = {
-    "Ask": 42, "Abort": 42, "Branches": 21, "Cell": 42, "Choice": 42, "Cleanup": 0,
+    "Masked": "1\n42", "VisitState": 42,
+    "Poly": 42, "Ask": 42, "Abort": 42, "Branches": 21, "Cell": 42, "Choice": 42, "Cleanup": 0,
     "Fresh": 42, "Install": "1\n2\n42", "Once": 42, "Reader": 42,
 }
 MODULES = {"LibraryFresh": 42, "LibraryWriter": 42, "LibraryState": 42, "RefusalMain": 42}
 LINKED = {
     "Callbacks": 42, "Folds": 42, "Lists": 42, "Layouts": 42, "JsonFields": 42,
-    "SyntaxTypes": 42,
+    "SyntaxTypes": 42, "EffectMap": "20\n20\n42",
 }
 CASES = {
+    "Guard": "1\n2\n42", "NestedVisit": "1\n4\n5\n48", "Rose": 42,
+    "Visit": "10\n30\n42", "LeafVisit": 42,
     **EFFECTS, "Interp": "value 42", "ManyTags": 42,
     "Adder": 42, "Boxed": 42, "Branch": 45, "Capture": 23, "Compose": 42,
     "Arithmetic": 42, "Derived": 22, "Dictionaries": 35, "Instance": 42,
@@ -68,6 +71,9 @@ def check_frontend():
             if version == 3:
                 tokens = {t for f in module["functions"] for t in f["tokens"]}
                 assert {"Do", "Handle"} <= tokens, path
+            if path.stem == "Poly":
+                functions = {f["tokens"][0]: f["tokens"] for f in module["functions"]}
+                assert all("Row" in functions[n] for n in ("apply", "again", "main"))
             if path.stem == "ManyTags":
                 methods = {f["tokens"][0]: f["tokens"] for f in module["functions"]}
                 for method, patterns in [("Eq", 60), ("Ord", 90)]:
@@ -121,6 +127,8 @@ def check_frontend():
             if name == "Layouts":
                 assert {"Syntax.Ast.Sp", "Syntax.Source.Span"} <= set(module["declarations"])
                 assert "Syntax.Source.span_len" in names
+            if name == "EffectMap":
+                assert "Data.List.map" in names
             if name == "Folds":
                 assert {"Data.List.foldl", "Data.Foldable.any", "Data.Foldable.length"} <= names
             if name == "Lists":
@@ -129,12 +137,11 @@ def check_frontend():
                 [FRONTEND, "core-coverage", "--lib", RUST / "lib", path], text=True,
             )
             assert all("\telaborated" in row for row in report.splitlines()), report
-            assert len(report.splitlines()) == (2 if name in {"Layouts", "JsonFields", "SyntaxTypes"} else 1)
-        for cls in ["Plate", "Traverse"]:
-            path = empty / "Unsupported.pr"
-            path.write_text(f"type Tree = Tip | Fork(Tree, Tree) deriving ({cls})\nfn main() = println(1)\n")
-            bad = emit(path, empty)
-            assert bad.returncode and not bad.stdout and f"unsupported derive {cls}".encode() in bad.stderr, bad
+            assert len(report.splitlines()) == (2 if name in {"Layouts", "JsonFields", "SyntaxTypes", "EffectMap"} else 1)
+        path = empty / "Unsupported.pr"
+        path.write_text("type Tree = Tip | Fork(Tree, Tree) deriving (Plate)\nfn main() = println(1)\n")
+        bad = emit(path, empty)
+        assert bad.returncode and not bad.stdout and b"unsupported derive Plate" in bad.stderr, bad
         # The linked Foldable implementation is specialized for List.
         path = empty / "NonList.pr"
         path.write_text("import Data.Foldable (length)\nfn main() = println(length(Some(1)))\n")
@@ -207,6 +214,12 @@ def check_witnesses(name, module, bridge, out):
                 if tokens[index - 2:index] == ["Int", "Int"] and type(token) is int:
                     tokens[index] = 1 << 62
         reject(module, b"boxed representation")
+    elif name == "Poly":
+        tokens = next(f["tokens"] for f in module["functions"] if f["tokens"][0] == "again")
+        i = tokens.index("Row", tokens.index("Call"))
+        assert tokens[i + 1] == "Var"
+        tokens[i + 2] = "unbound-row"
+        reject(module)
     elif name == "Ask":
         declaration = module["declarations"]
         declaration[declaration.index("Int")] = "Bool"

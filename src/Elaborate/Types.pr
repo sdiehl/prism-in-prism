@@ -4,7 +4,7 @@ import Data.Graph (graph_from_edges, graph_reachable)
 import Data.Set (set_member, set_from_list)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
-import Data.Foldable (length)
+import Data.Foldable (length, elem)
 import Infer.Annotation (unique_strings)
 import Infer.Environment (CtorInfo)
 import Infer.Instance (Inferred)
@@ -30,16 +30,35 @@ fn assemble(
       rest,
     )
 
-pub fn checked_term(info : Inferred) : Term ! {Refusal} =
-  match foldl(assemble, [], info.nodes) of
+pub fn checked_term(info : Inferred, rows : List(Int)) : Term ! {Refusal} =
+  -- A private state handler may return a closure carrying its enclosing
+  -- ambient tail. Specialize its witnesses along with the public signature.
+  let closed =
+    filter(\(b) -> not(elem(name_id(bound_name(b)), rows)), info.scheme.rowvars)
+  let sub = foldl(
+      \(s, b) -> subst_row(s, bound_name(b), row_closed([])),
+      subst_empty,
+      closed,
+    )
+  let nodes =
+    if is_nil(closed) then
+      info.nodes
+    else
+      map(\(p) -> (fst(p), apply_v(sub, snd(p))), info.nodes)
+  match foldl(assemble, [], nodes) of
     [term] => term
     _ => reject("unsupported Core evidence")
 
 pub fn variables(s : Scheme) : List(Int) =
   map(\(b) -> name_id(bound_name(b)), s.tyvars)
 
-pub fn effect_row(row : Solve.Row) : List((String, List(CoreType))) ! {Refusal} =
-  ordered_row(map(\(l) -> (l.name, map(core_type, l.args)), row.labels))
+pub fn effect_row(row : Solve.Row) : List(CoreEffect) ! {Refusal} =
+  let labels = ordered_row(
+      map(\(l) -> NamedEffect(l.name, map(core_type, l.args)), row.labels),
+    )
+  match row.tail of
+    TailVar(n) => append(labels, [OpenTail(name_id(n))])
+    _ => labels
 
 pub fn core_type(t : VTy) : CoreType ! {Refusal} =
   match t of
@@ -68,6 +87,20 @@ fn type_arg(id : Int, bindings : List((Int, CoreType))) : CoreType ! {Refusal} =
 
 -- Recover the substitution from a solved occurrence of a declared scheme.
 -- No fresh metavariables or unification are needed at this boundary.
+fn label_pairs(left : List(CoreEffect), right : List(CoreEffect)) =
+  match left of
+    NamedEffect(n, ts) :: rest =>
+      match (filter(
+            \(l) -> match l of { NamedEffect(k, _) => n == k, _ => false },
+            right,
+          )) of
+        NamedEffect(_, us) :: _ =>
+          append(zip(ts, us), label_pairs(rest, residual(right, [
+              NamedEffect(n, us),
+            ])))
+        _ => []
+    _ => []
+
 fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
   match pair of
     (TParam(id), actual) => [(id, actual)]
@@ -76,13 +109,7 @@ fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
     (TThunk(x), TThunk(y)) => bindings_of((x, y))
     (TFunction(_, xs, a, left), TFunction(_, ys, b, right)) =>
       let values = concat_map(bindings_of, zip(Cons(a, xs), Cons(b, ys)))
-      append(
-          values,
-          concat_map(
-              bindings_of,
-              zip(concat_map(snd, left), concat_map(snd, right)),
-            ),
-        )
+      append(values, concat_map(bindings_of, label_pairs(left, right)))
     _ => []
 
 pub fn instantiation(
@@ -95,6 +122,45 @@ pub fn instantiation(
   if not(replace_types(zip(ids, types), declared) == actual) then
     reject("inconsistent function instantiation")
   types
+
+-- Infer a quantified tail from a callback after removing precisely the
+-- labels written in its domain. Check the entire substituted signature so
+-- repeated uses of the same row cannot acquire different instantiations.
+fn row_bindings(pair : (CoreType, CoreType)) : List((Int, List(CoreEffect))) =
+  match pair of
+    (TData(_, xs), TData(_, ys)) | (TTuple(xs), TTuple(ys)) =>
+      concat_map(row_bindings, zip(xs, ys))
+    (TThunk(x), TThunk(y)) => row_bindings((x, y))
+    (TFunction(_, xs, x, left), TFunction(_, ys, y, right)) =>
+      let inner = concat_map(row_bindings, zip(Cons(x, xs), Cons(y, ys)))
+      match reverse(left) of
+        OpenTail(id) :: rest =>
+          Cons((id, residual(right, reverse(rest))), inner)
+        _ => inner
+    _ => []
+
+-- Only rows observable through a value parameter or the result belong
+-- to the calling convention. An ambient-only tail specializes to empty.
+pub fn value_rows(types : List(CoreType)) =
+  concat_map(\(t) -> map(fst, row_bindings((t, t))), types)
+
+pub fn call_arguments(
+  ids : List(Int),
+  rows : List(Int),
+  declared : CoreType,
+  actual : CoreType
+) : (List(CoreType), List(List(CoreEffect))) ! {Refusal} =
+  let bindings = bindings_of((declared, actual))
+  let types = map(\(id) -> type_arg(id, bindings), ids)
+  let sub = zip(ids, types)
+  let available = row_bindings((replace_types(sub, declared), actual))
+  let effects = map(
+      \(id) -> match filter(\(p) -> fst(p) == id, available) of { (_, r) :: _ => r, [] => [] },
+      rows,
+    )
+  if (not(specialize_type(sub, zip(rows, effects), declared) == actual)) then
+    reject("inconsistent function instantiation")
+  (types, effects)
 
 fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
   let fields =

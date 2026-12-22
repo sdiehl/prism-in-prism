@@ -148,7 +148,7 @@ pub fn invoke(
           let TFunction(_, _, result, []) = method_type(m, t)
           else
             reject("invalid method")
-          comp(result, Direct(r.name, ts, append(args, vs), []))
+          comp(result, Direct(r.name, ts, [], append(args, vs), []))
         _ => reject("ambiguous method")
 
 fn same_head(a : CoreType, b : CoreType) =

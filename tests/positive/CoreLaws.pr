@@ -4,7 +4,13 @@ import Data.Name (bound_name)
 import Test (expect_equal)
 
 fn entry(body : Comp) : CoreFn =
-  CoreFn { variables = [], name = "main", params = [], body = body }
+  CoreFn {
+    rows = [],
+    variables = [],
+    name = "main",
+    params = [],
+    body = body
+  }
 
 fn int_result(n : CompNode) : Comp = Comp { result = TInt, node = n }
 
@@ -38,7 +44,13 @@ test fn binder_is_not_visible_in_its_rhs() =
 test fn duplicate_parameter_identity_is_invalid() =
   let x = run_fresh(\() -> local("x", TInt))
   let f =
-    CoreFn { variables = [], name = "f", params = [x, x], body = literal(1) }
+    CoreFn {
+      rows = [],
+      variables = [],
+      name = "f",
+      params = [x, x],
+      body = literal(1)
+    }
   expect_equal(Err(ReusedBinder(bound_name(x.binder))), verify_function(f))
 
 test fn check_suspended_body_before_force() =
@@ -72,7 +84,14 @@ test fn wrong_local_witness_is_rejected() =
   let x = run_fresh(\() -> local("x", TInt))
   let read =
     Comp { result = TBool, node = Return(Var(bound_name(x.binder), TBool, [])) }
-  let f = CoreFn { variables = [], name = "f", params = [x], body = read }
+  let f =
+    CoreFn {
+      rows = [],
+      variables = [],
+      name = "f",
+      params = [x],
+      body = read
+    }
   expect_equal(Err(WrongType(TInt, TBool)), verify_function(f))
 
 test fn both_branches_must_agree() =
@@ -89,3 +108,17 @@ test fn force_needs_a_suspension() =
       Err(ExpectedThunk(TInt)),
       verify_function(entry(int_result(Force(IntVal(2))))),
     )
+
+test fn callback_row_must_be_bound() =
+  let ty = TThunk(TFunction([], [TInt], TInt, [OpenTail(1)]))
+  let x = run_fresh(\() -> local("callback", ty))
+  let f = entry(literal(0))
+  let with_param = { f | params = [x] }
+  expect_equal(Err(InvalidRow), verify_function(with_param))
+  expect_equal(Ok(TInt), verify_function({ with_param | rows = [1] }))
+
+test fn call_cannot_invent_an_effect() =
+  let target = entry(literal(0))
+  let caller =
+    entry(int_result(Direct("main", [], [], [], [NamedEffect("IO", [])])))
+  expect_equal(Err(InvalidRow), verify_in([target], caller))

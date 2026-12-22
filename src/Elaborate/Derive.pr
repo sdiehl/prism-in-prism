@@ -2,6 +2,7 @@
 -- fields call the same function with their own instantiated evidence.
 import Control.Fresh (Fresh)
 import Core (..)
+import Elaborate.Traverse (Traversal, traversal)
 import Data.List (..)
 import Data.Foldable (any)
 import Elaborate.Build (..)
@@ -43,19 +44,30 @@ fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) ! {Refusal} =
         }
       [Spec { rule = rule, layout = d, span = s }]
 
-fn specs(i : Item, data : List(DataDef)) : List(Spec) ! {Refusal} =
+pub type Derived = Ordinary(Spec) | Visitor(Traversal)
+
+pub fn methods_of(ds : List(Derived)) =
+  concat_map(\(d) -> match d of { Ordinary(s) => [s], _ => [] }, ds)
+
+pub fn visitors_of(ds : List(Derived)) =
+  concat_map(\(d) -> match d of { Visitor(v) => [v], _ => [] }, ds)
+
+fn specs(i : Item, data : List(DataDef)) : List(Derived) ! {Refusal} =
   match i of
     IData { ctors = c :: _, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
       let [d] = filter(\(d) -> any(\(v) -> v.name == c.name, d.variants), data)
       else
         reject("ambiguous derived type")
-      concat_map(\(der) -> derive_one(d, s, der.name), ds)
+      concat_map(
+          \(der) -> if der.name == "Traverse" then [Visitor(traversal(d, data, s))] else map(Ordinary, derive_one(d, s, der.name)),
+          ds,
+        )
     _ => []
 
 pub fn derive_specs(
   items : List(Item),
   data : List(DataDef)
-) : List(Spec) ! {Refusal} =
+) : List(Derived) ! {Refusal} =
   concat_map(\(i) -> specs(i, data), items)
 
 fn literal(s : String) = comp(TString, Return(TextVal(s)))
@@ -205,6 +217,7 @@ pub fn derive_body(
       _ => compare
   (
       CoreFn {
+        rows = [],
         name = r.name,
         variables = r.vars,
         params = append(map(snd, ds), xs),
