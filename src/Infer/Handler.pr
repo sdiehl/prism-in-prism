@@ -7,9 +7,9 @@ import Data.List (..)
 import Data.Name (Binder, bound_name)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (..)
-import Infer.Annotation (..)
-import Infer.Eligibility (..)
+import Infer.Environment (want_t1_binding, want_t1_operation, want_unapplied_operation, InstanceInfo, EnvEntry, lookup_scheme, operation_get, frame_get, string_member, type_scope)
+import Infer.Annotation (nominal_name)
+import Infer.Eligibility (qual_value, field_writes)
 
 -- A partial handler can discharge a label only when it covers every
 -- operation the body may call. An opaque call marks the label OAll.
@@ -129,6 +129,7 @@ fn scheme_row_uses(scheme : Scheme) : OpUses ! {Solve(Sol)} =
     VThunk(CFun(_params, CRet(_ret, row))) => row_uses_of(zonk_row(row))
     _ => uses_open
 
+-- | Collect operations used by the handler body.
 pub fn body_op_uses(
   sp : Sp(Expr),
   env : List(EnvEntry)
@@ -269,7 +270,7 @@ fn handler_arms_op_uses(
           HFinally(body) => body_op_uses(body, env)
       uses_merge(own, handler_arms_op_uses(rest, env))
 
--- The effects a partial handler discharges: none when the evidence is open,
+-- | The effects a partial handler discharges: none when the evidence is open,
 -- and otherwise each covered effect whose known used operations all have
 -- clauses. An effect the body never reaches discharges vacuously.
 pub fn partial_discharged(
@@ -330,6 +331,7 @@ fn ops_subset(used : List(String), covered : List(String)) : Bool =
     [] => true
     op :: rest => op_name_in(op, covered) && ops_subset(rest, covered)
 
+-- | Check whether the handler passes an effect outward.
 pub fn forwards_effect(
   name : String,
   effects : List(String),
@@ -340,6 +342,7 @@ pub fn forwards_effect(
     Some(scheme) =>
       any(\(p) -> string_member(fst(p), effects), scheme_row_uses(scheme).known)
 
+-- | Detect an explicit handler return clause.
 pub fn has_return_arm(arms : List(HandlerArm)) : Bool =
   match arms of
     [] => false
@@ -365,6 +368,7 @@ fn arm_ops(arms : List(HandlerArm)) : List(String) =
         Some(op) => Cons(op, arm_ops(rest))
         None => arm_ops(rest)
 
+-- | Build the environment shared by a handler’s clauses.
 pub fn handler_frame(
   arms : List(HandlerArm),
   env : List(EnvEntry)
@@ -385,11 +389,13 @@ fn extend_frame(
         ([], _) | (_, Some(_)) => frame
         (args, None) => Cons((label.name, fresh_effect_args(args)), frame)
 
+-- | Allocate type arguments for a fresh effect instance.
 pub fn fresh_effect_args(args : List(VTy)) : List(VTy) ! {Solve(Sol)} =
   match args of
     [] => []
     _arg :: rest => Cons(fresh_ty_meta(), fresh_effect_args(rest))
 
+-- | Recover the effect and operations of a named instance.
 pub fn named_instance_info(
   arms : List(HandlerArm),
   env : List(EnvEntry)
@@ -434,6 +440,7 @@ fn require_same_effect(
           else
             tc_fail(Mismatch("single-effect named handler", label.name))
 
+-- | Identify the labels discharged by a handler.
 pub fn handled_effects(
   arms : List(HandlerArm),
   env : List(EnvEntry)
@@ -458,7 +465,7 @@ fn op_scheme_label(
     None => tc_fail(Mismatch(want_t1_binding, name))
     Some(scheme) => (scheme, op_scheme_label_of(name, scheme))
 
--- Instantiate a handler operation with the vector minted at its handler
+-- | Instantiate a handler operation with the vector minted at its handler
 -- boundary. Ground effects retain ordinary instantiation. An applied effect
 -- without matching frame evidence still fails closed.
 pub fn op_parts_in(
@@ -469,6 +476,7 @@ pub fn op_parts_in(
   match op_scheme_label(name, env) of
     (scheme, _label) => op_parts_with(name, scheme, frame)
 
+-- | Instantiate operation parameters and result in the given frame.
 pub fn op_parts_with(
   name : String,
   scheme : Scheme,
@@ -483,7 +491,7 @@ pub fn op_parts_with(
             Some(args) => op_parts_of(name, instantiate_effect(scheme, args))
             None => tc_fail(Mismatch(want_unapplied_operation, name))
 
--- The single effect label an operation's entry performs, read without
+-- | The single effect label an operation's entry performs, read without
 -- refusing, so the evidence walk can also classify a callee that turns out
 -- not to be an operation at all.
 pub fn op_label_of(scheme : Scheme) : Option(Label) =

@@ -2,6 +2,7 @@ import Syntax.Layout (layout)
 import Syntax.Lex (lex_code, lex_offset)
 import Syntax.Token (Token)
 
+-- | Read source text into the token stream consumed by the parser.
 pub fn tokenize(text : String) : Result(List(Token), String) =
   match layout(text) of
     Err(e) => Err("{lex_code(e)} at bytes {lex_offset(e)}..{lex_offset(e)}")

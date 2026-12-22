@@ -12,12 +12,12 @@ import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Solve (..)
 import Json (JStr)
-import Infer.Environment (..)
-import Infer.Annotation (..)
-import Infer.Eligibility (..)
-import Infer.Instance (..)
-import Infer.Pattern (..)
-import Infer.Handler (..)
+import Infer.Environment (want_t1_binding, want_record_constructor, want_t1_operation, InstanceInfo, Mutable, EnvEntry, BValue, BCells, BGiven, BOperation, mono, lookup_scheme, instance_get, env_put, local_put, env_put_instance, env_put_operation, env_put_frame, ctor_get, held_metas, Inputs, InferScope, with_bindings, cell_ops, frame_args, frame_get, string_member, int_member, Goal)
+import Infer.Annotation (nominal_name, annot_ty_of, row_names_of_params, param_rowvars, rowvars_of, unique_strings, v_has_name, row_has_name, written_row_residuals)
+import Infer.Eligibility (kind_of_expr, field_writes, variable_names)
+import Infer.Instance (Evidence, Used, Applied, NodeType, CellOps, LetScheme, DefaultInt, DefaultNeg, tell_use, Use, CellInfo, open_use)
+import Infer.Pattern (infer_pat, field_type, split_ctor)
+import Infer.Handler (body_op_uses, partial_discharged, forwards_effect, has_return_arm, handler_frame, fresh_effect_args, named_instance_info, handled_effects, op_parts_in, op_parts_with, op_label_of)
 
 -- A mask contributes one extra label after the ordinary ambient join.
 -- Its type arguments are fresh even when an inner handler is active.
@@ -38,6 +38,7 @@ fn mask_label(name : String, env : List(EnvEntry)) : Label ! {Solve(Sol)} =
 fn discharge_layer(row : Solve.Row, effects : List(String)) : Solve.Row =
   foldl(remove_layer, row, unique_strings(effects))
 
+-- | Remove one handled effect while preserving the row tail.
 pub fn remove_layer(row : Solve.Row, name : String) : Solve.Row =
   row_open(remove_label(row.labels, name), row.tail)
 
@@ -274,6 +275,7 @@ fn open_poly(t : VTy) : VTy ! {Solve(Sol)} =
       open_poly(instantiate(Scheme { tyvars = [b], rowvars = [], body = body }))
     other => other
 
+-- | Check an expression under an expected type and ambient effects.
 pub fn in_context(
   sp : Sp(Expr),
   expected : Option(VTy),
@@ -337,6 +339,7 @@ fn generated(node : Expr) : Sp(Expr) =
     synth = true
   }
 
+-- | Build a call introduced by desugaring.
 pub fn generated_call(name : String, args : List(Sp(Expr))) : Sp(Expr) =
   generated(ECall(generated(EVar(name)), args))
 
@@ -422,6 +425,7 @@ fn cell_label(name : String, env : List(EnvEntry)) : String ! {Fresh} =
         _ => gensym("Var@{name}@")
     _ :: rest => cell_label(name, rest)
 
+-- | Wrap a body in a lambda with one state parameter.
 pub fn state_lambda(state : String, body : Sp(Expr)) : Sp(Expr) =
   let p =
     Param {
@@ -1180,6 +1184,7 @@ fn infer_bin(
     else
       lt
 
+-- | Introduce the parameters of an annotated function.
 pub fn infer_annot_params(
   params : List(Param),
   env : List(EnvEntry),

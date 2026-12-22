@@ -19,7 +19,7 @@ stage0:
         echo "Expected prism $PRISM_VERSION, got $stamp" >&2
         exit 1
     fi
-    printf 'pub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
+    printf -- '-- | Version of the compiler used to build this frontend.\npub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
     echo "Stage 0: {{compiler}} ($stamp)"
 
 build: stage0

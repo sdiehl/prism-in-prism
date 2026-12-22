@@ -13,6 +13,7 @@ import Solve (..)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children)
 
+-- | A source expression paired with its inferred type and checked children.
 pub type Term = Term { expr: Sp(Expr), ty: VTy, children: List(Term) }
 
 -- Evidence is buffered in syntax order even for deferred callback checks.
@@ -30,6 +31,7 @@ fn assemble(
       rest,
     )
 
+-- | Rebuild a typed expression from the inference evidence.
 pub fn checked_term(info : Inferred, rows : List(Int)) : Term ! {Refusal} =
   -- A private state handler may return a closure carrying its enclosing
   -- ambient tail. Specialize its witnesses along with the public signature.
@@ -100,9 +102,11 @@ fn specialize_let(
       apply_term(s, rhs)
     _ => rhs
 
+-- | Collect the type variables of a scheme.
 pub fn variables(s : Scheme) : List(Int) =
   map(\(b) -> name_id(bound_name(b)), s.tyvars)
 
+-- | Translate a solved row into Core labels.
 pub fn effect_row(row : Solve.Row) : List(CoreEffect) ! {Refusal} =
   let labels = ordered_row(
       map(\(l) -> NamedEffect(l.name, map(core_type, l.args)), row.labels),
@@ -111,6 +115,7 @@ pub fn effect_row(row : Solve.Row) : List(CoreEffect) ! {Refusal} =
     TailVar(n) => append(labels, [OpenTail(name_id(n))])
     _ => labels
 
+-- | Translate a solved type into its Core representation.
 pub fn core_type(t : VTy) : CoreType ! {Refusal} =
   match t of
     VInt => TInt
@@ -166,6 +171,7 @@ fn bindings_of(pair : (CoreType, CoreType)) : List((Int, CoreType)) =
       append(values, concat_map(bindings_of, label_pairs(left, right)))
     _ => []
 
+-- | Recover the substitution at a polymorphic use.
 pub fn instantiation(
   ids : List(Int),
   declared : CoreType,
@@ -187,13 +193,19 @@ fn row_bindings(pair : (CoreType, CoreType)) : List((Int, List(CoreEffect))) =
     (TThunk(x), TThunk(y)) => row_bindings((x, y))
     (TFunction(_, xs, x, left), TFunction(_, ys, y, right)) =>
       let inner = concat_map(row_bindings, zip(Cons(x, xs), Cons(y, ys)))
-      match reverse(left) of
-        OpenTail(id) :: rest =>
-          Cons((id, residual(right, reverse(rest))), inner)
-        _ => inner
+      bind_tail(left, right, inner)
     _ => []
 
--- Only rows observable through a value parameter or the result belong
+fn bind_tail(
+  left : List(CoreEffect),
+  right : List(CoreEffect),
+  inner : List((Int, List(CoreEffect)))
+) =
+  match reverse(left) of
+    OpenTail(id) :: rest => Cons((id, residual(right, reverse(rest))), inner)
+    _ => inner
+
+-- | Only rows observable through a value parameter or the result belong
 -- to the calling convention. An ambient-only tail specializes to empty.
 pub fn value_rows(types : List(CoreType)) =
   concat_map(\(t) -> map(fst, row_bindings((t, t))), types)
@@ -210,16 +222,17 @@ fn fits(want : CoreType, got : CoreType) =
       length(xs) == length(ys) && x == y && all(accepts, zip(xs, ys))
     _ => want == got
 
+-- | Infer type arguments from the operands and result of a call.
 pub fn call_arguments(
   ids : List(Int),
   rows : List(Int),
-  declared : CoreType,
-  actual : CoreType,
+  signature : (CoreType, CoreType),
   latent : List(CoreEffect),
   observed : List(CoreEffect)
 ) : (List(CoreType), List(List(CoreEffect))) ! {Refusal} =
+  let (declared, actual) = signature
   let bindings = append(
-      bindings_of((declared, actual)),
+      bindings_of(signature),
       concat_map(bindings_of, label_pairs(latent, observed)),
     )
   let types = map(\(id) -> type_arg(id, bindings), ids)
@@ -249,6 +262,7 @@ fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
     fields = fields
   }
 
+-- | Build a positional layout for a data declaration.
 pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
   let cs = filter(\(c) -> c.parent == name, ctors)
   let first :: _ = cs else reject("no layout for {name}")
@@ -258,7 +272,7 @@ pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
     variants = zip_with(variant, cs, range(0, length(cs)))
   }
 
--- Larger integers are built through parse_int, which returns Option(Int).
+-- | Larger integers are built through parse_int, which returns Option(Int).
 pub let max_immediate : Int = 4611686018427387903
 
 fn node_layouts(node : (Sp(Expr), VTy)) =
@@ -281,6 +295,7 @@ fn names(t : VTy) : List(String) =
         )
     _ => []
 
+-- | Collect the layouts visible to this module.
 pub fn layouts(
   owned : List(CtorInfo),
   ctors : List(CtorInfo),
@@ -306,6 +321,7 @@ pub fn layouts(
       filter(\(n) -> set_member(n, needed), available),
     )
 
+-- | Look up a constructor in the available layouts.
 pub fn variant_named(
   data : List(DataDef),
   ty : CoreType,

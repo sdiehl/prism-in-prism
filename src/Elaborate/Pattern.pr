@@ -77,12 +77,12 @@ fn specialize(x : Local, v : Variant, row : Clause) : List(Clause) ! {Refusal} =
 
 fn case_arm(
   m : Matrix,
-  x : Local,
+  columns : List(Local),
   args : List(CoreType),
-  rest : List(Local),
   rows : List(Clause),
   v : Variant
 ) : (Branch, Comp) ! {Fresh, Refusal} =
+  let x :: rest = columns else reject("missing pattern column")
   let fields = map(\(t) -> local("field", t), field_types(v, args))
   let next = concat_map(\(row) -> specialize(x, v, row), rows)
   let body = decide(m, append(fields, rest), next)
@@ -129,7 +129,7 @@ fn decide(
             else
               reject("missing match layout {name}")
             let arms =
-              map(\(v) -> case_arm(m, x, args, rest, rows, v), d.variants)
+              map(\(v) -> case_arm(m, columns, args, rows, v), d.variants)
             let (_, body) :: _ = arms else reject("empty datatype")
             Comp { result = body.result, node = Switch(use_local(x), arms) }
           TTuple(ts) =>
@@ -172,6 +172,7 @@ fn clauses(arms : List(Arm), terms : List(Term)) : List(Clause) ! {Refusal} =
         )
     _ => reject("missing match evidence")
 
+-- | Compile alternatives in source order, including guard fallthrough.
 pub fn compile_match(
   data : List(DataDef),
   x : Local,

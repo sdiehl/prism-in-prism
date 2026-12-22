@@ -5,12 +5,13 @@ import Core (..)
 import Elaborate.Traverse (Traversal, traversal)
 import Data.List (..)
 import Data.Foldable (any, elem)
-import Elaborate.Build (..)
-import Elaborate.Dictionary (..)
+import Elaborate.Build (comp, bind_result)
+import Elaborate.Dictionary (DictMethod, EqualTo, CompareTo, Render, Need, Rule, EvidenceScope, method_type, evidence_param, join_parts, delimited, invoke)
 import Refusal (Refusal, reject)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
 
+-- | Pair a derived method rule with its constructor layout and source span.
 pub type Spec = Spec { rule: Rule, layout: DataDef, span: Span }
 
 fn uses(id : Int, t : CoreType) : Bool =
@@ -44,14 +45,18 @@ fn derive_one(d : DataDef, s : Span, cls : String) : List(Spec) ! {Refusal} =
         }
       [Spec { rule = rule, layout = d, span = s }]
 
+-- | A generated class method or recursive visitor.
 pub type Derived = Ordinary(Spec) | Visitor(Traversal)
 
+-- | Select ordinary derived methods.
 pub fn methods_of(ds : List(Derived)) =
   concat_map(\(d) -> match d of { Ordinary(s) => [s], _ => [] }, ds)
 
+-- | Select recursive visitors.
 pub fn visitors_of(ds : List(Derived)) =
   concat_map(\(d) -> match d of { Visitor(v) => [v], _ => [] }, ds)
 
+-- | Recover the derived methods available through imports.
 pub fn imported_specs(
   declarations : List((String, Item)),
   data : List(DataDef)
@@ -98,6 +103,7 @@ fn specs(
         )
     _ => []
 
+-- | Plan the instances requested by deriving clauses.
 pub fn derive_specs(
   items : List(Item),
   data : List(DataDef),
@@ -212,6 +218,7 @@ fn left_arm(
         )
     _ => reject("invalid derived signature")
 
+-- | Generate the implementation of a derived method.
 pub fn derive_body(
   s : Spec,
   rules : List(Rule)

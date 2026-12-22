@@ -7,7 +7,7 @@ import Primitives (primitive_signatures, primitive_types)
 import Resolve (Sources)
 import Syntax.Ast (Item)
 
--- The native frontend supplies syntax and declared primitive types only.
+-- | The native frontend supplies syntax and declared primitive types only.
 pub fn infer_sources(
   items : List(Item),
   deps : Sources,

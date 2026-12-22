@@ -14,11 +14,11 @@ import Data.Name (fresh_binder, bound_name)
 import Data.String (str_join, to_lower)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (..)
-import Infer.Annotation (..)
-import Infer.Eligibility (..)
-import Infer.Instance (..)
-import Infer.Declaration (..)
+import Infer.Environment (CtorInfo, Global, EnvEntry, BValue, BScope, BTypes, BOperation, mono, env_put, scope_items, env_put_operation, operation_get, ctor_get, string_member, Goal, type_scope)
+import Infer.Annotation (AnnotationNames, annotation_scope, item_decls, item_data, row_kind_data_names, names_of_params, nominal_name, ty_of, annot_ty_of, FieldScope, ctor_infos, ctor_env, op_env, operation_table, row_names_of_params, tyvars_of, rowvars_of, unique_strings)
+import Infer.Eligibility (unsupported_tc_error, refusal)
+import Infer.Instance (Inferred, goal_of, candidates, solve_goal)
+import Infer.Declaration (annotated_seed, check_body, finish_body, wire_scheme, SourceDecl, support_solutions, publish_solution)
 
 type ExportKind
   = ValueExport
@@ -26,6 +26,7 @@ type ExportKind
   | OperationExport
   | MethodExport(String)
 
+-- | The names and type information a module makes available.
 pub type Export = Export {
   kind: ExportKind,
   path: String,
@@ -34,6 +35,7 @@ pub type Export = Export {
   goals: List(Goal)
 }
 
+-- | Collect the nominal types declared by this module.
 pub fn nominal_names(items : List(Item)) : List(String) =
   match items of
     [] => []
@@ -42,7 +44,7 @@ pub fn nominal_names(items : List(Item)) : List(String) =
     IClass { name = name, .. } :: rest => Cons(name, nominal_names(rest))
     _ :: rest => nominal_names(rest)
 
--- Build the type namespace independently of value exports. A local data
+-- | Build the type namespace independently of value exports. A local data
 -- declaration hides the short spelling but leaves qualified access intact.
 pub fn imported_names(
   items : List(Item),
@@ -58,6 +60,7 @@ fn public_nominal(item : Item) : List(String) =
     IClass { name = n, vis = Some(_), .. } => [n]
     _ => []
 
+-- | Collect the value names exported by one item.
 pub fn public_value(item : Item) : List(String) =
   match item of
     IDecl { decl = d, vis = Some(_), .. } => [d.name]
@@ -130,6 +133,7 @@ fn open_export(item : Item, export : Export) : List((String, Export)) =
       import_spellings(item, export.path, export.name, selector),
     )
 
+-- | Names under which an imported symbol is visible.
 pub fn import_spellings(
   item : Item,
   owner : String,
@@ -156,6 +160,7 @@ pub fn import_spellings(
         qualified
     _ => []
 
+-- | Collect the module’s import declarations.
 pub fn imports_of(
   items : List(Item),
   exports : List(Export)
@@ -174,7 +179,7 @@ fn imported_exports(
       concat_map(\(e) -> open_export(item, e), selected)
     _ => []
 
--- Imported records and patterns use the same qualified result type as
+-- | Imported records and patterns use the same qualified result type as
 -- positional constructor calls. Opaque exports expose only the type.
 pub fn imported_scope(
   items : List(Item),
@@ -210,6 +215,7 @@ fn public_ctors(item : Item) : List(String) =
         []
     _ => []
 
+-- | Select constructors visible to importers.
 pub fn exported_ctors(m : ModuleSource, local : List(CtorInfo)) : List(Export) =
   let public = concat_map(public_ctors, m.items)
   let visible = filter(
@@ -236,6 +242,7 @@ fn public_operations(item : Item) : List(String) =
         []
     _ => []
 
+-- | Select operations visible to importers.
 pub fn exported_operations(
   m : ModuleSource,
   scope : List(EnvEntry)
@@ -278,7 +285,7 @@ fn exported_entries(path : String, entries : List(EnvEntry)) : List(Export) =
         )
     _ => []
 
--- Module-local type names refer to the declaring module even when the
+-- | Module-local type names refer to the declaring module even when the
 -- constructor itself is private. Only opened names enter the caller's scope.
 pub fn method_exports(
   path : String,
@@ -293,6 +300,7 @@ pub fn method_exports(
         )
     _ => []
 
+-- | Build the name tables for a module.
 pub fn module_names(
   m : ModuleSource,
   dependencies : List(ModuleSource)
@@ -307,10 +315,12 @@ fn local_nominals(m : ModuleSource) : List((String, VTy)) =
       nominal_names(m.items),
     )
 
+-- | Collect instance declarations for the module.
 pub fn module_instances(m : ModuleSource) : List(Item) =
   let local = local_nominals(m)
   concat_map(\(item) -> imported_instance(local, item), m.items)
 
+-- | Translate an instance into the importing scope.
 pub fn imported_instance(local : List((String, VTy)), item : Item) : List(Item) =
   match item of
     IInstance { head = TyCon(n, _), .. } if not(nominal_name(n, local) == n) =>
@@ -318,6 +328,7 @@ pub fn imported_instance(local : List((String, VTy)), item : Item) : List(Item) 
     IInstance { .. } => [item]
     _ => instance_items(local, item)
 
+-- | Expand the instances contributed by a data declaration.
 pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
   match item of
     IInstance {
@@ -378,7 +389,7 @@ fn field_class(cls : String) : Bool =
       "Arbitrary",
     ])
 
--- Register recursive headers first, then check the dictionary calls that
+-- | Register recursive headers first, then check the dictionary calls that
 -- generated methods would make on their fields. A well-formed instance head
 -- alone says nothing about a concrete field's ability to implement Eq.
 pub fn instance_issues(
@@ -536,6 +547,7 @@ fn scope_header(item : Item) : Bool =
     IData { .. } | IEffect { .. } | IClass { .. } | ICanonical { .. } => true
     _ => false
 
+-- | Extend the scope with available class instances.
 pub fn with_instances(
   env : List(EnvEntry),
   evidence : List(Item)
@@ -545,7 +557,7 @@ pub fn with_instances(
     BScope(items) :: rest => Cons(BScope(append(evidence, items)), rest)
     entry :: rest => Cons(entry, with_instances(rest, evidence))
 
--- A prelude declaration shadows an open import, while qualified calls
+-- | A prelude declaration shadows an open import, while qualified calls
 -- still reach the imported definition.
 pub fn prelude_values(base : List(EnvEntry)) : List(EnvEntry) =
   match base of
@@ -555,41 +567,50 @@ pub fn prelude_values(base : List(EnvEntry)) : List(EnvEntry) =
         _ => []
     [] => []
 
--- Dependencies precede their importers. A scope marker separates the
+-- | Dependencies precede their importers. A scope marker separates the
 -- module's own declarations from the bindings it received.
 pub fn infer_modules(
   modules : List(ModuleSource),
   wired : List(CtorInfo),
-  base : List(EnvEntry),
-  exports : List(Export),
-  dependencies : List(ModuleSource)
+  base : List(EnvEntry)
 ) : List(Export) ! {Fresh} =
-  fst(
-      library_pass(
-          modules,
-          wired,
-          base,
-          exports,
-          dependencies,
-          None,
-          ShowTypes,
-        ),
-    )
+  fst(library_pass(modules, wired, base, None))
 
+type LibraryScope = LibraryScope {
+  wired: List(CtorInfo),
+  base: List(EnvEntry),
+  mode: ReportMode
+}
+
+-- | Optionally collect per-module reports while checking dependencies.
 pub fn library_pass(
   modules : List(ModuleSource),
   wired : List(CtorInfo),
   base : List(EnvEntry),
+  mode : Option(ReportMode)
+) : (List(Export), List(Audit)) ! {Fresh} =
+  let (report, initial) =
+    match mode of
+      None => (ShowTypes, None)
+      Some(kind) => (kind, Some([]))
+  let scope = LibraryScope { wired = wired, base = base, mode = report }
+  let (exports, reports) = check_library(scope, modules, [], [], initial)
+  match reports of
+    None => (exports, [])
+    Some(done) => (exports, reverse(done))
+
+fn check_library(
+  scope : LibraryScope,
+  modules : List(ModuleSource),
   exports : List(Export),
   dependencies : List(ModuleSource),
-  reports : Option(List(Audit)),
-  mode : ReportMode
-) : (List(Export), List(Audit)) ! {Fresh} =
+  reports : Option(List(Audit))
+) : (List(Export), Option(List(Audit))) ! {Fresh} =
+  let wired = scope.wired
+  let base = scope.base
+  let mode = scope.mode
   match modules of
-    [] =>
-      match reports of
-        None => (exports, [])
-        Some(done) => (exports, reverse(done))
+    [] => (exports, reports)
     m :: rest =>
       let context = prepare_module(m, dependencies, wired, base, exports)
       let decls = item_decls(m.items)
@@ -608,9 +629,7 @@ pub fn library_pass(
                     library_audit(
                         mode,
                         m,
-                        decls,
-                        solutions,
-                        context.ctors,
+                        (decls, solutions),
                         append(
                             errors,
                             instance_issues(
@@ -620,35 +639,32 @@ pub fn library_pass(
                                 dependencies,
                               ),
                           ),
-                        check_methods(
-                            m.items,
-                            MethodScope {
-                              env = checked,
-                              ctors = context.ctors,
-                              globals = None,
-                              dependencies = dependencies
-                            },
-                          ),
+                        MethodScope {
+                          env = checked,
+                          ctors = context.ctors,
+                          globals = None,
+                          dependencies = dependencies
+                        },
                       ),
                     done,
                   ),
               )
-      library_pass(
+      check_library(
+          scope,
           rest,
-          wired,
-          base,
           publish_module(m, context, checked, exports),
           Cons(m, dependencies),
           next,
-          mode,
         )
 
+-- | Render a checking error for the source report.
 pub fn diagnostic(err : TcError) : String =
   match err of
     MismatchAt(lo, hi, a, b) =>
       "{show(Mismatch(a, b))} E1022 at bytes {lo}..{hi}"
     _ => show(err)
 
+-- | Classify a failed declaration for coverage.
 pub fn failure_status(
   err : TcError,
   ctors : List(CtorInfo),
@@ -660,7 +676,7 @@ pub fn failure_status(
     (_, Some((kind, reason))) => Skipped(kind, reason)
     (_, None) => Rejected(diagnostic(err))
 
--- Keep the instance head and method quantifiers in distinct scopes. In
+-- | Keep the instance head and method quantifiers in distinct scopes. In
 -- Functor(Res(a)), the method's a is independent of the error payload.
 pub type MethodScope = MethodScope {
   env: List(EnvEntry),
@@ -669,6 +685,7 @@ pub type MethodScope = MethodScope {
   dependencies: List(ModuleSource)
 }
 
+-- | Check instance methods against their class signatures.
 pub fn check_methods(
   items : List(Item),
   scope : MethodScope
@@ -707,7 +724,7 @@ fn method_verdict(
             Err(msg) => Rejected(msg)
             Ok(decl) =>
               let checked = run_tc(
-                  \() -> check_method(decl, head, ctx, param, m.ty, scope, false),
+                  \() -> check_method(decl, (head, ctx), (param, m.ty), scope, false),
                 )
               method_result(checked)
         _ => Rejected("unknown class method {d.name}")
@@ -732,13 +749,13 @@ fn method_result(result : Result(Inferred, TcError)) : Verdict =
 
 fn check_method(
   d : Decl,
-  head : Ty,
-  ctx : List(Constraint),
-  param : String,
-  signature : Ty,
+  instance_head : (Ty, List(Constraint)),
+  method : (String, Ty),
   scope : MethodScope,
   record : Bool
 ) : Inferred ! {Fresh, Solve(Sol), TcFail} =
+  let (head, ctx) = instance_head
+  let (param, signature) = method
   match signature of
     TyFun(args, row, ret) =>
       if not(length(args) == length(d.params)) then
@@ -770,7 +787,7 @@ fn check_method(
           )
     _ => tc_fail(Mismatch("method signature", d.name))
 
--- Bind each predicate argument under the very same quantifiers as the
+-- | Bind each predicate argument under the very same quantifiers as the
 -- body. The reference compares the tuple structurally, including row tails.
 pub fn scheme_line(name : String, scheme : Scheme, goals : List(Goal)) : String =
   let constraints = map(\(g) -> VCon(g.cls, [g.arg]), goals)
@@ -787,15 +804,17 @@ fn library_scheme(
       [scheme_line("{owner}.{name}", info.scheme, info.qualified)]
     _ => []
 
+-- | Account for checked and unsupported library declarations.
 pub fn library_audit(
   mode : ReportMode,
   m : ModuleSource,
-  decls : List((Decl, Bool)),
-  solutions : List((String, Result(Inferred, TcError))),
-  ctors : List(CtorInfo),
+  bodies : (List((Decl, Bool)), List((String, Result(Inferred, TcError)))),
   errors : List(String),
-  methods : List(Finding)
-) : Audit =
+  scope : MethodScope
+) : Audit ! {Fresh} =
+  let (decls, solutions) = bodies
+  let ctors = scope.ctors
+  let methods = check_methods(m.items, scope)
   let index = map_from_list(solutions)
   let names = map(\(p) -> fst(p).name, decls)
   let issues =
@@ -827,6 +846,7 @@ fn library_finding(
         None =>
           finding(d, Skipped("missing-result", "solver returned no result"))
 
+-- | The resolved imports and local declarations used to check a module.
 pub type ModuleContext = ModuleContext {
   scope: List(EnvEntry),
   ctors: List(CtorInfo),
@@ -834,6 +854,7 @@ pub type ModuleContext = ModuleContext {
   names: List((String, VTy))
 }
 
+-- | Assemble the inference context for a source module.
 pub fn prepare_module(
   m : ModuleSource,
   dependencies : List(ModuleSource),
@@ -895,6 +916,7 @@ fn publish_module(
         ),
     )
 
+-- | Check whether the frontend accepts this kind of module item.
 pub fn source_item(item : Item) : Bool =
   match item of
     IInstance { .. } | IClass { .. } => true
@@ -915,6 +937,7 @@ fn visible_names(i : Item) : List(String) =
       append(public_nominal(i), append(public_operations(i), public_ctors(i))),
     )
 
+-- | Collect unresolved or inaccessible imports.
 pub fn import_errors(
   i : Item,
   done : List(ModuleSource),
@@ -941,6 +964,7 @@ pub fn import_errors(
         )
     _ => []
 
+-- | Resolve an imported spelling to its defining name.
 pub fn canonical_import(pair : (String, Export)) : (String, String) =
   let (name, e) = pair
   (name, "{e.path}.{e.name}")
@@ -975,6 +999,7 @@ fn method_scheme(
   let rows = row_names_of_params(unique_strings(rowvars_of(ty)))
   generalize([], [], annot_ty_of(ty, names, rows))
 
+-- | Extend the environment with class method schemes.
 pub fn class_methods(
   items : List(Item),
   base : List(EnvEntry)
@@ -988,6 +1013,7 @@ pub fn class_methods(
         )
     _ :: rest => class_methods(rest, base)
 
+-- | Build the initial environment from primitive signatures.
 pub fn primitive_env(
   entries : List((String, Ty)),
   env : List(EnvEntry)
@@ -1003,7 +1029,7 @@ pub fn primitive_env(
           _ => mono(ty_of(ty, []))
       primitive_env(rest, env_put(name, scheme, env))
 
--- The anonymous failure operation is injected before checking. Its answer
+-- | The anonymous failure operation is injected before checking. Its answer
 -- is chosen independently at every perform, including under a handler.
 pub fn with_failure(env : List(EnvEntry)) : List(EnvEntry) ! {Fresh} =
   let answer = fresh_binder("a")
@@ -1012,7 +1038,7 @@ pub fn with_failure(env : List(EnvEntry)) : List(EnvEntry) ! {Fresh} =
     Scheme { tyvars = [answer], rowvars = [], body = v_fun([], result) }
   env_put_operation("fail", scheme, env)
 
--- The executable method uses the same rigid instance head and class
+-- | The executable method uses the same rigid instance head and class
 -- signature as the ordinary check. Only Core emission retains witnesses.
 pub type Implementation = Implementation {
   cls: String,
@@ -1021,6 +1047,7 @@ pub type Implementation = Implementation {
   info: Inferred
 }
 
+-- | Check and collect instance implementations for elaboration.
 pub fn method_bodies(
   items : List(Item),
   scope : MethodScope
@@ -1056,8 +1083,9 @@ fn method_body(
       else
         reject("unknown method {d.name}")
       let decl = or_reject(resolve_method(d, scope.globals))
-      let checked =
-        run_tc(\() -> check_method(decl, head, ctx, param, m.ty, scope, true))
+      let checked = run_tc(
+          \() -> check_method(decl, (head, ctx), (param, m.ty), scope, true),
+        )
       match checked of
         Err(e) => reject(diagnostic(e))
         Ok(info) =>

@@ -4,8 +4,8 @@ import Control.Fresh (Fresh)
 import Core (..)
 import Data.List (..)
 import Data.Foldable (length, any)
-import Elaborate.Build (..)
-import Elaborate.Types (..)
+import Elaborate.Build (comp, bind_result, operands)
+import Elaborate.Types (Term, variables, core_type, instantiation)
 import Infer.Instance (CellInfo)
 import Infer.Environment (EnvEntry, operation_get)
 import Refusal (Refusal, reject)
@@ -35,6 +35,7 @@ fn declaration(
     grade = op.grade
   }
 
+-- | Signature of the implicit failure operation.
 pub fn failure_operation() =
   Operation {
     name = "fail",
@@ -47,6 +48,7 @@ pub fn failure_operation() =
     grade = Some("never")
   }
 
+-- | Collect operation signatures from effect declarations.
 pub fn operations_of(
   prefix : String,
   env : List(EnvEntry),
@@ -56,7 +58,7 @@ pub fn operations_of(
     IEffect { ops = ops, .. } => map(\(op) -> declaration(prefix, env, op), ops)
     _ => []
 
--- A local cell is polymorphic in its contents. The single parameter is
+-- | A local cell is polymorphic in its contents. The single parameter is
 -- scoped to its private operation scheme, even inside a generic function.
 pub fn cell_operations(c : CellInfo) : List(Operation) =
   let parameter = 0
@@ -77,6 +79,7 @@ pub fn cell_operations(c : CellInfo) : List(Operation) =
       { read | name = c.write, local_name = c.write, inputs = [t], answer = TUnit },
     ]
 
+-- | Operations available to the current module.
 pub fn visible_ops(
   ops : List(Operation),
   scope : List(EnvEntry)
@@ -92,6 +95,7 @@ fn visible_op(op : Operation, scope : List(EnvEntry)) : Operation =
         _ => { op | local_name = op.name }
     None => { op | local_name = op.name }
 
+-- | Check whether the operation matches the requested name.
 pub fn matches_op(op : Operation, key : String) =
   op.name == key || op.local_name == key
 
@@ -101,6 +105,7 @@ fn lookup_op(ops : List(Operation), name : String) : Operation ! {Refusal} =
     reject("unknown operation {name}")
   op
 
+-- | Lower a call to an effect operation.
 pub fn perform_call(
   op : Operation,
   inputs : List(Comp),
@@ -124,11 +129,12 @@ pub fn perform_call(
     Request { op = op, types = instantiation(op.variables, declared, actual) }
   operands(inputs, \(vs) -> comp(ty, Perform(r, vs)))
 
+type Resumption = Abort | Tail | ResumeWith(String)
+
 type ArmPlan = ArmPlan {
   request: Request,
   names: List(String),
-  resume: Option(String),
-  once: Bool,
+  resumption: Resumption,
   term: Term
 }
 
@@ -138,16 +144,21 @@ fn owns(l : CoreEffect, op : Operation) =
     _ => false
 
 fn plan(
-  ops : List(Operation),
+  op : Operation,
   row : List(CoreEffect),
-  name : String,
   ns : List(String),
-  k : Option(String),
-  once : Bool,
+  resumption : Resumption,
   t : Term
 ) : ArmPlan ! {Refusal} =
-  let op = lookup_op(ops, name)
-  if op.grade == Some("never") && (once || not(k == None)) then
+  let resumes =
+    match resumption of
+      Abort => false
+      _ => true
+  let once =
+    match resumption of
+      Tail => true
+      _ => false
+  if op.grade == Some("never") && resumes then
     reject("never operation cannot resume")
   if op.grade == Some("once") && not(once) then
     reject("once operation requires a tail clause")
@@ -155,20 +166,14 @@ fn plan(
     match filter(\(l) -> owns(l, op), row) of
       NamedEffect(_, ts) :: _ => ts
       [] if op.arity == 0 => []
-      _ => reject("cannot determine handler parameters for {name}")
+      _ => reject("cannot determine handler parameters for {op.name}")
   let extra = length(op.variables) - op.arity
-  if extra > 0 && (once || not(k == None)) then
+  if extra > 0 && resumes then
     reject("polymorphic resumption")
   let r = Request { op = op, types = append(args, replicate(extra, TUnit)) }
   if not(length(ns) == length(op.inputs)) then
     reject("invalid operation clause arity")
-  ArmPlan {
-    request = r,
-    names = ns,
-    resume = k,
-    once = once,
-    term = t
-  }
+  ArmPlan { request = r, names = ns, resumption = resumption, term = t }
 
 fn clause_plan(
   ops : List(Operation),
@@ -177,13 +182,14 @@ fn clause_plan(
 ) : List(ArmPlan) ! {Refusal} =
   let t = snd(p)
   match fst(p) of
-    HOp(name, ns, k, _) => [plan(ops, row, name, ns, Some(k), false, t)]
-    HOnce(name, ns, _) => [plan(ops, row, name, ns, None, true, t)]
-    HNever(name, ns, _) => [plan(ops, row, name, ns, None, false, t)]
+    HOp(name, ns, k, _) =>
+      [plan(lookup_op(ops, name), row, ns, ResumeWith(k), t)]
+    HOnce(name, ns, _) => [plan(lookup_op(ops, name), row, ns, Tail, t)]
+    HNever(name, ns, _) => [plan(lookup_op(ops, name), row, ns, Abort, t)]
     HVal(_, _) => reject("install-time value clause")
     _ => []
 
--- The return clause of a state handler can produce a pure closure even
+-- | The return clause of a state handler can produce a pure closure even
 -- when resuming it from the other clauses performs effects. Keep the
 -- common signature on the lambda through subsequent beta reduction.
 pub fn widen_answer(want : CoreType, c : Comp) : Comp =
@@ -206,18 +212,18 @@ fn build_clause(
   let k = local("resume", TThunk(f))
   let bindings = zip(p.names, params)
   let env =
-    match p.resume of
-      Some(key) => Cons((key, k), bindings)
-      None => bindings
+    match p.resumption of
+      ResumeWith(key) => Cons((key, k), bindings)
+      _ => bindings
   let term = lower_term(env, p.term)
   let body =
-    if p.once then
-      let arg = local("answer", term.result)
-      bind_result(term, arg, comp(result, App(comp(f, Force(use_local(k))), [
-          use_local(arg),
-        ])))
-    else
-      widen_answer(result, term)
+    match p.resumption of
+      Tail =>
+        let arg = local("answer", term.result)
+        bind_result(term, arg, comp(result, App(comp(f, Force(use_local(k))), [
+            use_local(arg),
+          ])))
+      _ => widen_answer(result, term)
   ClauseBody { request = r, params = params, resume = k, body = body }
 
 fn handled_labels(
@@ -234,19 +240,21 @@ fn handled_labels(
     reject("partial effect handler")
   labels
 
+-- | Wrap the body in its operation clauses and exit handlers.
 pub fn install(
-  cell : Bool,
   ops : List(Operation),
   action : Comp,
-  expected : CoreType,
-  arms : List(HandlerArm),
-  terms : List(Term),
+  answer : (Bool, CoreType),
+  clauses : (List(HandlerArm), List(Term)),
   lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal}
 ) : Comp ! {Fresh, Refusal} =
+  let (cell, expected) = answer
+  let (arms, terms) = clauses
   if not(length(arms) == length(terms)) then
     reject("missing handler terms")
   let pairs = zip(arms, terms)
-  let plans = concat_map(\(p) -> clause_plan(ops, effects_of(action), p), pairs)
+  let action_row = effects_of(action)
+  let plans = concat_map(\(p) -> clause_plan(ops, action_row, p), pairs)
   let x = local("returned", action.result)
   let raw_ret =
     match (concat_map(
@@ -256,7 +264,7 @@ pub fn install(
       [] => comp(action.result, Return(use_local(x)))
       [(name, t)] => lower_term([(name, x)], t)
       _ => reject("duplicate return clause")
-  let rest = residual(effects_of(action), handled_labels(ops, plans))
+  let rest = residual(action_row, handled_labels(ops, plans))
   -- Applying a private state transformer resumes the computation under
   -- the surrounding handlers, including any enclosing cells.
   let ty =

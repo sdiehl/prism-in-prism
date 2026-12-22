@@ -5,6 +5,7 @@ import Syntax.Source (..)
 import Syntax.Codec (..)
 import Syntax.Ast (Item)
 
+-- | Parse a source file into top-level items.
 pub fn parse_source_items(text : String) : Result(List(Item), String) =
   match tokenize(text) of
     Err(message) => Err(message)
@@ -13,6 +14,7 @@ pub fn parse_source_items(text : String) : Result(List(Item), String) =
         Err(e) => Err("{e.code} at bytes {e.span.lo}..{e.span.hi}")
         Ok(items) => Ok(items)
 
+-- | Encode a parsed source file as a surface document.
 pub fn surface(text : String) : Result(String, String) =
   match parse_source_items(text) of
     Err(message) => Err(message)

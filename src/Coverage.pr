@@ -5,14 +5,17 @@ import Data.Foldable (length)
 import Data.Map (map_from_list, map_insert, map_lookup, map_to_list)
 import Syntax.Ast (..)
 
+-- | Whether a body checked, failed or used unsupported syntax.
 pub type Verdict
   = Checked
   | Rejected(String)
   | Skipped(String, String)
   | MissingBinding(String)
 
+-- | The result for one declaration at a source offset.
 pub type Finding = Finding { name: String, offset: Int, verdict: Verdict }
 
+-- | Select the output of a frontend run.
 pub type ReportMode
   = ParseOnly
   | ShowTypes
@@ -22,6 +25,7 @@ pub type ReportMode
   | CoreCoverage
   deriving (Eq)
 
+-- | Coverage and module errors for a single source file.
 pub type Audit = Audit {
   schemes: List(String),
   owner: String,
@@ -30,8 +34,10 @@ pub type Audit = Audit {
   issues: List(String)
 }
 
+-- | Rendered output and whether it covers the requested input.
 pub type Report = Report { text: String, complete: Bool }
 
+-- | Attach a verdict to the declaration that produced it.
 pub fn finding(d : Decl, verdict : Verdict) : Finding =
   Finding { name = d.name, offset = d.span.lo, verdict = verdict }
 
@@ -72,6 +78,7 @@ fn patterns(i : Item) : List(Finding) =
         ]
     _ => []
 
+-- | Account for each body and preserve module errors.
 pub fn audit(
   owner : String,
   items : List(Item),
@@ -165,6 +172,7 @@ fn blocker(index : Map(String, Int), f : Finding) : Map(String, Int) =
 fn blocked(index : Map(String, Int), m : Audit) : Map(String, Int) =
   foldl(blocker, index, m.findings)
 
+-- | Render per-module counts followed by the combined totals.
 pub fn render_coverage(modules : List(Audit)) : Report =
   let rows = map(counts, modules)
   let totals = foldl(

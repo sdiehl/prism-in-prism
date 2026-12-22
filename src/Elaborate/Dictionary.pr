@@ -3,11 +3,12 @@
 import Control.Fresh (Fresh)
 import Core (..)
 import Data.List (..)
-import Elaborate.Build (..)
+import Elaborate.Build (comp, bind_result, operands, suspend)
 import Elaborate.Types (core_type, instantiation)
 import Infer.Environment (Goal)
 import Refusal (Refusal, reject, attempt)
 
+-- | A class method passed as dictionary evidence.
 pub type DictMethod
   = EqualTo
   | CompareTo
@@ -15,8 +16,10 @@ pub type DictMethod
   | Custom(String, String, Int, CoreType)
   deriving (Eq)
 
+-- | A method required at a particular Core type.
 pub type Need = Need(DictMethod, CoreType) deriving (Eq)
 
+-- | A provider of class evidence and its prerequisites.
 pub type Rule = Rule {
   method: DictMethod,
   receiver: CoreType,
@@ -25,11 +28,13 @@ pub type Rule = Rule {
   needs: List(Need)
 }
 
+-- | The available instances and local evidence parameters.
 pub type EvidenceScope = EvidenceScope {
   params: List((Need, Local)),
   rules: List(Rule)
 }
 
+-- | Expand a class goal into the methods needed by its caller.
 pub fn obligations(rules : List(Rule), g : Goal) : List(Need) ! {Refusal} =
   let t = core_type(g.arg)
   if g.cls == "Eq" then
@@ -54,6 +59,7 @@ pub fn obligations(rules : List(Rule), g : Goal) : List(Need) ! {Refusal} =
           ),
       )
 
+-- | Resolve a source method name against the available rules.
 pub fn named_method(rules : List(Rule), name : String) : Option(DictMethod) =
   if name == "eq" then
     Some(EqualTo)
@@ -69,6 +75,7 @@ pub fn named_method(rules : List(Rule), name : String) : Option(DictMethod) =
       r :: _ => Some(r.method)
       [] => None
 
+-- | The function type of a method specialized to its receiver.
 pub fn method_type(m : DictMethod, t : CoreType) =
   match m of
     EqualTo => TFunction([], [t, t], TBool, [])
@@ -76,6 +83,7 @@ pub fn method_type(m : DictMethod, t : CoreType) =
     Custom(_, _, n, result) => TFunction([], replicate(n, t), result, [])
     Render => TFunction([], [t], TString, [])
 
+-- | Allocate a local parameter for one dictionary obligation.
 pub fn evidence_param(n : Need) : (Need, Local) ! {Fresh} =
   let Need(m, t) = n
   (n, local("method", TThunk(method_type(m, t))))
@@ -90,9 +98,11 @@ fn flag(b : Bool) = comp(TBool, Return(BoolVal(b)))
 
 fn text(s : String) = comp(TString, Return(TextVal(s)))
 
+-- | Sequence and concatenate two string computations.
 pub fn join_parts(a : Comp, b : Comp) : Comp ! {Fresh, Refusal} =
   operands([a, b], \(vs) -> comp(TString, BuiltinCall(JoinText, vs)))
 
+-- | Render a sequence of parts with separators and delimiters.
 pub fn delimited(
   start : String,
   bits : List(Comp),
@@ -150,6 +160,7 @@ fn primitive_method(
       comp(TString, Switch(v, [(Split(xs), delimited("(", bits, ")"))]))
     (Need(_, t), _) => reject("unsupported instance {show(t)}")
 
+-- | Call a method using the evidence in scope.
 pub fn invoke(
   env : EvidenceScope,
   n : Need,
@@ -214,6 +225,7 @@ fn dictionary(
       let Return(v) = suspend([], xs, body).node else reject("expected closure")
       v
 
+-- | Build the evidence arguments required at a call site.
 pub fn dictionaries(
   env : EvidenceScope,
   sub : List((Int, CoreType)),
@@ -221,6 +233,7 @@ pub fn dictionaries(
 ) : List(Value) ! {Fresh, Refusal} =
   map(\(n) -> dictionary(env, sub, n), needs)
 
+-- | Lower a comparison through the chosen instance.
 pub fn comparison(
   env : EvidenceScope,
   op : IntOp,

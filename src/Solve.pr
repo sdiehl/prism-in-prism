@@ -887,7 +887,7 @@ pub fn generalize_with(
 pub fn generalize_member(ty : VTy) : Scheme ! {Solve(Sol), Fresh} =
   fst(generalize_with_nodes(ty, []))
 
--- Quantify only roots visible in the signature. Reify uses while those
+-- | Quantify only roots visible in the signature. Reify uses while those
 -- same rigid variables are installed, before restoring the recursive group.
 pub fn generalize_with_nodes(
   ty : VTy,

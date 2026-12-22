@@ -10,11 +10,12 @@ fn lower_expr(e : Sp(Expr)) : Sp(Expr) =
       Sp { node = ECall(callee, [value]), span = e.span, synth = true }
     _ => tree
 
+-- | Expand surface syntax before checking a declaration.
 pub fn desugar_decl(d : Decl) : Decl =
   let lowered = lower_helpers(d)
   { lowered | body = lower_expr(lowered.body) }
 
--- Lower trailing helpers in lexical order. The helper values keep their
+-- | Lower trailing helpers in lexical order. The helper values keep their
 -- original positions so the use comparison can distinguish repeated names.
 pub fn lower_helpers(d : Decl) : Decl =
   match d.wheres of

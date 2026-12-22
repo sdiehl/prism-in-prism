@@ -5,8 +5,9 @@ import Control.Solve (Solve)
 import Data.List (..)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (..)
+import Infer.Environment (want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono, local_put, ctor_get, InferScope, with_bindings)
 
+-- | Check a pattern and collect the bindings introduced by it.
 pub fn infer_pat(
   sp : Sp(Pat),
   expected : VTy,
@@ -54,7 +55,7 @@ fn infer_pats(
       infer_pats(prest, trest, with_bindings(scope, infer_pat(pat, ty, scope)))
     _ => tc_fail(Mismatch("pattern arity", "constructor arity"))
 
--- Instantiate a record once so the projection shares its receiver's
+-- | Instantiate a record once so the projection shares its receiver's
 -- arguments, including any row variables inside the selected field.
 pub fn field_type(
   receiver : VTy,
@@ -86,6 +87,7 @@ pub fn field_type(
     (_, _ :: rest) => field_type(receiver, field, rest)
     _ => tc_fail(Mismatch(want_record_constructor, show_vty(receiver)))
 
+-- | Separate constructor arguments from the constructed type.
 pub fn split_ctor(ty : VTy) : (List(VTy), VTy) ! {Solve(Sol), TcFail} =
   match ty of
     VThunk(CFun(params, CRet(result, row))) =>

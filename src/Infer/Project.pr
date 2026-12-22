@@ -2,7 +2,7 @@
 
 import Coverage (..)
 import Elaborate.Effects (operations_of, cell_operations, failure_operation)
-import Elaborate (elaborate_module, ClassImports)
+import Elaborate (elaborate_module, ModuleInput)
 import Refusal (Refusal, reject, attempt)
 import Desugar (desugar_decl)
 import Resolve (ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types, missing_signature_names)
@@ -13,18 +13,20 @@ import Data.Set (set_from_list, set_size, set_member)
 import Data.Graph (graph_from_edges, graph_reachable)
 import Data.Foldable (length, all, any, elem)
 import Data.List (..)
+import Data.Result (map_result)
 import Data.String (str_join)
 import Syntax.Ast (..)
 import Primitives (primitive_names)
 import Solve (..)
-import Infer.Environment (..)
-import Infer.Annotation (..)
-import Infer.Eligibility (..)
-import Infer.Instance (..)
-import Infer.Expression (..)
-import Infer.Declaration (..)
-import Infer.Module (..)
+import Infer.Environment (CtorInfo, EnvEntry, BScope, lookup_scheme, scope_items, string_member, global_pair, indexed_globals)
+import Infer.Annotation (annotation_scope, item_decls, item_data, row_kind_data_names, FieldScope, ctor_infos, ctor_env, op_env)
+import Infer.Eligibility (variable_names, refusal)
+import Infer.Instance (Inferred, publish, project)
+import Infer.Expression (generated_call, state_lambda)
+import Infer.Declaration (components, infer_group_nodes, SourceDecl, support_solutions, publish_solution)
+import Infer.Module (Export, nominal_names, public_value, import_spellings, imports_of, imported_scope, exported_ctors, exported_operations, method_exports, module_instances, imported_instance, instance_items, instance_issues, with_instances, infer_modules, library_pass, diagnostic, failure_status, MethodScope, check_methods, scheme_line, library_audit, ModuleContext, prepare_module, source_item, import_errors, canonical_import, class_methods, primitive_env, with_failure, Implementation, method_bodies)
 
+-- | Check the entry module against its dependencies and prelude.
 pub fn infer_program(
   items : List(Item),
   deps : Sources,
@@ -55,14 +57,13 @@ pub fn infer_program(
   let ds = item_decls(prelude)
   let seeds = support_solutions(ds, wired, initial_scope)
   let seeded = foldl(publish_solution, initial_scope, seeds)
-  let first = infer_modules(deps.library, wired, seeded, [], [])
+  let first = infer_modules(deps.library, wired, seeded)
   let (implicit, layouts) = imported_scope(prelude, first)
   let ctors = append(wired, layouts)
   let pending = filter(\(p) -> lookup_scheme(fst(p).name, seeded) == None, ds)
   let retry = support_solutions(pending, ctors, append(implicit, seeded))
   let base = foldl(publish_solution, seeded, retry)
-  let (exports, library) =
-    library_pass(deps.library, wired, base, [], [], Some([]), mode)
+  let (exports, library) = library_pass(deps.library, wired, base, Some(mode))
   let entry = ModuleSource { path = deps.entry, items = items }
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
@@ -80,8 +81,14 @@ pub fn infer_program(
       exports = append(headers, exports),
       entry = deps.entry
     }
+  let prelude_scope = MethodScope {
+    env = append(implicit, base),
+    ctors = ctors,
+    globals = None,
+    dependencies = deps.library
+  }
   match (attempt(
-        \() -> solve_project(project, mode, prelude, append(implicit, base), ctors),
+        \() -> solve_project(project, mode, prelude, prelude_scope.env, ctors),
       )) of
     Err(msg) => Err(msg)
     Ok((plans, run)) =>
@@ -89,25 +96,17 @@ pub fn infer_program(
           \(p) -> check_methods(p.source.items, { p.methods | env = append(run.solved, p.methods.env) }),
           plans,
         )
-      let prelude_scope = MethodScope {
-        env = append(implicit, base),
-        ctors = ctors,
-        globals = None,
-        dependencies = deps.library
-      }
       let errors =
         concat_map(\(i) -> import_errors(i, deps.library, exports, []), prelude)
       let core = library_audit(
           mode,
           ModuleSource { path = "<prelude>", items = prelude },
-          ds,
-          append(seeds, retry),
-          ctors,
+          (ds, append(seeds, retry)),
           append(
               errors,
               instance_issues(prelude, wired, prelude_scope.env, deps.library),
             ),
-          check_methods(prelude, prelude_scope),
+          prelude_scope,
         )
       let support = Cons(core, library)
       let failures = append(
@@ -122,22 +121,29 @@ pub fn infer_program(
       elif not(is_nil(failures)) then
         Err(str_join("\n", failures))
       elif mode == CoreCoverage || mode == EmitCore then
-        match (attempt(
-              \() -> emit_project(deps.entry, mode, wired, plans, length(files), run, prelude, prelude_scope),
-            )) of
-          Err(msg) => Err(msg)
-          Ok(text) => Ok(Report { text = text, complete = true })
-      elif mode == ShowSchemes then
-        let lines =
-          append(concat_map(\(m) -> m.schemes, support), reverse(run.lines))
-        Ok(Report { text = str_join("\n", lines), complete = true })
+        emit_report(project, mode, (plans, run), prelude, prelude_scope)
       else
-        Ok(
-            Report {
-              text = str_join("\n", reverse(run.lines)),
-              complete = true
-            },
-          )
+        Ok(render_lines(mode, support, run))
+
+fn emit_report(
+  project : Project,
+  mode : ReportMode,
+  solved : (List(FilePlan), Run),
+  prelude : List(Item),
+  scope : MethodScope
+) : Result(Report, String) ! {Fresh} =
+  let output =
+    attempt(\() -> emit_project(project, mode, solved, prelude, scope))
+  map_result(\(text) -> Report { text = text, complete = true }, output)
+
+fn render_lines(mode : ReportMode, support : List(Audit), run : Run) =
+  let lines = reverse(run.lines)
+  let output =
+    if mode == ShowSchemes then
+      append(concat_map(\(m) -> m.schemes, support), lines)
+    else
+      lines
+  Report { text = str_join("\n", output), complete = true }
 
 -- Primitive dictionaries are built directly in Core. These instances
 -- instead use the implementation and helper functions from the prelude.
@@ -176,35 +182,23 @@ fn method_helpers(
     Ok(done) => zip(inputs, map(snd, done))
 
 fn emit_project(
-  entry : String,
+  project : Project,
   mode : ReportMode,
-  wired : List(CtorInfo),
-  plans : List(FilePlan),
-  count : Int,
-  run : Run,
+  solved : (List(FilePlan), Run),
   prelude : List(Item),
   prelude_scope : MethodScope
 ) : String ! {Fresh, Refusal} =
-  let (sources, library) = split_at(count, plans)
+  let (plans, run) = solved
+  let (sources, library) = split_at(length(project.files), plans)
   let standard = method_bodies(filter(standard_method, prelude), prelude_scope)
   let imported = concat_map(
       \(p) -> map(\(m) -> qualify_method(p.source.path, m), methods_for(p, run.solved)),
       library,
     )
-  let support = ClassImports {
-    helpers = method_helpers(standard, prelude, prelude_scope),
-    methods = append(map(\(m) -> qualify_method("$prelude", m), standard), imported),
-    declarations = append(
-        map(\(i) -> ("", i), prelude),
-        concat_map(
-            \(p) -> map(\(i) -> (p.source.path, i), p.source.items),
-            library,
-          ),
-      )
-  }
+  let helpers = method_helpers(standard, prelude, prelude_scope)
   let methods = concat_map(\(p) -> methods_for(p, run.solved), sources)
   let ops = concat_map(
-      \(p) -> concat_map(\(i) -> operations_of(if p.source.path == entry then "" else "{p.source.path}.", p.methods.env, i), p.source.items),
+      \(p) -> concat_map(\(i) -> operations_of(if p.source.path == project.entry then "" else "{p.source.path}.", p.methods.env, i), p.source.items),
       plans,
     )
   let world = Cons(
@@ -231,18 +225,27 @@ fn emit_project(
       concrete,
       filter(\(p) -> not(set_member(fst(p), replaced)), run.checked),
     )
-  elaborate_module(
-      append(operations, cells),
-      mode == CoreCoverage,
-      append(wired, concat_map(\(p) -> p.local, library)),
-      concat_map(\(p) -> p.source.items, sources),
-      concat_map(inputs_of, sources),
-      append(concat_map(inputs_of, library), run.extra),
-      checked,
-      concat_map(\(p) -> p.local, sources),
-      methods,
-      support,
-    )
+  let input =
+    ModuleInput {
+      ops = append(operations, cells),
+      wired = append(project.wired, concat_map(\(p) -> p.local, library)),
+      items = concat_map(\(p) -> p.source.items, sources),
+      inputs = concat_map(inputs_of, sources),
+      library = append(concat_map(inputs_of, library), run.extra),
+      checked = checked,
+      owned = concat_map(\(p) -> p.local, sources),
+      implementations = methods,
+      helpers = helpers,
+      methods = append(map(\(m) -> qualify_method("$prelude", m), standard), imported),
+      declarations = append(
+          map(\(i) -> ("", i), prelude),
+          concat_map(
+              \(p) -> map(\(i) -> (p.source.path, i), p.source.items),
+              library,
+            ),
+        )
+    }
+  elaborate_module(input, mode == CoreCoverage)
 
 fn audit_errors(report : Audit) : List(String) =
   let errors = append(report.issues, concat_map(body_error, report.findings))
@@ -743,10 +746,17 @@ fn resolve_file(
     )
   let scope = module_scope(own, opened, globals)
   let env = indexed_globals(context.scope)
-  let members = map(
-      \(p) -> (fst(p), resolve_member(p, scope, env, context.ctors, rows, m.path == project.entry, duplicate, known)),
-      decls,
-    )
+  let bindings =
+    MemberScope {
+      scope = scope,
+      env = env,
+      ctors = context.ctors,
+      rows = rows,
+      entry = m.path == project.entry,
+      duplicate = duplicate,
+      known = known
+    }
+  let members = map(\(p) -> (fst(p), resolve_member(p, bindings)), decls)
   FilePlan {
     local = if m.path == project.entry
       then context.local
@@ -790,16 +800,27 @@ fn file_issues(
       []
   append(types, append(unsupported, duplicates))
 
+type MemberScope = MemberScope {
+  scope: Names,
+  env: List(EnvEntry),
+  ctors: List(CtorInfo),
+  rows: List(String),
+  entry: Bool,
+  duplicate: Bool,
+  known: List(String)
+}
+
 fn resolve_member(
   p : (Decl, Bool),
-  scope : Names,
-  env : List(EnvEntry),
-  ctors : List(CtorInfo),
-  rows : List(String),
-  entry : Bool,
-  duplicate : Bool,
-  known : List(String)
+  bindings : MemberScope
 ) : Result(SourceDecl, Verdict) ! {Fresh} =
+  let scope = bindings.scope
+  let env = bindings.env
+  let ctors = bindings.ctors
+  let rows = bindings.rows
+  let entry = bindings.entry
+  let duplicate = bindings.duplicate
+  let known = bindings.known
   let d = fst(p)
   let missing = missing_signature_names(d, known)
   if not(is_nil(missing)) then

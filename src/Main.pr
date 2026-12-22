@@ -33,7 +33,8 @@ fn check_source(
     )
   let deps = or_reject(read_sources(file, lib, items, base))
   if mode == ParseOnly then
-    let total = 2 + length(deps.modules) + length(deps.library)
+    let entry_and_prelude = 2
+    let total = entry_and_prelude + length(deps.modules) + length(deps.library)
     Report { text = "{total} modules", complete = true }
   else
     or_reject(infer_sources(items, deps, base, mode))

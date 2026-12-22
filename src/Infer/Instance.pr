@@ -11,9 +11,10 @@ import Data.Name (Binder, name_id)
 import Data.String (str_join)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (..)
-import Infer.Annotation (..)
+import Infer.Environment (want_t1_binding, want_instance, Global, Bound, Mutable, EnvEntry, BValue, BPending, BGlobals, BOperation, BInstance, string_member, Goal)
+import Infer.Annotation (tyname_get, ty_of, binder_index)
 
+-- | Facts recorded while checking an expression.
 pub type Evidence
   = Used(Use)
   | Applied(String)
@@ -23,8 +24,10 @@ pub type Evidence
   | DefaultInt(VTy)
   | DefaultNeg(VTy)
 
+-- | Record a value use for later elaboration.
 pub fn tell_use(u : Use) : Unit ! {Writer(Evidence)} = tell(Used(u))
 
+-- | Extract use sites from an evidence item.
 pub fn evidence_use(ev : Evidence) : List(Use) =
   match ev of
     Used(u) => [u]
@@ -35,6 +38,7 @@ pub fn evidence_use(ev : Evidence) : List(Use) =
     ) | DefaultNeg(_) | CellOps(_) | NodeType(_, _) | LetScheme(_, _) =>
       []
 
+-- | Extract the instance rule applied at a use site.
 pub fn evidence_rule(ev : Evidence) : List(String) =
   match ev of
     Applied(rule) => [rule]
@@ -45,6 +49,7 @@ pub fn evidence_rule(ev : Evidence) : List(String) =
     ) | DefaultNeg(_) | CellOps(_) | NodeType(_, _) | LetScheme(_, _) =>
       []
 
+-- | Default an unresolved integer literal to Int.
 pub fn default_int(ev : Evidence) : Unit ! {Solve(Sol), TcFail} =
   match ev of
     DefaultInt(t) | DefaultNeg(t) =>
@@ -57,6 +62,7 @@ pub fn default_int(ev : Evidence) : Unit ! {Solve(Sol), TcFail} =
         _ => ()
     _ => ()
 
+-- | The type of a value at one occurrence.
 pub type Use = Use {
   at: Int,
   name: String,
@@ -64,10 +70,13 @@ pub type Use = Use {
   goals: List(Goal)
 }
 
+-- | Evidence for a solved class constraint.
 pub type Proof = Proof { at: Int, target: String, dictionaries: List(String) }
 
+-- | The binding and operation names of a scoped mutable cell.
 pub type CellInfo = CellInfo { owner: String, read: String, write: String }
 
+-- | The inferred scheme and evidence retained for elaboration.
 pub type Inferred = Inferred {
   cells: List(CellInfo),
   nodes: List((Sp(Expr), VTy)),
@@ -80,10 +89,11 @@ pub type Inferred = Inferred {
   proofs: List(Proof)
 }
 
+-- | Turn a constraint into a class goal.
 pub fn goal_of(c : Constraint, names : List((String, VTy))) : Goal ! {Fresh} =
   Goal { cls = c.cls, arg = ty_of(c.ty, names) }
 
--- Declaration variables are numbered by first use in the written types.
+-- | Declaration variables are numbered by first use in the written types.
 -- Keep parameter order for dispatch even though the comparison sorts the set.
 pub fn constraint_key(goal : Goal, vars : List(Binder(TyVarSpace))) : String =
   match goal.arg of
@@ -93,6 +103,7 @@ pub fn constraint_key(goal : Goal, vars : List(Binder(TyVarSpace))) : String =
         None => tc_fail(Mismatch("bound constraint variable", goal.cls))
     _ => tc_fail(Mismatch("variable constraint", goal.cls))
 
+-- | Bind an inferred global scheme and its class predicates.
 pub fn publish(
   name : String,
   info : Inferred,
@@ -100,6 +111,7 @@ pub fn publish(
 ) : List(EnvEntry) =
   Cons(BValue(name, info.scheme, Global(name), info.predicates), env)
 
+-- | Instantiate a scheme at a particular occurrence.
 pub fn open_use(
   name : String,
   at : Int,
@@ -195,6 +207,7 @@ fn match_args(
         Some(next) => match_args(xt, yt, next)
     _ => None
 
+-- | Collect prospective instances for a class goal.
 pub fn candidates(
   items : List(Item),
   goal : Goal
@@ -228,6 +241,7 @@ fn parents(items : List(Item), key : String) : List(String) =
         parents(rest, key)
     _ :: rest => parents(rest, key)
 
+-- | Obtain superclass evidence from a subclass dictionary.
 pub fn project(
   items : List(Item),
   from : String,
@@ -298,6 +312,7 @@ fn select_instance(
 
 let instance_depth_limit = 32
 
+-- | Resolve a class goal and its prerequisites.
 pub fn solve_goal(
   items : List(Item),
   assumptions : List(Goal),
@@ -364,7 +379,7 @@ fn settled(goals : List(Goal)) : List(Goal) ! {Solve(Sol)} =
     [] => []
     g :: rest => Cons({ g | arg = zonk_v(g.arg) }, settled(rest))
 
--- Handlers and pipelines can be inferred in a different order from their
+-- | Handlers and pipelines can be inferred in a different order from their
 -- spelling. Number locals by first source use in either checker.
 pub fn insert_use(u : Use, uses : List(Use)) : List(Use) =
   match uses of
@@ -375,6 +390,7 @@ pub fn insert_use(u : Use, uses : List(Use)) : List(Use) =
       else
         Cons(v, insert_use(u, rest))
 
+-- | Construct evidence for the requested class constraints.
 pub fn prove(
   uses : List(Use),
   assumptions : List(Goal),

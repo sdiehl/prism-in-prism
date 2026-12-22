@@ -3,7 +3,7 @@
 import Core (..)
 import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
-import Data.Foldable (length, any)
+import Data.Foldable (length)
 import Data.List (map, split_at)
 import Json (Json, JInt, JStr, JBool, JArr, JObj, encode)
 import Syntax.Source (Span)
@@ -341,6 +341,7 @@ fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
     )
   tell(JInt(0))
 
+-- | Encode one function as a flat prefix stream.
 pub fn function_tokens(f : CoreFn) : Result(List(Json), CoreError) =
   match verify_function(f) of
     Err(problem) => Err(problem)
@@ -359,6 +360,7 @@ fn declarations(data : List(DataDef), ops : List(Operation)) =
   vector(write_data, data)
   vector(write_operation, ops)
 
+-- | Check the linked functions and encode a complete module as JSON.
 pub fn document(
   ops : List(Operation),
   data : List(DataDef),

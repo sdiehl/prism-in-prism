@@ -11,8 +11,10 @@ import Syntax.Walk (expr_children, expr_rebuild)
 import Parser (parse_source_items)
 import Path (path, parent, path_str, stem)
 
+-- | A parsed dependency and its module identity.
 pub type ModuleSource = ModuleSource { path: String, items: List(Item) }
 
+-- | Project and library dependencies of an entry file.
 pub type Sources = Sources {
   entry: String,
   library: List(ModuleSource),
@@ -27,25 +29,34 @@ fn import_path(i : Item) : List(List(String)) =
     IImport { path = parts, .. } => [parts]
     _ => []
 
+type Roots = Roots { project: String, library: String }
+
+fn loaded(key : String, modules : List(ModuleSource)) =
+  match modules of
+    [] => false
+    m :: rest =>
+      if m.path == key then
+        true
+      else
+        loaded(key, rest)
+
 fn load(
   parts : List(String),
-  root : String,
-  lib : String,
+  roots : Roots,
   stack : List(String),
   done : Sources,
   standard : Bool
 ) : Sources ! {FileSystem, Refusal} =
   let key = str_join(".", parts)
-  if (elem(key, stack)
-      || elem(key, map(\(m) -> m.path, append(done.library, done.modules)))) then
+  if (elem(key, stack) || loaded(key, done.library) || loaded(key, done.modules)) then
     done
   else
     let rel = str_join("/", parts)
-    let local = "{root}/{rel}.pr"
+    let local = "{roots.project}/{rel}.pr"
     let builtin = standard || not(file_exists(local))
     let file =
       if builtin then
-        "{lib}/std/{rel}.pr"
+        "{roots.library}/std/{rel}.pr"
       else
         local
     if not(file_exists(file)) then
@@ -55,7 +66,7 @@ fn load(
         Err(msg) => reject("{file}: {msg}")
         Ok(items) =>
           let deps = foldl(
-              \(acc, child) -> load(child, root, lib, Cons(key, stack), acc, builtin),
+              \(acc, child) -> load(child, roots, Cons(key, stack), acc, builtin),
               done,
               imports(items),
             )
@@ -65,6 +76,7 @@ fn load(
           else
             { deps | modules = Cons(m, deps.modules) }
 
+-- | Load the transitive imports of a parsed entry file.
 pub fn read_sources(
   file : String,
   lib : String,
@@ -92,13 +104,14 @@ fn load_roots(
   items : List(Item),
   empty : Sources
 ) : Sources ! {FileSystem, Refusal} =
+  let roots = Roots { project = root, library = lib }
   let base = foldl(
-      \(acc, child) -> load(child, root, lib, [], acc, true),
+      \(acc, child) -> load(child, roots, [], acc, true),
       empty,
       imports(implicit),
     )
   let deps = foldl(
-      \(acc, child) -> load(child, root, lib, [empty.entry], acc, false),
+      \(acc, child) -> load(child, roots, [empty.entry], acc, false),
       base,
       imports(items),
     )
@@ -127,6 +140,7 @@ fn optional_refs(t : Option(Ty)) : List(String) =
     None => []
     Some(ty) => type_refs(ty)
 
+-- | Find unresolved names in written signatures.
 pub fn missing_signature_names(d : Decl, known : List(String)) : List(String) =
   filter(\(n) -> not(elem(n, known)), signature_names(d))
 
@@ -164,11 +178,13 @@ fn ctor_refs(c : Ctor) : List(String) =
     CPositional(ts) => concat_map(type_refs, ts)
     CRecord(fs) => concat_map(\(f) -> type_refs(f.ty), fs)
 
+-- | Collect references to types outside the visible namespace.
 pub fn unknown_types(items : List(Item), known : List(String)) : List(String) =
   filter(\(n) -> not(elem(n, known)), concat_map(item_refs, items))
 
 type Local = Term
 
+-- | Names visible to a declaration before local binders are introduced.
 pub type Names = Names {
   own: Map(String, String),
   opened: Map(String, Option(String)),
@@ -188,6 +204,7 @@ fn add_opened(
       map_insert(name, None, index)
     _ => index
 
+-- | Assemble the global names visible in a module.
 pub fn module_scope(
   own : List((String, String)),
   opened : List((String, String)),
@@ -407,6 +424,7 @@ fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
         expr_rebuild(e, map(\(x) -> resolve_expr(x, s), expr_children(e))).node
   { e | node = node }
 
+-- | Resolve a declaration with fresh identities for its lexical binders.
 pub fn resolve_one(
   pair : (Decl, Bool),
   globals : Names

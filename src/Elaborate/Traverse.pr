@@ -4,7 +4,7 @@ import Control.Fresh (Fresh, fresh)
 import Core (..)
 import Data.Foldable (any, elem, length)
 import Data.List (..)
-import Elaborate.Build (..)
+import Elaborate.Build (comp, operands)
 import Refusal (Refusal, reject)
 import Syntax.Source (Span)
 
@@ -17,6 +17,7 @@ type Shape = Shape {
   variants: List(Variant)
 }
 
+-- | The recursive fields and method used by a derived visitor.
 pub type Traversal = Traversal {
   target: CoreType,
   name: String,
@@ -67,7 +68,7 @@ fn discover(
   seen : List(Shape)
 ) : List(Shape) ! {Refusal} =
   match pending of
-    [] => reverse(seen)
+    [] => seen
     t :: rest =>
       if t == target || any(\(s) -> s.ty == t, seen) then
         discover(data, owner, target, rest, seen)
@@ -88,6 +89,7 @@ fn reaching(shapes : List(Shape), known : List(CoreType)) : List(CoreType) =
   else
     reaching(rest, append(map(\(s) -> s.ty, live), known))
 
+-- | Plan the traversal of immediate recursive children.
 pub fn traversal(
   d : DataDef,
   data : List(DataDef),
@@ -99,7 +101,7 @@ pub fn traversal(
     fields = concat_map(\(v) -> v.fields, d.variants),
     variants = d.variants
   }
-  let shapes = discover(data, d.name, target, root.fields, [])
+  let shapes = reverse(discover(data, d.name, target, root.fields, []))
   let live = reaching(shapes, [target])
   let carriers = filter(\(s) -> elem(s.ty, live), shapes)
   let name = "$derive.Traverse.{d.name}"
@@ -117,6 +119,7 @@ pub fn traversal(
 fn active(plan : Traversal) =
   not(is_nil(plan.workers)) || elem(plan.target, plan.root.fields)
 
+-- | Invoke a visitor at a recursive field.
 pub fn visit_call(
   plans : List(Traversal),
   node : Comp,
@@ -215,5 +218,6 @@ fn worker(
       plan.span,
     )
 
+-- | Generate the worker functions for a derived traversal.
 pub fn traversal_functions(plan : Traversal) : List((CoreFn, Span)) ! {Fresh, Refusal} =
   map(\(p) -> worker(plan, p), Cons((plan.root, plan.name), plan.workers))

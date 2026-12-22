@@ -17,13 +17,13 @@ import Syntax.Source (Span)
 import Syntax.TcInput (TcInputDoc)
 import Solve (..)
 import Json (Json, JArr, JObj, JStr, decode)
-import Infer.Environment (..)
-import Infer.Annotation (..)
-import Infer.Eligibility (..)
-import Infer.Instance (..)
-import Infer.Expression (..)
-import Infer.Declaration (..)
-import Infer.Module (..)
+import Infer.Environment (want_t1_binding, CtorInfo, EnvEntry, BScope, BCells, BPending, BTypes, lookup_scheme, string_member, indexed_globals)
+import Infer.Annotation (annotation_scope, item_decls, item_data, row_kind_data_names, FieldScope, ctor_infos, ctor_env, op_env, operation_table)
+import Infer.Eligibility (unsupported_tc_error, refusal)
+import Infer.Instance (Proof, Inferred, publish)
+import Infer.Expression (generated_call, state_lambda)
+import Infer.Declaration (scheme_contract, infer_decl, wire_scheme, components, check_components, support_solutions, publish_solution)
+import Infer.Module (imported_names, imported_scope, module_names, module_instances, instance_items, prelude_values, infer_modules, class_methods, primitive_env, with_failure)
 
 -- The argument slots the Rust CLI fills with each exported artifact.
 let arg_tc_input : Int = 0
@@ -374,7 +374,7 @@ fn build_workbench(
           class_methods(prelude, ctor_env(wired, op_env(prelude, [], initial))),
         ),
     )
-  let first = infer_modules(modules, wired, base, [], [])
+  let first = infer_modules(modules, wired, base)
   let (implicit, _) = imported_scope(prelude, first)
   let missing = filter(
       \(pair) -> lookup_scheme(fst(pair).name, base) == None,
@@ -390,7 +390,7 @@ fn build_workbench(
     if is_nil(extra) then
       first
     else
-      infer_modules(modules, wired, append(extra, base), [], [])
+      infer_modules(modules, wired, append(extra, base))
   let (values, opened) = imported_scope(items, exports)
   let outer = append(declared, append(values, append(implicit, base)))
   let derived =
@@ -466,6 +466,7 @@ fn artifact(index : Int) =
   else
     arg(index)
 
+-- | Check the supplied artifact against the independent frontend.
 pub fn run_artifacts() =
   let count =
     if arg(arg_tc_input) == artifact_files then

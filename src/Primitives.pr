@@ -8,7 +8,7 @@ import Syntax.Cursor (cursor_of, cursor_at_end)
 import Syntax.Parse.Type (parse_type)
 import Syntax.Parse.Support (PTook, depth_budget)
 
--- Array and the qualified arena cell occur in signatures but have no
+-- | Array and the qualified arena cell occur in signatures but have no
 -- standalone entry in the public type index.
 pub fn primitive_names() : List(String) =
   [
@@ -35,7 +35,7 @@ pub fn primitive_names() : List(String) =
       "Unit",
     ]
 
--- fail is installed as an operation by Infer.with_failure. The internal
+-- | fail is installed as an operation by Infer.with_failure. The internal
 -- interpolation helper __display is callable but absent from the index.
 pub fn primitive_signatures() : List((String, String)) =
   concat_map(\(xs) -> xs, [
@@ -281,7 +281,7 @@ fn vectors() : List((String, String)) =
       ("simd_ixor4", "(I32x4, I32x4) -> I32x4"),
     ]
 
--- Read the compiler's declared primitive interfaces with the Prism parser.
+-- | Read the compiler's declared primitive interfaces with the Prism parser.
 -- No inferred bindings or checked expression types enter this environment.
 pub fn primitive_types(entries : List((String, String))) : Result(List((String, Ty)), String) =
   attempt(\() -> map(parse_signature, entries))

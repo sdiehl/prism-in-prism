@@ -11,6 +11,7 @@ fn value_calls(v : Value) : List(String) =
     WordVal(_) | UnitVal | IntVal(_) | TextVal(_) | BoolVal(_) | Var(_, _, _) =>
       []
 
+-- | Collect static call targets for linking.
 pub fn direct_calls(c : Comp) : List(String) =
   match c.node of
     Return(v) | Force(v) | PrintInt(v) | PrintText(v) => value_calls(v)

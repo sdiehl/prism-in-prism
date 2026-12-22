@@ -13,11 +13,11 @@ import Data.String (starts_with)
 import Syntax.Ast (..)
 import Solve (..)
 import Json (Json, JInt, JNull, JArr, JObj, JStr, encode)
-import Infer.Environment (..)
-import Infer.Annotation (..)
-import Infer.Eligibility (..)
-import Infer.Instance (..)
-import Infer.Expression (..)
+import Infer.Environment (CtorInfo, Global, EnvEntry, BValue, BGiven, BClosed, scope_items, Inputs, InferScope, string_member, int_member, Goal, indexed_globals, type_scope)
+import Infer.Annotation (AnnotationNames, rowname_get, nominal_name, annot_ty_of, declared_row_of, annotation_names, used_binders, written_row_residuals)
+import Infer.Eligibility (param_ty_list, variable_names, without_params, can_check)
+import Infer.Instance (Evidence, NodeType, CellOps, LetScheme, evidence_use, evidence_rule, default_int, Inferred, goal_of, constraint_key, publish, insert_use, prove)
+import Infer.Expression (remove_layer, in_context, infer_annot_params)
 
 -- Named universals must survive solving as distinct, unconstrained tails.
 -- Inference holes may share or close, and never consume a rigid identity.
@@ -40,6 +40,7 @@ fn check_rigid_rows(
               check_rigid_rows(rest, Cons(id, seen))
           _ => tc_fail(RowMismatch(name, show_row(solved)))
 
+-- | Infer a declaration in its surrounding environment.
 pub fn infer_decl(
   decl : Decl,
   constant : Bool,
@@ -81,6 +82,7 @@ fn seed_decl(
   let assumptions = map(\(c) -> goal_of(c, annotation.tys), decl.constraints)
   annotated_seed(decl, constant, annotation, assumptions)
 
+-- | Prepare a declaration for checking against its written signature.
 pub fn annotated_seed(
   decl : Decl,
   constant : Bool,
@@ -124,6 +126,7 @@ fn seed_binding(seed : Seed) : EnvEntry =
     Scheme { tyvars = variables, rowvars = [], body = seed.signature }
   BValue(d.name, visible, Global(d.name), seed.goals)
 
+-- | Check a seeded declaration and collect its evidence.
 pub fn check_seed(
   seed : Seed,
   env : List(EnvEntry),
@@ -131,6 +134,7 @@ pub fn check_seed(
 ) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
   check_body(seed, env, ctors, false)
 
+-- | Check the body against the result and effects of its seed.
 pub fn check_body(
   seed : Seed,
   env : List(EnvEntry),
@@ -169,6 +173,7 @@ fn typed_node(e : Evidence) : List((Sp(Expr), VTy)) =
     NodeType(sp, t) => [(sp, t)]
     _ => []
 
+-- | Solve the remaining obligations and generalize the declaration.
 pub fn finish_decl(
   seed : Seed,
   evidence : List(Evidence),
@@ -176,6 +181,7 @@ pub fn finish_decl(
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   finish_body(seed, evidence, env, false)
 
+-- | Finalize inference, optionally retaining expression evidence.
 pub fn finish_body(
   seed : Seed,
   evidence : List(Evidence),
@@ -278,7 +284,7 @@ fn check_forwarded_tail(
       else
         check_forwarded_tail(actual, rest, promised)
 
--- Preserve every binder, including a latent tail omitted by the printer.
+-- | Preserve every binder, including a latent tail omitted by the printer.
 pub fn wire_scheme(s : Scheme) : String =
   encode(JArr([
       JArr(map(\(b) -> JInt(name_id(bound_name(b))), s.tyvars)),
@@ -327,6 +333,7 @@ fn wire_row(row : Solve.Row) : List(Json) =
     map(\(l) -> JArr([JStr(l.name), JArr(map(wire_type, l.args))]), row.labels)
   [JArr(labels), tail]
 
+-- | Version of the structural scheme encoding.
 pub fn scheme_contract() : String = "prism-scheme-structural-v6"
 
 fn edges_of(
@@ -346,6 +353,7 @@ fn index_decl(
   let existing = unwrap_or([], map_lookup(name, index))
   map_insert(name, Cons(entry, existing), index)
 
+-- | Group declarations by mutual dependency.
 pub fn components(ds : List((Decl, Bool))) : List(List((Decl, Bool))) =
   let index = foldl(index_decl, map_empty, reverse(ds))
   let edges = concat_map(\(p) -> edges_of(fst(p), index), ds)
@@ -375,9 +383,11 @@ fn infer_component(
         ),
     )
 
+-- | Infer mutually recursive declarations together.
 pub fn infer_group(inputs : List(SourceDecl)) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
   infer_group_nodes(inputs, false)
 
+-- | Infer a recursive group with optional per-expression evidence.
 pub fn infer_group_nodes(
   inputs : List(SourceDecl),
   record : Bool
@@ -402,6 +412,7 @@ fn finish_input(
 ) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
   (seed.decl.name, finish_body(seed, evidence, env, record))
 
+-- | Check declaration groups in dependency order.
 pub fn check_components(
   groups : List(List((Decl, Bool))),
   env : List(EnvEntry),
@@ -421,6 +432,7 @@ pub fn check_components(
           let entries = map(\(p) -> (fst(p), Ok(snd(p))), done)
           append(entries, check_components(rest, next, ctors, rows))
 
+-- | A declaration paired with the scope in which to check it.
 pub type SourceDecl = SourceDecl {
   decl: Decl,
   constant: Bool,
@@ -429,6 +441,7 @@ pub type SourceDecl = SourceDecl {
   display: Option(String)
 }
 
+-- | Infer supporting declarations needed to seed the prelude.
 pub fn support_solutions(
   decls : List((Decl, Bool)),
   ctors : List(CtorInfo),
@@ -436,6 +449,7 @@ pub fn support_solutions(
 ) : List((String, Result(Inferred, TcError))) ! {Fresh} =
   check_components(components(decls), indexed_globals(base), ctors, [])
 
+-- | Extend the environment with a successfully inferred scheme.
 pub fn publish_solution(
   env : List(EnvEntry),
   p : (String, Result(Inferred, TcError))

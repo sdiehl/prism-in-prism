@@ -5,13 +5,16 @@ import Control.Fresh (Fresh)
 import Data.List (..)
 import Data.Foldable (length, elem)
 
+-- | Namespace for lexical Core binders.
 pub type LocalSpace = LocalTag
 
+-- | An effect label or an open row variable.
 pub type CoreEffect
   = NamedEffect(String, List(CoreType))
   | OpenTail(Int)
   deriving (Eq, Show)
 
+-- | Types carried by values, parameters and computation results.
 pub type CoreType
   = TUnit
   | TInt
@@ -25,6 +28,7 @@ pub type CoreType
   | TFunction(List(Int), List(CoreType), CoreType, List(CoreEffect))
   deriving (Eq, Show)
 
+-- | Constructor tag and field order within a nominal type.
 pub type Variant = Variant {
   symbol: String,
   name: String,
@@ -35,15 +39,18 @@ pub type Variant = Variant {
   fields: List(CoreType)
 }
 
+-- | A type declaration with its parameters and constructors in tag order.
 pub type DataDef = DataDef {
   name: String,
   params: List(Int),
   variants: List(Variant)
 }
 
+-- | Substitute type arguments while leaving row parameters open.
 pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
   specialize_type(env, [], t)
 
+-- | Instantiate type and effect parameters together.
 pub fn specialize_type(
   env : List((Int, CoreType)),
   rows : List((Int, List(CoreEffect))),
@@ -73,15 +80,19 @@ fn replacement(n : Int, env : List((Int, CoreType))) : CoreType =
       else
         replacement(n, rest)
 
+-- | Instantiate constructor fields in their storage order.
 pub fn field_types(v : Variant, args : List(CoreType)) : List(CoreType) =
   let env = zip(v.params, args)
   map(\(field) -> replace_types(env, field), v.fields)
 
+-- | A fresh binder paired with the type of its value.
 pub type Local = Local { binder: Binder(LocalSpace), ty: CoreType }
 
+-- | Allocate a distinct local even when the display name is reused.
 pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
   Local { binder = fresh_binder(hint), ty = ty }
 
+-- | An operand that requires no computation before use.
 pub type Value
   = UnitVal
   | IntVal(Int)
@@ -95,10 +106,13 @@ pub type Value
   | Thunk(Comp)
   | Packed(Variant, List(CoreType), List(Value))
 
+-- | Reference a local by its lexical identity.
 pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
 
+-- | A computation paired with its result type.
 pub type Comp = Comp { result: CoreType, node: CompNode }
 
+-- | Integer arithmetic and comparisons supported by Core.
 pub type IntOp
   = IntAdd
   | IntSub
@@ -112,11 +126,13 @@ pub type IntOp
   | IntGe
   | IntGt
 
+-- | Comparisons return Bool and arithmetic returns Int.
 pub fn op_result(op : IntOp) : CoreType =
   match op of
     IntEq | IntLt | IntNe | IntLe | IntGe | IntGt => TBool
     IntAdd | IntSub | IntMul | IntDiv | IntRem => TInt
 
+-- | Primitives with a calling convention known to the backend.
 pub type BuiltinOp
   = JoinText
   | TextSize
@@ -173,6 +189,7 @@ pub type BuiltinOp
   | RtRand
   deriving (Eq)
 
+-- | Operand and result types for a primitive.
 pub fn builtin_signature(op : BuiltinOp) =
   match op of
     JoinText => ([TString, TString], TString)
@@ -228,6 +245,7 @@ pub fn builtin_signature(op : BuiltinOp) =
     RtReadLine => ([], TString)
     RtRand => ([], TInt)
 
+-- | Backend name, type arguments and calling flags for a builtin.
 pub fn builtin_info(op : BuiltinOp) =
   match op of
     RtByteAt => ("ByteAt", [], false, false)
@@ -273,12 +291,14 @@ pub fn builtin_info(op : BuiltinOp) =
     RtRand => ("Rand", [], true, true)
     _ => ("", [], false, false)
 
+-- | A case alternative with its pattern bindings.
 pub type Branch
   = Otherwise
   | Whole(Local)
   | Split(List(Local))
   | Unpack(Variant, List(CoreType), List(Option(Local)))
 
+-- | The signature of an effect operation.
 pub type Operation = Operation {
   name: String,
   local_name: String,
@@ -290,8 +310,10 @@ pub type Operation = Operation {
   grade: Option(String)
 }
 
+-- | A use of an operation at particular type arguments.
 pub type Request = Request { op: Operation, types: List(CoreType) }
 
+-- | The implementation of a handler clause.
 pub type ClauseBody = ClauseBody {
   request: Request,
   params: List(Local),
@@ -308,6 +330,7 @@ fn row_value(id : Int, rows : List((Int, List(CoreEffect)))) =
       else
         row_value(id, rest)
 
+-- | Apply row arguments to an effect signature.
 pub fn substitute_row(
   sub : List((Int, CoreType)),
   rows : List((Int, List(CoreEffect))),
@@ -320,12 +343,15 @@ pub fn substitute_row(
         ),
     )
 
+-- | The effect performed by an instantiated request.
 pub fn request_label(r : Request) =
   NamedEffect(r.op.owner, take(r.op.arity, r.types))
 
+-- | Parameter types at the request site.
 pub fn request_args(r : Request) =
   map(\(t) -> replace_types(zip(r.op.variables, r.types), t), r.op.inputs)
 
+-- | The type returned to the caller of an operation.
 pub fn request_result(r : Request) =
   replace_types(zip(r.op.variables, r.types), r.op.answer)
 
@@ -356,16 +382,20 @@ fn insert_label(l : CoreEffect, xs : List(CoreEffect)) : List(CoreEffect) =
       else
         Cons(x, insert_label(l, rest))
 
+-- | Put effect labels in canonical order.
 pub fn ordered_row(xs : List(CoreEffect)) = foldr(insert_label, [], xs)
 
+-- | Combine the effects of two computations.
 pub fn merge_rows(a : List(CoreEffect), b : List(CoreEffect)) : List(CoreEffect) =
   match a of
     [] => b
     x :: xs => insert_label(x, merge_rows(xs, remove_label(x, b)))
 
+-- | Remove the labels discharged by a handler.
 pub fn residual(row : List(CoreEffect), handled : List(CoreEffect)) =
   foldl(\(xs, l) -> remove_label(l, xs), row, handled)
 
+-- | Collect effects visible outside a computation.
 pub fn effects_of(c : Comp) : List(CoreEffect) =
   match c.node of
     Perform(r, _) => [request_label(r)]
@@ -387,6 +417,7 @@ pub fn effects_of(c : Comp) : List(CoreEffect) =
     PrintInt(_) | PrintText(_) | Newline => [NamedEffect("IO", [])]
     _ => []
 
+-- | The computation underlying a typed Core expression.
 pub type CompNode
   = Return(Value)
   | Perform(Request, List(Value))
@@ -404,6 +435,7 @@ pub type CompNode
   | BuiltinCall(BuiltinOp, List(Value))
   | Newline
 
+-- | A function with its binders, signature and checked body.
 pub type CoreFn = CoreFn {
   rows: List(Int),
   name: String,
@@ -412,6 +444,7 @@ pub type CoreFn = CoreFn {
   body: Comp
 }
 
+-- | A violation of the Core typing rules.
 pub type CoreError
   = Unbound(Name(LocalSpace))
   | ReusedBinder(Name(LocalSpace))
@@ -699,6 +732,7 @@ fn find_function(fs : List(CoreFn), name : String) : CoreFn ! {InvalidCore} =
 -- | Recheck every nested result annotation, including suspended bodies.
 pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f], f)
 
+-- | Check a function body against its parameters and sibling signatures.
 pub fn verify_in(fs : List(CoreFn), f : CoreFn) : Result(CoreType, CoreError) =
   let scope = Scope { rows = f.rows, locals = [], functions = fs }
   handle check_comp(parameters(scope, f.params), f.body) with

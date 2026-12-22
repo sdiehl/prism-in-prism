@@ -2,14 +2,16 @@
 import Core (..)
 import Control.Fresh (Fresh)
 import Data.List (..)
-import Refusal (Refusal, reject)
+import Refusal (Refusal)
 
+-- | Attach a result type to a Core node.
 pub fn comp(ty : CoreType, node : CompNode) = Comp { result = ty, node = node }
 
+-- | Name the first result for use in the remaining computation.
 pub fn bind_result(first : Comp, x : Local, rest : Comp) =
   comp(rest.result, Bind(first, x, rest))
 
--- Evaluate operands once in source order, then pass values to the node.
+-- | Evaluate operands once in source order, then pass values to the node.
 pub fn operands(
   args : List(Comp),
   finish : (List(Value)) -> Comp ! {Refusal}
@@ -22,12 +24,13 @@ pub fn operands(
       zip(args, slots),
     )
 
+-- | Delay a computation behind a thunk.
 pub fn suspend(ids : List(Int), params : List(Local), body : Comp) : Comp =
   let fn_ty =
     TFunction(ids, map(\(x) -> x.ty, params), body.result, effects_of(body))
   comp(TThunk(fn_ty), Return(Thunk(comp(fn_ty, Lam(ids, params, body)))))
 
--- Both closures capture the same lexical cells. Instantiate one recursive
+-- | Both closures capture the same lexical cells. Instantiate one recursive
 -- worker at the union of their effects, keeping the condition inside it.
 pub let while_name = "$while"
 
@@ -35,6 +38,7 @@ fn loop_thunk(body : Comp, row : List(CoreEffect)) =
   let f = TFunction([], [], body.result, row)
   Thunk(comp(f, Lam([], [], body)))
 
+-- | Call the loop worker with the condition and body closures.
 pub fn while_call(test : Comp, body : Comp) =
   let row = merge_rows(effects_of(test), effects_of(body))
   comp(
@@ -48,6 +52,7 @@ pub fn while_call(test : Comp, body : Comp) =
         ),
     )
 
+-- | Build the recursive function shared by loop sites.
 pub fn while_worker() : CoreFn ! {Fresh} =
   let row = [OpenTail(0)]
   let condition = TFunction([], [], TBool, row)
