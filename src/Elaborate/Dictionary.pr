@@ -6,7 +6,7 @@ import Data.List (..)
 import Elaborate.Build (..)
 import Elaborate.Types (core_type, instantiation)
 import Infer.Environment (Goal)
-import Refusal (Refusal, reject)
+import Refusal (Refusal, reject, attempt)
 
 pub type DictMethod
   = EqualTo
@@ -90,8 +90,29 @@ fn flag(b : Bool) = comp(TBool, Return(BoolVal(b)))
 
 fn text(s : String) = comp(TString, Return(TextVal(s)))
 
-fn primitive_method(n : Need, vs : List(Value)) : Comp ! {Fresh, Refusal} =
+pub fn join_parts(a : Comp, b : Comp) : Comp ! {Fresh, Refusal} =
+  operands([a, b], \(vs) -> comp(TString, BuiltinCall(JoinText, vs)))
+
+pub fn delimited(
+  start : String,
+  bits : List(Comp),
+  stop : String
+) : Comp ! {Fresh, Refusal} =
+  match bits of
+    [] => text(concat(start, stop))
+    first :: more =>
+      let inside =
+        foldl(\(a, b) -> join_parts(a, join_parts(text(", "), b)), first, more)
+      join_parts(text(start), join_parts(inside, text(stop)))
+
+fn primitive_method(
+  env : EvidenceScope,
+  n : Need,
+  vs : List(Value)
+) : Comp ! {Fresh, Refusal} =
   match (n, vs) of
+    (Need(EqualTo, TData(name, [])), [x, y]) if name == "Char" =>
+      comp(TBool, IntPrim(IntEq, AsInt(x), AsInt(y)))
     (Need(EqualTo, TInt), [x, y]) => comp(TBool, IntPrim(IntEq, x, y))
     (Need(EqualTo, TBool), [x, y]) =>
       comp(
@@ -102,7 +123,7 @@ fn primitive_method(n : Need, vs : List(Value)) : Comp ! {Fresh, Refusal} =
               comp(TBool, IfThenElse(y, flag(false), flag(true))),
             ),
         )
-    (Need(EqualTo, TString), _) => comp(TBool, TextPrim(SameText, vs))
+    (Need(EqualTo, TString), _) => comp(TBool, BuiltinCall(SameText, vs))
     (Need(CompareTo, TInt), [x, y]) =>
       choose(
           comp(TBool, IntPrim(IntLt, x, y)),
@@ -118,11 +139,16 @@ fn primitive_method(n : Need, vs : List(Value)) : Comp ! {Fresh, Refusal} =
               comp(TInt, IfThenElse(y, number(-1), number(0))),
             ),
         )
-    (Need(CompareTo, TString), _) => comp(TInt, TextPrim(CompareText, vs))
-    (Need(Render, TInt), _) => comp(TString, TextPrim(RenderInt, vs))
+    (Need(CompareTo, TString), _) => comp(TInt, BuiltinCall(CompareText, vs))
+    (Need(Render, TInt), _) => comp(TString, BuiltinCall(RenderInt, vs))
     (Need(Render, TBool), [b]) =>
       comp(TString, IfThenElse(b, text("true"), text("false")))
-    _ => reject("unsupported instance")
+    (Need(Render, TTuple(ts)), [v]) =>
+      let xs = map(\(t) -> local("field", t), ts)
+      let bits =
+        map(\(x) -> invoke(env, Need(Render, x.ty), [use_local(x)]), xs)
+      comp(TString, Switch(v, [(Split(xs), delimited("(", bits, ")"))]))
+    (Need(_, t), _) => reject("unsupported instance {show(t)}")
 
 pub fn invoke(
   env : EvidenceScope,
@@ -138,12 +164,10 @@ pub fn invoke(
       comp(result, App(comp(f, Force(use_local(x))), vs))
     [] =>
       let Need(m, t) = n
-      let candidates =
-        filter(\(r) -> r.method == m && same_head(r.receiver, t), env.rules)
+      let candidates = matching(env.rules, m, t)
       match candidates of
-        [] => primitive_method(n, vs)
-        [r] =>
-          let ts = instantiation(r.vars, r.receiver, t)
+        [] => primitive_method(env, n, vs)
+        [(r, ts)] =>
           let args = dictionaries(env, zip(r.vars, ts), r.needs)
           let TFunction(_, _, result, []) = method_type(m, t)
           else
@@ -151,9 +175,24 @@ pub fn invoke(
           comp(result, Direct(r.name, ts, [], append(args, vs), []))
         _ => reject("ambiguous method")
 
+fn matching(
+  rs : List(Rule),
+  m : DictMethod,
+  t : CoreType
+) : List((Rule, List(CoreType))) =
+  let r :: rest = rs else []
+  let tail = matching(rest, m, t)
+  if r.method == m && same_head(r.receiver, t) then
+    match attempt(\() -> instantiation(r.vars, r.receiver, t)) of
+      Ok(ts) => Cons((r, ts), tail)
+      Err(_) => tail
+  else
+    tail
+
 fn same_head(a : CoreType, b : CoreType) =
   match (a, b) of
     (TData(x, _), TData(y, _)) => x == y
+    (TTuple(_), TTuple(_)) | (TParam(_), _) => true
     _ => a == b
 
 fn dictionary(

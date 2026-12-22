@@ -4,7 +4,7 @@ import Data.Graph (graph_from_edges, graph_reachable)
 import Data.Set (set_member, set_from_list)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
-import Data.Foldable (length, elem)
+import Data.Foldable (length, elem, all)
 import Infer.Annotation (unique_strings)
 import Infer.Environment (CtorInfo)
 import Infer.Instance (Inferred)
@@ -46,8 +46,59 @@ pub fn checked_term(info : Inferred, rows : List(Int)) : Term ! {Refusal} =
     else
       map(\(p) -> (fst(p), apply_v(sub, snd(p))), info.nodes)
   match foldl(assemble, [], nodes) of
-    [term] => term
+    [term] => specialize_terms(info.lets, term)
     _ => reject("unsupported Core evidence")
+
+-- Non-lambda lets are evaluated once. Recover the concrete use of any
+-- locally generalized payload (for example a phantom namespace).
+fn occurrences(key : String, e : Term) : List(VTy) =
+  match e.expr.node of
+    EVar(n) if key == n => [e.ty]
+    _ => concat_map(\(c) -> occurrences(key, c), e.children)
+
+fn collect_pair(s : Subst, p : (VTy, VTy), ids : List(Int)) : Subst =
+  match p of
+    (VVar(v), actual) if elem(name_id(v), ids) => subst_ty(s, v, actual)
+    (VCon(_, xs), VCon(_, ys)) | (VTuple(xs), VTuple(ys)) =>
+      foldl(\(acc, q) -> collect_pair(acc, q, ids), s, zip(xs, ys))
+    _ => s
+
+fn apply_term(s : Subst, t : Term) : Term =
+  { t
+  | ty = apply_v(s, t.ty)
+  , children = map(\(child) -> apply_term(s, child), t.children)
+  }
+
+fn specialize_terms(lets : List((String, Scheme)), t : Term) : Term =
+  let children = map(\(child) -> specialize_terms(lets, child), t.children)
+  match (t.expr.node, children) of
+    (ELet(key, _, _), [rhs, body]) =>
+      match rhs.expr.node of
+        ELam(_, _) => { t | children = children }
+        _ => { t | children = [specialize_let(key, lets, rhs, body), body] }
+    _ => { t | children = children }
+
+fn specialize_let(
+  key : String,
+  lets : List((String, Scheme)),
+  rhs : Term,
+  body : Term
+) =
+  match filter(\(p) -> fst(p) == key, lets) of
+    [(_, scheme)] if not(is_nil(scheme.tyvars)) =>
+      let uses = occurrences(key, body)
+      let base = foldl(
+          \(s, b) -> subst_ty(s, bound_name(b), VUnit),
+          subst_empty,
+          scheme.tyvars,
+        )
+      let s = foldl(
+          \(s, t) -> collect_pair(s, (rhs.ty, t), variables(scheme)),
+          base,
+          uses,
+        )
+      apply_term(s, rhs)
+    _ => rhs
 
 pub fn variables(s : Scheme) : List(Int) =
   map(\(b) -> name_id(bound_name(b)), s.tyvars)
@@ -68,6 +119,9 @@ pub fn core_type(t : VTy) : CoreType ! {Refusal} =
     VTuple(xs) => TTuple(map(core_type, xs))
     VUnit => TUnit
     VBool => TBool
+    -- Any remaining unsolved local payload has no caller-visible
+    -- constraint. Choose a closed witness for the private instantiation.
+    VMeta(_) => TUnit
     VVar(key) => TParam(name_id(key))
     VCon(name, args) => TData(name, map(core_type, args))
     VThunk(CFun(args, CRet(ret, row))) =>
@@ -144,13 +198,30 @@ fn row_bindings(pair : (CoreType, CoreType)) : List((Int, List(CoreEffect))) =
 pub fn value_rows(types : List(CoreType)) =
   concat_map(\(t) -> map(fst, row_bindings((t, t))), types)
 
+fn accepts(pair : (CoreType, CoreType)) =
+  match pair of
+    (TThunk(TFunction([], xs, x, a)), TThunk(TFunction([], ys, y, b))) =>
+      xs == ys && x == y && is_nil(residual(b, a))
+    _ => fst(pair) == snd(pair)
+
+fn fits(want : CoreType, got : CoreType) =
+  match (want, got) of
+    (TThunk(TFunction([], xs, x, [])), TThunk(TFunction([], ys, y, []))) =>
+      length(xs) == length(ys) && x == y && all(accepts, zip(xs, ys))
+    _ => want == got
+
 pub fn call_arguments(
   ids : List(Int),
   rows : List(Int),
   declared : CoreType,
-  actual : CoreType
+  actual : CoreType,
+  latent : List(CoreEffect),
+  observed : List(CoreEffect)
 ) : (List(CoreType), List(List(CoreEffect))) ! {Refusal} =
-  let bindings = bindings_of((declared, actual))
+  let bindings = append(
+      bindings_of((declared, actual)),
+      concat_map(bindings_of, label_pairs(latent, observed)),
+    )
   let types = map(\(id) -> type_arg(id, bindings), ids)
   let sub = zip(ids, types)
   let available = row_bindings((replace_types(sub, declared), actual))
@@ -158,7 +229,7 @@ pub fn call_arguments(
       \(id) -> match filter(\(p) -> fst(p) == id, available) of { (_, r) :: _ => r, [] => [] },
       rows,
     )
-  if (not(specialize_type(sub, zip(rows, effects), declared) == actual)) then
+  if (not(fits(specialize_type(sub, zip(rows, effects), declared), actual))) then
     reject("inconsistent function instantiation")
   (types, effects)
 
@@ -187,6 +258,18 @@ pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
     variants = zip_with(variant, cs, range(0, length(cs)))
   }
 
+-- Larger integers are built through parse_int, which returns Option(Int).
+pub let max_immediate : Int = 4611686018427387903
+
+fn node_layouts(node : (Sp(Expr), VTy)) =
+  let used = names(snd(node))
+  match fst(node).node of
+    EInt(text, SufNone) =>
+      match parse_int(text) of
+        Some(n) if n > max_immediate => Cons("Option", used)
+        _ => used
+    _ => used
+
 fn names(t : VTy) : List(String) =
   match t of
     VTuple(xs) => concat_map(names, xs)
@@ -208,7 +291,7 @@ pub fn layouts(
   -- another imported type. Recursive declarations form cycles here.
   let root = "$layouts"
   let used = concat_map(
-      \(i) -> append(names(i.scheme.body), concat_map(\(p) -> names(snd(p)), i.nodes)),
+      \(i) -> append(names(i.scheme.body), concat_map(node_layouts, i.nodes)),
       infos,
     )
   let starts = map(\(n) -> (root, n), unique_strings(append(declared, used)))

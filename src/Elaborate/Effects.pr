@@ -35,6 +35,18 @@ fn declaration(
     grade = op.grade
   }
 
+pub fn failure_operation() =
+  Operation {
+    name = "fail",
+    local_name = "fail",
+    owner = "Fail",
+    variables = [0],
+    arity = 0,
+    inputs = [],
+    answer = TParam(0),
+    grade = Some("never")
+  }
+
 pub fn operations_of(
   prefix : String,
   env : List(EnvEntry),
@@ -92,10 +104,22 @@ fn lookup_op(ops : List(Operation), name : String) : Operation ! {Refusal} =
 pub fn perform_call(
   op : Operation,
   inputs : List(Comp),
-  ty : CoreType
+  ty : CoreType,
+  signature : CoreType
 ) : Comp ! {Fresh, Refusal} =
-  let declared = TTuple(Cons(op.answer, op.inputs))
-  let actual = TTuple(Cons(ty, map(\(c) -> c.result, inputs)))
+  let TThunk(TFunction(_, _, _, row)) = signature
+  else
+    reject("expected operation")
+  let NamedEffect(_, ts) :: _ = filter(\(l) -> owns(l, op), row)
+  else
+    reject("missing operation effect {op.name}")
+  let declared = TTuple(
+      append(
+          take(length(ts), map(TParam, op.variables)),
+          Cons(op.answer, op.inputs),
+        ),
+    )
+  let actual = TTuple(append(ts, Cons(ty, map(\(c) -> c.result, inputs))))
   let r =
     Request { op = op, types = instantiation(op.variables, declared, actual) }
   operands(inputs, \(vs) -> comp(ty, Perform(r, vs)))
@@ -162,7 +186,7 @@ fn clause_plan(
 -- The return clause of a state handler can produce a pure closure even
 -- when resuming it from the other clauses performs effects. Keep the
 -- common signature on the lambda through subsequent beta reduction.
-fn widen_answer(want : CoreType, c : Comp) : Comp =
+pub fn widen_answer(want : CoreType, c : Comp) : Comp =
   match (want, c.node) of
     (TThunk(f), Return(Thunk(lam))) =>
       match lam.node of
@@ -211,6 +235,7 @@ fn handled_labels(
   labels
 
 pub fn install(
+  cell : Bool,
   ops : List(Operation),
   action : Comp,
   expected : CoreType,
@@ -231,8 +256,15 @@ pub fn install(
       [] => comp(action.result, Return(use_local(x)))
       [(name, t)] => lower_term([(name, x)], t)
       _ => reject("duplicate return clause")
-  let ret = widen_answer(expected, raw_ret)
-  let ty = expected
+  let rest = residual(effects_of(action), handled_labels(ops, plans))
+  -- Applying a private state transformer resumes the computation under
+  -- the surrounding handlers, including any enclosing cells.
+  let ty =
+    match expected of
+      TThunk(TFunction(ids, params, answer, latent)) if cell =>
+        TThunk(TFunction(ids, params, answer, merge_rows(latent, rest)))
+      _ => expected
+  let ret = widen_answer(ty, raw_ret)
   let cleanup =
     match (concat_map(
           \(p) -> match fst(p) of { HFinally(_) => [snd(p)], _ => [] },
@@ -241,7 +273,6 @@ pub fn install(
       [] => None
       [t] => Some(lower_term([], t))
       _ => reject("duplicate cleanup clause")
-  let rest = residual(effects_of(action), handled_labels(ops, plans))
   let outside = merge_rows(
       effects_of(ret),
       match cleanup of { None => [], Some(c) => effects_of(c) },

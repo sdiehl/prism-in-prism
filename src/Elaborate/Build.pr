@@ -26,3 +26,51 @@ pub fn suspend(ids : List(Int), params : List(Local), body : Comp) : Comp =
   let fn_ty =
     TFunction(ids, map(\(x) -> x.ty, params), body.result, effects_of(body))
   comp(TThunk(fn_ty), Return(Thunk(comp(fn_ty, Lam(ids, params, body)))))
+
+-- Both closures capture the same lexical cells. Instantiate one recursive
+-- worker at the union of their effects, keeping the condition inside it.
+pub let while_name = "$while"
+
+fn loop_thunk(body : Comp, row : List(CoreEffect)) =
+  let f = TFunction([], [], body.result, row)
+  Thunk(comp(f, Lam([], [], body)))
+
+pub fn while_call(test : Comp, body : Comp) =
+  let row = merge_rows(effects_of(test), effects_of(body))
+  comp(
+      TUnit,
+      Direct(
+          while_name,
+          [],
+          [row],
+          [loop_thunk(test, row), loop_thunk(body, row)],
+          row,
+        ),
+    )
+
+pub fn while_worker() : CoreFn ! {Fresh} =
+  let row = [OpenTail(0)]
+  let condition = TFunction([], [], TBool, row)
+  let action = TFunction([], [], TUnit, row)
+  let test = local("test", TThunk(condition))
+  let body = local("body", TThunk(action))
+  let flag = local("again", TBool)
+  let done = local("done", TUnit)
+  let check = comp(TBool, App(comp(condition, Force(use_local(test))), []))
+  let run = comp(TUnit, App(comp(action, Force(use_local(body))), []))
+  let recur = comp(
+      TUnit,
+      Direct(while_name, [], [row], [use_local(test), use_local(body)], row),
+    )
+  let branch = IfThenElse(
+      use_local(flag),
+      bind_result(run, done, recur),
+      comp(TUnit, Return(UnitVal)),
+    )
+  CoreFn {
+    name = while_name,
+    rows = [0],
+    variables = [],
+    params = [test, body],
+    body = bind_result(check, flag, comp(TUnit, branch))
+  }

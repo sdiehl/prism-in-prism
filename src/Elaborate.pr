@@ -2,15 +2,17 @@
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh)
 import Core (..)
+import Elaborate.Calls (direct_calls)
+import Data.Set (set_member, set_from_list)
 import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
 import Data.Name (bound_name, name_id)
 import CoreWire (document)
 import Data.List (..)
 import Data.Foldable (length, all, any, elem)
-import Infer.Environment (CtorInfo, EnvEntry)
+import Infer.Environment (CtorInfo, EnvEntry, BValue, Global)
 import Infer.Module (Implementation)
 import Infer.Declaration (SourceDecl)
-import Elaborate.Effects (perform_call, install, visible_ops, matches_op)
+import Elaborate.Effects (perform_call, install, visible_ops, matches_op, widen_answer)
 import Elaborate.Derive (..)
 import Elaborate.Dictionary (..)
 import Elaborate.Build (..)
@@ -23,9 +25,6 @@ import Infer.Annotation (unique_strings)
 import Solve (..)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-
--- Larger integers require the boxed literal construction path.
-let max_immediate : Int = 4611686018427387903
 
 type Header = Header {
   scope: List(EnvEntry),
@@ -43,6 +42,7 @@ type Header = Header {
 }
 
 type Context = Context {
+  scope: List(EnvEntry),
   visitors: List(Traversal),
   ops: List(Operation),
   evidence: EvidenceScope,
@@ -66,7 +66,12 @@ fn header(
   else
     reject("missing checked body {name}")
   let scheme = info.scheme
-  let VThunk(CFun(args, CRet(result, row))) = scheme.body
+  let signature =
+    if input.constant then
+      VThunk(CFun([], CRet(scheme.body, row_closed([]))))
+    else
+      scheme.body
+  let VThunk(CFun(args, CRet(result, row))) = signature
   else
     reject("unsupported function {name}")
   if not(length(args) == length(d.params)) then
@@ -98,14 +103,30 @@ fn header(
     decl = d
   }
 
-fn function_in(fs : List(Header), key : String) : Header ! {Refusal} =
-  match fs of
+fn imported_key(scope : List(EnvEntry), key : String) : String ! {Refusal} =
+  match scope of
     [] => reject("unsupported Core call to {key}")
+    BValue(n, _, Global(symbol), _) :: _ if n == key => symbol
+    _ :: rest => imported_key(rest, key)
+
+fn function_in(ctx : Context, key : String) : Header ! {Refusal} =
+  match function_named(ctx.functions, key) of
+    Some(h) => h
+    None =>
+      let name = imported_key(ctx.scope, key)
+      let Some(h) = function_named(ctx.functions, name)
+      else
+        reject("unsupported Core call to {name}")
+      h
+
+fn function_named(fs : List(Header), key : String) : Option(Header) =
+  match fs of
+    [] => None
     f :: rest =>
       if f.key == key then
-        f
+        Some(f)
       else
-        function_in(rest, key)
+        function_named(rest, key)
 
 fn local_in(xs : List((String, Local)), key : String) : Option(Local) =
   match xs of
@@ -157,7 +178,8 @@ fn direct_type(t : VTy) : CoreType ! {Refusal} =
 
 fn call_types(
   h : Header,
-  use_ty : CoreType
+  use_ty : CoreType,
+  observed : List(CoreEffect)
 ) : (List(CoreType), List(List(CoreEffect))) ! {Refusal} =
   if h.name == "main" then
     reject("cannot call Core main")
@@ -166,6 +188,8 @@ fn call_types(
       h.rows,
       TThunk(TFunction([], h.params, h.result, [])),
       use_ty,
+      h.row,
+      observed,
     )
 
 fn construct(
@@ -224,9 +248,14 @@ fn reference_value(
       match variant_named(ctx.data, ty, key) of
         Some(v) => construct(v, ty, [])
         None =>
-          let TThunk(TFunction([], args, ret, _)) = ty
+          let TThunk(TFunction([], args, ret, observed)) = ty
           else
-            reject("not a function {key}")
+            let h = function_in(ctx, key)
+            let (types, rows) =
+              call_types(h, TThunk(TFunction([], [], ty, [])), [])
+            let ds =
+              dictionaries(ctx.evidence, zip(h.variables, types), h.needs)
+            comp(ty, Direct(h.name, types, rows, ds, []))
           let params = map(\(t) -> local("arg", t), args)
           let values = map(use_local, params)
           let body =
@@ -235,9 +264,9 @@ fn reference_value(
               (None, [x]) if key == "fst" || key == "snd" =>
                 pair_projection(key, comp(x.ty, Return(use_local(x))), ret)
               _ =>
-                let h = function_in(ctx.functions, key)
+                let h = function_in(ctx, key)
                 let (types, rows) =
-                  call_types(h, TThunk(TFunction([], args, ret, [])))
+                  call_types(h, TThunk(TFunction([], args, ret, [])), observed)
                 let env = zip(h.variables, types)
                 let ds = dictionaries(ctx.evidence, env, h.needs)
                 comp(
@@ -299,7 +328,12 @@ fn computed(
   let rest = operands(inputs, \(vs) -> comp(answer, App(invoke, vs)))
   bind_result(first, x, rest)
 
-fn text_op(key : String) =
+fn array_op(ty : CoreType, f : (CoreType) -> BuiltinOp) =
+  match ty of
+    TData(n, [t]) if n == "Array" => Some(f(t))
+    _ => None
+
+fn builtin_op(key : String, inputs : List(Comp), ty : CoreType) =
   if key == "str_eq" then
     Some(SameText)
   elif key == "str_cmp" then
@@ -310,8 +344,104 @@ fn text_op(key : String) =
     Some(JoinText)
   elif key == "str_len" then
     Some(TextSize)
+  elif key == "char_at" then
+    Some(CodepointAt)
+  elif key == "substring" then
+    Some(SliceText)
   elif key == "byte_len" then
     Some(ByteSize)
+  elif key == "byte_at" then
+    Some(RtByteAt)
+  elif key == "blake3" then
+    Some(RtBlake3)
+  elif key == "parse_int" then
+    Some(RtParseInt)
+  elif key == "parse_float" then
+    Some(RtParseFloat)
+  elif key == "show_char" then
+    Some(RtShowChar)
+  elif key == "show_float" then
+    Some(RtShowFloat)
+  elif key == "prim_str_slice" then
+    Some(RtStrSlice)
+  elif key == "prim_file_exists" then
+    Some(RtFileExists)
+  elif key == "prim_read_file" then
+    Some(RtReadFile)
+  elif key == "prim_read_bytes" then
+    Some(RtReadBytesFile)
+  elif key == "prim_args_count" then
+    Some(RtArgsCount)
+  elif key == "prim_arg" then
+    Some(RtArg)
+  elif key == "prim_getenv" then
+    Some(RtGetenv)
+  elif key == "prim_entropy" then
+    Some(RtEntropy)
+  elif key == "eprint" then
+    Some(RtEprint)
+  elif key == "exit" then
+    Some(RtExit(ty))
+  elif key == "buf_empty" then
+    Some(RtBufEmpty)
+  elif key == "buf_len" then
+    Some(RtBufLen)
+  elif key == "buf_push" then
+    Some(RtBufPush)
+  elif key == "buf_append_str" then
+    Some(RtBufAppendStr)
+  elif key == "buf_of_string" then
+    Some(RtBufOfString)
+  elif key == "buf_cat" then
+    Some(RtBufCat)
+  elif key == "buf_utf8_valid" then
+    Some(RtBufUtf8Valid)
+  elif key == "string_of_buf" then
+    Some(RtStringOfBuf)
+  elif key == "buf_get" then
+    Some(RtBufGet)
+  elif key == "buf_slice" then
+    Some(RtBufSlice)
+  elif key == "buf_new" then
+    Some(RtBufNew)
+  elif key == "buf_set" then
+    Some(RtBufSet)
+  elif key == "to_u64" then
+    Some(RtToU64)
+  elif key == "int_of_u64" then
+    Some(RtIntOfU64)
+  elif key == "u64_xor" then
+    Some(RtU64Xor)
+  elif key == "array_new" then
+    array_op(ty, RtArrayNew)
+  elif key == "array_empty" then
+    array_op(ty, RtArrayEmpty)
+  elif key == "array_len" then
+    match inputs of
+      x :: _ => array_op(x.result, RtArrayLen)
+      _ => None
+  elif key == "array_get" then
+    match inputs of
+      x :: _ => array_op(x.result, RtArrayGet)
+      _ => None
+  elif key == "array_set" then
+    match inputs of
+      x :: _ => array_op(x.result, RtArraySet)
+      _ => None
+  elif key == "array_push" then
+    match inputs of
+      x :: _ => array_op(x.result, RtArrayPush)
+      _ => None
+  elif key == "array_pop" then
+    match inputs of
+      x :: _ => array_op(x.result, RtArrayPop)
+      _ => None
+  elif key == "prim_read_int" then
+    Some(RtReadInt)
+  elif key == "prim_read_line" then
+    Some(RtReadLine)
+  elif key == "prim_rand" then
+    Some(RtRand)
   else
     None
 
@@ -394,7 +524,7 @@ fn call(
       let [op] = filter(\(op) -> matches_op(op, key), ctx.ops)
       else
         reject("ambiguous operation")
-      perform_call(op, inputs, ty)
+      perform_call(op, inputs, ty, core_type(head.ty))
     (EVar(key), [node, visitor]) if key == "traverse_children" =>
       visit_call(ctx.visitors, node, visitor)
     (EMarker(marker), [first]) if marker == "interp" =>
@@ -405,7 +535,23 @@ fn call(
         bind_result(first, x, invoke(ctx.evidence, Need(Render, first.result), [
             use_local(x),
           ]))
-    (EVar(key), [first]) if key == "println" => print_line(first)
+    (EVar(key), [first]) if key == "chr" || key == "ord" =>
+      let x = local("scalar", first.result)
+      bind_result(
+          first,
+          x,
+          comp(
+              ty,
+              Return(
+                  if key == "chr" then AsChar(use_local(x)) else AsInt(use_local(x)),
+                ),
+            ),
+        )
+    (EVar(key), [first]) if key == "println" || key == "prim_println" =>
+      print_line(first)
+    (EVar(key), [first]) if key == "prim_print" =>
+      let x = local("output", TString)
+      bind_result(first, x, comp(TUnit, PrintText(use_local(x))))
     (EVar(key), [first]) if key == "fst" || key == "snd" =>
       pair_projection(key, first, ty)
     (EVar(key), [first]) if key == "not" =>
@@ -434,9 +580,9 @@ fn call(
           body,
           zip(inputs, xs),
         )
-    (EVar(key), _) if not(text_op(key) == None) =>
-      let Some(op) = text_op(key) else reject("unknown builtin")
-      operands(inputs, \(vs) -> comp(ty, TextPrim(op, vs)))
+    (EVar(key), _) if not(builtin_op(key, inputs, ty) == None) =>
+      let Some(op) = builtin_op(key, inputs, ty) else reject("unknown builtin")
+      operands(inputs, \(vs) -> comp(ty, BuiltinCall(op, vs)))
     (EVar(key), _) =>
       match local_in(ctx.locals, key) of
         Some(_) => computed(ctx, head, inputs)
@@ -444,16 +590,25 @@ fn call(
           match variant_named(ctx.data, ty, key) of
             Some(v) => operands(inputs, \(vs) -> construct(v, ty, vs))
             None =>
-              let target = function_in(ctx.functions, key)
+              let target = function_in(ctx, key)
               let actual =
                 TThunk(TFunction([], map(\(arg) -> arg.result, inputs), ty, []))
-              let (types, rows) = call_types(target, actual)
+              let VThunk(CFun(_, CRet(_, latent))) = head.ty
+              else
+                reject("invalid direct call")
+              let (types, rows) = call_types(target, actual, effect_row(latent))
               let ds = dictionaries(
                   ctx.evidence,
                   zip(target.variables, types),
                   target.needs,
                 )
-              operands(inputs) fn(vs)
+              -- A callback's declared row selects the calling convention
+              -- even when this particular lambda performs fewer effects.
+              let params = map(
+                  \(t) -> specialize_type(zip(target.variables, types), zip(target.rows, rows), t),
+                  target.params,
+                )
+              operands(zip_with(widen_answer, params, inputs)) fn(vs)
                 comp(
                     ty,
                     Direct(
@@ -474,11 +629,29 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
   let ty = core_type(e.ty)
   let at = e.expr.span.lo
   match (e.expr.node, e.children) of
+    (EChar(text), []) => comp(ty, Return(AsChar(IntVal(char_at(text, 0)))))
+    (EFloat(text), []) =>
+      comp(TFloat, BuiltinCall(RtParseFloat, [TextVal(text)]))
+    (EInt(text, SufU64), []) =>
+      let Some(n) = parse_int(text) else reject("invalid word")
+      if n < 0 || n > 18446744073709551615 then
+        reject("out of range word")
+      comp(ty, Return(WordVal(n)))
     (EInt(text, SufNone), []) =>
       let Some(n) = parse_int(text) else reject("unsupported integer {text}")
       if n > max_immediate then
-        reject("boxed integer literal at {at}")
-      comp(TInt, Return(IntVal(n)))
+        let opt = TData("Option", [TInt])
+        let Some(v) = variant_named(ctx.data, opt, "Some")
+        else
+          reject("missing Option for integer")
+        let slot = local("parsed", opt)
+        let x = local("integer", TInt)
+        let parse = comp(opt, BuiltinCall(RtParseInt, [TextVal(show(n))]))
+        bind_result(parse, slot, comp(TInt, Switch(use_local(slot), [
+            (Unpack(v, [TInt], [Some(x)]), comp(TInt, Return(use_local(x)))),
+          ])))
+      else
+        comp(TInt, Return(IntVal(n)))
     (EBool(b), []) => comp(TBool, Return(BoolVal(b)))
     (EUnit, []) => comp(TUnit, Return(UnitVal))
     (EVar(key), []) => reference_value(ctx, key, ty)
@@ -518,6 +691,14 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
         )
     (EField(_, label), [item]) =>
       project_field(ctx, lower(ctx, item), label, ty)
+    (EWhile(_, _), [test, body]) =>
+      while_call(lower(ctx, test), lower(ctx, body))
+    (ECons(_, _), [a, b]) =>
+      let Some(v) = variant_named(ctx.data, ty, "Cons")
+      else
+        reject("missing Cons")
+      operands([lower(ctx, a), lower(ctx, b)]) fn(args)
+        construct(v, ty, args)
     (EList(_), items) =>
       let inputs = map(\(item) -> lower(ctx, item), items)
       operands(inputs, \(vs) -> list_literal(ctx.data, ty, vs))
@@ -546,7 +727,13 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
     (EBin(symbol, _, _), [a, b]) =>
       let op = primitive(symbol)
       let args = [lower(ctx, a), lower(ctx, b)]
-      if all(\(arg) -> arg.result == TInt, args) then
+      if (core_type(a.ty) == TData("U64", []) && (symbol == "*" || symbol == "%")) then
+        operands(args) fn(vs)
+          comp(ty, BuiltinCall(if symbol == "*" then WordMul else WordRem, vs))
+      elif (core_type(a.ty) == TFloat && (symbol == "-" || symbol == "==")) then
+        operands(args) fn(vs)
+          comp(ty, BuiltinCall(if symbol == "-" then FloatSub else FloatEq, vs))
+      elif all(\(arg) -> arg.result == TInt, args) then
         operands(args, \(vs) -> binary(op, vs))
       else
         let xs = map(\(arg) -> local("operand", arg.result), args)
@@ -569,13 +756,18 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
       -- evidence. At runtime the initializer must precede installation.
       let first = lower(ctx, init)
       let x = local("initial", first.result)
-      let action = lower(ctx, handled)
+      let action =
+        match (handled.expr.node, handled.children) of
+          (EHandle(_, arms, false), start :: terms) =>
+            install(true, ctx.ops, lower(ctx, start), core_type(handled.ty), arms, terms) fn(locals, t)
+              lower({ ctx | locals = append(locals, ctx.locals) }, t)
+          _ => reject("invalid private handler")
       let TThunk(f) = action.result else reject("invalid state handler")
       let h = local("state", action.result)
       let apply = comp(ty, App(comp(f, Force(use_local(h))), [use_local(x)]))
       bind_result(first, x, bind_result(action, h, apply))
     (EHandle(_, arms, false), action :: terms) =>
-      install(ctx.ops, lower(ctx, action), ty, arms, terms) fn(locals, t)
+      install(false, ctx.ops, lower(ctx, action), ty, arms, terms) fn(locals, t)
         lower({ ctx | locals = append(locals, ctx.locals) }, t)
     (EMatch(_, arms), scrut :: bodies) =>
       let first = lower(ctx, scrut)
@@ -603,6 +795,7 @@ fn function_body(
   let ds = map(evidence_param, h.needs)
   let ctx =
     Context {
+      scope = h.scope,
       visitors = visitors,
       ops = visible_ops(ops, h.scope),
       evidence = EvidenceScope { params = ds, rules = rules },
@@ -627,15 +820,16 @@ fn function_body(
 
 fn check_item(i : Item) : Unit ! {Refusal} =
   match i of
-    IEffect {
+    IEffAlias {
+      ..
+    } | IEffect {
       ..
     } | IImport {
       ..
     } | IData { nt = false, .. } | IClass { .. } | IInstance { .. } =>
       ()
-    IDecl { decl = d, declkind = kind, .. } if kind == "fn" =>
-      if (d.is_test
-          || not(d.totality == None)
+    IDecl { decl = d, declkind = kind, .. } if kind == "fn" || kind == "const" =>
+      if (not(d.totality == None)
           || not(d.fip_word == None)
           || d.is_replayable
           || d.is_no_alloc
@@ -697,6 +891,12 @@ fn body_lines(
           Ok(_) => "{h.key}\telaborated"
       body_lines(visitors, ops, rules, data, fs, rest, Cons(line, lines))
 
+pub type ClassImports = ClassImports {
+  helpers: List((SourceDecl, Inferred)),
+  methods: List(Implementation),
+  declarations: List((String, Item))
+}
+
 pub fn elaborate_module(
   ops : List(Operation),
   coverage : Bool,
@@ -706,16 +906,23 @@ pub fn elaborate_module(
   library : List(SourceDecl),
   checked : List((String, Inferred)),
   owned : List(CtorInfo),
-  methods : List(Implementation)
+  methods : List(Implementation),
+  support : ClassImports
 ) : String ! {Fresh, Refusal} =
   if coverage then
     let cs = append(owned, wired)
     let names = unique_strings(map(\(c) -> c.parent, cs))
     let data = available_layouts(names, cs)
-    let derives = available_derives(items, data)
+    let derives = available_derives(items, data, map(\(c) -> c.parent, owned))
     let rules = append(
-        available_methods(methods),
-        map(\(s) -> s.rule, methods_of(derives)),
+        map(fst, providers(append(methods, support.methods))),
+        map(
+            \(s) -> s.rule,
+            append(
+                methods_of(derives),
+                imported_specs(support.declarations, data),
+              ),
+          ),
       )
     let (fs, errors) = available_headers(rules, inputs, checked, [], [])
     let (imports, _) = available_headers(rules, library, checked, [], [])
@@ -738,26 +945,22 @@ pub fn elaborate_module(
         owned,
         wired,
         methods,
+        support,
       )
 
 fn method_header(m : Implementation) : Header ! {Refusal} =
   header([], m.input, [(m.input.decl.name, m.info)])
 
-fn available_methods(methods : List(Implementation)) : List(Rule) =
-  match methods of
-    [] => []
-    m :: rest =>
-      let tail = available_methods(rest)
-      match attempt(\() -> instance_rule(m, method_header(m))) of
-        Ok(rule) => Cons(rule, tail)
-        Err(_) => tail
-
-fn available_derives(items : List(Item), data : List(DataDef)) : List(Derived) =
+fn available_derives(
+  items : List(Item),
+  data : List(DataDef),
+  owners : List(String)
+) : List(Derived) =
   match items of
     [] => []
     i :: rest =>
-      let tail = available_derives(rest, data)
-      match attempt(\() -> derive_specs([i], data)) of
+      let tail = available_derives(rest, data, owners)
+      match attempt(\() -> derive_specs([i], data, owners)) of
         Ok(specs) => append(specs, tail)
         Err(_) => tail
 
@@ -782,6 +985,42 @@ fn instance_rule(impl : Implementation, h : Header) : Rule ! {Refusal} =
     needs = h.needs
   }
 
+type Provider = Handwritten(Header) | Generated(Spec)
+
+fn providers(ms : List(Implementation)) : List((Rule, Provider)) =
+  match ms of
+    [] => []
+    m :: rest =>
+      let tail = providers(rest)
+      match attempt(\() -> provider(m)) of
+        Ok(p) => Cons(p, tail)
+        Err(_) => tail
+
+fn provider(m : Implementation) : (Rule, Provider) ! {Refusal} =
+  let h = method_header(m)
+  (instance_rule(m, h), Handwritten(h))
+
+fn link_methods(
+  callers : List((CoreFn, Span)),
+  pending : List((String, Provider)),
+  visitors : List(Traversal),
+  ops : List(Operation),
+  data : List(DataDef),
+  fs : List(Header),
+  rules : List(Rule)
+) : List((CoreFn, Span)) ! {Fresh, Refusal} =
+  let names =
+    set_from_list(concat_map(\(p) -> direct_calls(fst(p).body), callers))
+  let (used, rest) = partition(\(p) -> set_member(fst(p), names), pending)
+  if is_nil(used) then
+    callers
+  else
+    let entries = map(
+        \(p) -> match snd(p) of { Generated(s) => derive_body(s, rules), Handwritten(h) => function_body(visitors, ops, data, fs, rules, h) },
+        used,
+      )
+    append(callers, link_methods(entries, rest, visitors, ops, data, fs, rules))
+
 fn emit_module(
   ops : List(Operation),
   items : List(Item),
@@ -789,7 +1028,8 @@ fn emit_module(
   checked : List((String, Inferred)),
   owned : List(CtorInfo),
   wired : List(CtorInfo),
-  methods : List(Implementation)
+  methods : List(Implementation),
+  support : ClassImports
 ) : String ! {Fresh, Refusal} =
   let data = layouts(
       owned,
@@ -805,16 +1045,47 @@ fn emit_module(
   match filter(\(f) -> f.name == "main", fs) of
     [f] if is_nil(f.params) && f.result == TUnit => ()
     _ => reject("Core requires main() returning Unit")
-  let derives = derive_specs(items, data)
+  let derives = derive_specs(items, data, map(\(c) -> c.parent, owned))
   let visitors = visitors_of(derives)
   let specs = methods_of(derives)
-  let rules = append(manual, map(\(s) -> s.rule, specs))
+  let extra = imported_specs(support.declarations, data)
+  let pending = append(
+      providers(support.methods),
+      map(\(s) -> (s.rule, Generated(s)), extra),
+    )
+  let rules =
+    append(manual, append(map(\(s) -> s.rule, specs), map(fst, pending)))
   let derived = map(\(s) -> derive_body(s, rules), specs)
+  let entries = append(
+      map(\(f) -> function_body(visitors, ops, data, fs, rules, f), fs),
+      append(derived, concat_map(traversal_functions, visitors)),
+    )
+  let loops = concat_map(
+      \(p) -> if elem(while_name, direct_calls(fst(p).body)) then [snd(p)] else [],
+      entries,
+    )
+  let linked =
+    match loops of
+      [] => entries
+      s :: _ => Cons((while_worker(), s), entries)
+  let helpers = map(
+      \(p) -> header(rules, fst(p), [(fst(p).decl.name, snd(p))]),
+      support.helpers,
+    )
+  let candidates = append(
+      map(\(p) -> (fst(p).name, snd(p)), pending),
+      map(\(h) -> (h.name, Handwritten(h)), helpers),
+    )
   document(
       ops,
       data,
-      append(
-          map(\(f) -> function_body(visitors, ops, data, fs, rules, f), fs),
-          append(derived, concat_map(traversal_functions, visitors)),
+      link_methods(
+          linked,
+          candidates,
+          visitors,
+          ops,
+          data,
+          append(fs, helpers),
+          rules,
         ),
     )

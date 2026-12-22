@@ -203,6 +203,8 @@ type Scope = Scope { locals: List(Binder(Local)), globals: Names }
 
 -- A scope stores branded identities. Only the adapter to the surface
 -- checker renders them. The resulting names are never parsed for identity.
+fn fresh_local(n : String) : Binder(Local) ! {Fresh} = fresh_binder(n)
+
 fn bindings(names : List(String)) : List(Binder(Local)) ! {Fresh, Refusal} =
   match names of
     [] => []
@@ -210,7 +212,7 @@ fn bindings(names : List(String)) : List(Binder(Local)) ! {Fresh, Refusal} =
       if elem(n, rest) && not(n == "_") then
         reject("duplicate binder {n}")
       else
-        Cons(fresh_binder(n), bindings(rest))
+        Cons(fresh_local(n), bindings(rest))
 
 fn extend(s : Scope, bs : List(Binder(Local))) : Scope =
   { s | locals = append(bs, s.locals) }
@@ -301,11 +303,11 @@ fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Refusal} =
 fn resolve_handler(a : HandlerArm, s : Scope) : HandlerArm ! {Fresh, Refusal} =
   match a of
     HReturn(n, x) =>
-      let b = fresh_binder(n)
+      let b = fresh_local(n)
       HReturn(render_binder(b), resolve_expr(x, extend(s, [b])))
     HOp(op, ns, k, x) =>
       let bs = bindings(ns)
-      let continuation = fresh_binder(k)
+      let continuation = fresh_local(k)
       HOp(
           reference(op, s),
           map(render_binder, bs),
@@ -349,7 +351,7 @@ fn qualifiers(
       (Cons(QGuard(cond), tail), inner)
     QBind(n, x) :: rest =>
       let rhs = resolve_expr(x, s)
-      let b = fresh_binder(n)
+      let b = fresh_local(n)
       let (tail, inner) = qualifiers(rest, extend(s, [b]))
       (Cons(QBind(render_binder(b), rhs), tail), inner)
 
@@ -359,7 +361,7 @@ fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
       EVar(n) => EVar(reference(n, s))
       ELet(n, x, y) | EVarDecl(n, x, y) =>
         let rhs = resolve_expr(x, s)
-        let b = fresh_binder(n)
+        let b = fresh_local(n)
         let body = resolve_expr(y, extend(s, [b]))
         match e.node of
           ELet(_, _, _) => ELet(render_binder(b), rhs, body)
@@ -385,7 +387,7 @@ fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
             flag,
           )
       ENamedHandle(n, x, arms) =>
-        let b = fresh_binder(n)
+        let b = fresh_local(n)
         ENamedHandle(
             render_binder(b),
             resolve_expr(x, extend(s, [b])),
@@ -395,7 +397,7 @@ fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
         ETryCatch(resolve_expr(x, s), map(\(a) -> catch_arm(a, s), arms))
       EFor(n, x, qs, body) | EComp(body, n, x, qs) =>
         let seq = resolve_expr(x, s)
-        let b = fresh_binder(n)
+        let b = fresh_local(n)
         let (resolved, scope) = qualifiers(qs, extend(s, [b]))
         let result = resolve_expr(body, scope)
         match e.node of

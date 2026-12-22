@@ -43,6 +43,8 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
     TParam(id) =>
       tag("Var")
       type_name(id)
+    TData(name, []) if name == "Char" || name == "U64" || name == "I64" =>
+      tag(name)
     TData(name, args) =>
       tag("Con")
       tag(name)
@@ -134,6 +136,18 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
       write_type(TTuple(ts))
       tag("Tuple")
       vector(write_value, xs)
+    WordVal(i) =>
+      write_type(TData("U64", []))
+      tag("U64")
+      tell(JInt(i))
+    AsChar(x) =>
+      write_type(TData("Char", []))
+      tag("Reinterpret")
+      write_value(x)
+    AsInt(x) =>
+      write_type(TInt)
+      tag("Reinterpret")
+      write_value(x)
     IntVal(i) =>
       write_type(TInt)
       tag("Int")
@@ -237,8 +251,19 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Io")
       tag("PrintNl")
       tell(JInt(0))
-    TextPrim(op, vs) =>
-      tag("StrBuiltin")
+    BuiltinCall(FloatEq, [x, y]) =>
+      tag("Prim")
+      tag("Eqf")
+      write_value(x)
+      write_value(y)
+    BuiltinCall(FloatSub, [x, y]) =>
+      tag("Prim")
+      tag("Subf")
+      write_value(x)
+      write_value(y)
+    BuiltinCall(op, vs) =>
+      let (name, types, _, io) = builtin_info(op)
+      tag(if io then "Io" else "StrBuiltin")
       match op of
         JoinText => tag("Concat")
         TextSize => tag("StrLen")
@@ -246,7 +271,13 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
         CompareText => tag("StrCmp")
         RenderInt => tag("ShowInt")
         ByteSize => tag("ByteLen")
-      tell(JInt(0))
+        CodepointAt => tag("CharAt")
+        SliceText => tag("Substring")
+        WordMul => tag("I64Mul")
+        WordRem => tag("U64Rem")
+        _ => tag(name)
+      if not(io) then
+        vector(type_argument, types)
       vector(write_value, vs)
     IntPrim(op, a, b) =>
       tag("Prim")
@@ -353,7 +384,7 @@ fn record_function(
   span : Span
 ) : Json ! {Refusal} =
   match verify_in(fs, f) of
-    Err(_) => reject("invalid Core in {f.name}")
+    Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
     Ok(_) =>
       let tokens = exec_writer(\() -> write_function(f))
       JObj([

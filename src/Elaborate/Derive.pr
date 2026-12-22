@@ -4,7 +4,7 @@ import Control.Fresh (Fresh)
 import Core (..)
 import Elaborate.Traverse (Traversal, traversal)
 import Data.List (..)
-import Data.Foldable (any)
+import Data.Foldable (any, elem)
 import Elaborate.Build (..)
 import Elaborate.Dictionary (..)
 import Refusal (Refusal, reject)
@@ -52,12 +52,46 @@ pub fn methods_of(ds : List(Derived)) =
 pub fn visitors_of(ds : List(Derived)) =
   concat_map(\(d) -> match d of { Visitor(v) => [v], _ => [] }, ds)
 
-fn specs(i : Item, data : List(DataDef)) : List(Derived) ! {Refusal} =
+pub fn imported_specs(
+  declarations : List((String, Item)),
+  data : List(DataDef)
+) : List(Spec) ! {Refusal} =
+  concat_map(\(p) -> imported(fst(p), snd(p), data), declarations)
+
+fn imported(
+  owner : String,
+  i : Item,
+  data : List(DataDef)
+) : List(Spec) ! {Refusal} =
   match i of
-    IData { ctors = c :: _, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
-      let [d] = filter(\(d) -> any(\(v) -> v.name == c.name, d.variants), data)
+    IData { name = name, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
+      let key =
+        if owner == "" then
+          name
+        else
+          "{owner}.{name}"
+      match (filter(\(d) -> d.name == key || d.name == "{owner}@{name}", data)) of
+        [d] =>
+          concat_map(
+              \(der) -> if der.name == "Eq" || der.name == "Ord" || der.name == "Show" then derive_one(d, s, der.name) else [],
+              ds,
+            )
+        _ => []
+    _ => []
+
+fn specs(
+  i : Item,
+  data : List(DataDef),
+  owners : List(String)
+) : List(Derived) ! {Refusal} =
+  match i of
+    IData { name = n, ctors = c :: _, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
+      let [d] = filter(
+          \(d) -> elem(d.name, owners) && any(\(v) -> v.name == c.name, d.variants),
+          data,
+        )
       else
-        reject("ambiguous derived type")
+        reject("ambiguous derived type {n}")
       concat_map(
           \(der) -> if der.name == "Traverse" then [Visitor(traversal(d, data, s))] else map(Ordinary, derive_one(d, s, der.name)),
           ds,
@@ -66,14 +100,12 @@ fn specs(i : Item, data : List(DataDef)) : List(Derived) ! {Refusal} =
 
 pub fn derive_specs(
   items : List(Item),
-  data : List(DataDef)
+  data : List(DataDef),
+  owners : List(String)
 ) : List(Derived) ! {Refusal} =
-  concat_map(\(i) -> specs(i, data), items)
+  concat_map(\(i) -> specs(i, data, owners), items)
 
 fn literal(s : String) = comp(TString, Return(TextVal(s)))
-
-fn join_parts(a : Comp, b : Comp) : Comp ! {Fresh, Refusal} =
-  operands([a, b], \(vs) -> comp(TString, TextPrim(JoinText, vs)))
 
 fn render_fields(
   env : EvidenceScope,
@@ -103,13 +135,7 @@ fn render_fields(
         \(p) -> join_parts(literal(fst(p)), invoke(env, Need(Render, snd(p).ty), [use_local(snd(p))])),
         zip(tags, xs),
       )
-    let first :: more = bits else reject("missing field")
-    let inside =
-      foldl(\(a, b) -> join_parts(a, join_parts(literal(", "), b)), first, more)
-    join_parts(
-        literal(concat(v.name, start)),
-        join_parts(inside, literal(stop)),
-      )
+    delimited(concat(v.name, start), bits, stop)
 
 fn compare_fields(
   env : EvidenceScope,

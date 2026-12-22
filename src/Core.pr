@@ -85,6 +85,9 @@ pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
 pub type Value
   = UnitVal
   | IntVal(Int)
+  | WordVal(Int)
+  | AsChar(Value)
+  | AsInt(Value)
   | TextVal(String)
   | Product(List(CoreType), List(Value))
   | BoolVal(Bool)
@@ -114,22 +117,161 @@ pub fn op_result(op : IntOp) : CoreType =
     IntEq | IntLt | IntNe | IntLe | IntGe | IntGt => TBool
     IntAdd | IntSub | IntMul | IntDiv | IntRem => TInt
 
-pub type TextOp
+pub type BuiltinOp
   = JoinText
   | TextSize
   | SameText
   | CompareText
   | RenderInt
   | ByteSize
+  | CodepointAt
+  | SliceText
+  | WordMul
+  | WordRem
+  | FloatSub
+  | FloatEq
+  | RtByteAt
+  | RtBlake3
+  | RtParseInt
+  | RtParseFloat
+  | RtShowChar
+  | RtShowFloat
+  | RtStrSlice
+  | RtFileExists
+  | RtReadFile
+  | RtReadBytesFile
+  | RtArgsCount
+  | RtArg
+  | RtGetenv
+  | RtEntropy
+  | RtEprint
+  | RtExit(CoreType)
+  | RtBufEmpty
+  | RtBufLen
+  | RtBufPush
+  | RtBufAppendStr
+  | RtBufOfString
+  | RtBufCat
+  | RtBufUtf8Valid
+  | RtStringOfBuf
+  | RtBufGet
+  | RtBufSlice
+  | RtBufNew
+  | RtBufSet
+  | RtToU64
+  | RtIntOfU64
+  | RtU64Xor
+  | RtArrayNew(CoreType)
+  | RtArrayEmpty(CoreType)
+  | RtArrayLen(CoreType)
+  | RtArrayGet(CoreType)
+  | RtArraySet(CoreType)
+  | RtArrayPush(CoreType)
+  | RtArrayPop(CoreType)
+  | RtReadInt
+  | RtReadLine
+  | RtRand
   deriving (Eq)
 
-pub fn text_signature(op : TextOp) =
+pub fn builtin_signature(op : BuiltinOp) =
   match op of
     JoinText => ([TString, TString], TString)
     TextSize | ByteSize => ([TString], TInt)
     SameText => ([TString, TString], TBool)
     CompareText => ([TString, TString], TInt)
     RenderInt => ([TInt], TString)
+    CodepointAt => ([TString, TInt], TInt)
+    SliceText => ([TString, TInt, TInt], TString)
+    WordMul | WordRem =>
+      ([TData("U64", []), TData("U64", [])], TData("U64", []))
+    FloatSub => ([TFloat, TFloat], TFloat)
+    FloatEq => ([TFloat, TFloat], TBool)
+    RtByteAt => ([TString, TInt], TInt)
+    RtBlake3 => ([TString], TString)
+    RtParseInt => ([TString], TData("Option", [TInt]))
+    RtParseFloat => ([TString], TFloat)
+    RtShowChar => ([TData("Char", [])], TString)
+    RtShowFloat => ([TFloat], TString)
+    RtStrSlice => ([TString, TInt, TInt], TString)
+    RtFileExists => ([TString], TBool)
+    RtReadFile => ([TString], TString)
+    RtReadBytesFile => ([TString], TData("Buf", []))
+    RtArgsCount => ([], TInt)
+    RtArg => ([TInt], TString)
+    RtGetenv => ([TString], TString)
+    RtEntropy => ([], TInt)
+    RtEprint => ([TString], TUnit)
+    RtExit(t) => ([TInt], t)
+    RtBufEmpty => ([], TData("Buf", []))
+    RtBufLen => ([TData("Buf", [])], TInt)
+    RtBufPush => ([TData("Buf", []), TInt], TData("Buf", []))
+    RtBufAppendStr => ([TData("Buf", []), TString], TData("Buf", []))
+    RtBufOfString => ([TString], TData("Buf", []))
+    RtBufCat => ([TData("Buf", []), TData("Buf", [])], TData("Buf", []))
+    RtBufUtf8Valid => ([TData("Buf", [])], TBool)
+    RtStringOfBuf => ([TData("Buf", [])], TString)
+    RtBufGet => ([TData("Buf", []), TInt], TInt)
+    RtBufSlice => ([TData("Buf", []), TInt, TInt], TData("Buf", []))
+    RtBufNew => ([TInt, TInt], TData("Buf", []))
+    RtBufSet => ([TData("Buf", []), TInt, TInt], TData("Buf", []))
+    RtToU64 => ([TInt], TData("U64", []))
+    RtIntOfU64 => ([TData("U64", [])], TInt)
+    RtU64Xor => ([TData("U64", []), TData("U64", [])], TData("U64", []))
+    RtArrayNew(t) => ([TInt, t], TData("Array", [t]))
+    RtArrayEmpty(t) => ([], TData("Array", [t]))
+    RtArrayLen(t) => ([TData("Array", [t])], TInt)
+    RtArrayGet(t) => ([TData("Array", [t]), TInt], t)
+    RtArraySet(t) => ([TData("Array", [t]), TInt, t], TData("Array", [t]))
+    RtArrayPush(t) => ([TData("Array", [t]), t], TData("Array", [t]))
+    RtArrayPop(t) => ([TData("Array", [t])], TData("Array", [t]))
+    RtReadInt => ([], TInt)
+    RtReadLine => ([], TString)
+    RtRand => ([], TInt)
+
+pub fn builtin_info(op : BuiltinOp) =
+  match op of
+    RtByteAt => ("ByteAt", [], false, false)
+    RtBlake3 => ("Blake3", [], false, false)
+    RtParseInt => ("ParseInt", [], false, false)
+    RtParseFloat => ("ParseFloat", [], false, false)
+    RtShowChar => ("ShowChar", [], false, false)
+    RtShowFloat => ("ShowFloat", [], false, false)
+    RtStrSlice => ("StrSlice", [], false, false)
+    RtFileExists => ("FileExists", [], true, false)
+    RtReadFile => ("ReadFile", [], true, false)
+    RtReadBytesFile => ("ReadBytesFile", [], true, false)
+    RtArgsCount => ("ArgsCount", [], true, false)
+    RtArg => ("Arg", [], true, false)
+    RtGetenv => ("Getenv", [], true, false)
+    RtEntropy => ("Entropy", [], true, false)
+    RtEprint => ("Eprint", [], true, false)
+    RtExit(t) => ("Exit", [t], false, false)
+    RtBufEmpty => ("BufEmpty", [], false, false)
+    RtBufLen => ("BufLen", [], false, false)
+    RtBufPush => ("BufPush", [], false, false)
+    RtBufAppendStr => ("BufAppendStr", [], false, false)
+    RtBufOfString => ("BufOfString", [], false, false)
+    RtBufCat => ("BufCat", [], false, false)
+    RtBufUtf8Valid => ("BufUtf8Valid", [], false, false)
+    RtStringOfBuf => ("StringOfBuf", [], false, false)
+    RtBufGet => ("BufGet", [], false, false)
+    RtBufSlice => ("BufSlice", [], false, false)
+    RtBufNew => ("BufNew", [], false, false)
+    RtBufSet => ("BufSet", [], false, false)
+    RtToU64 => ("ToU64", [], false, false)
+    RtIntOfU64 => ("IntOfU64", [], false, false)
+    RtU64Xor => ("U64Xor", [], false, false)
+    RtArrayNew(t) => ("ArrayNew", [t], false, false)
+    RtArrayEmpty(t) => ("ArrayEmpty", [t], false, false)
+    RtArrayLen(t) => ("ArrayLen", [t], false, false)
+    RtArrayGet(t) => ("ArrayGet", [t], false, false)
+    RtArraySet(t) => ("ArraySet", [t], false, false)
+    RtArrayPush(t) => ("ArrayPush", [t], false, false)
+    RtArrayPop(t) => ("ArrayPop", [t], false, false)
+    RtReadInt => ("ReadInt", [], true, true)
+    RtReadLine => ("ReadLine", [], true, true)
+    RtRand => ("Rand", [], true, true)
+    _ => ("", [], false, false)
 
 pub type Branch
   = Otherwise
@@ -236,6 +378,12 @@ pub fn effects_of(c : Comp) : List(CoreEffect) =
     IfThenElse(_, a, b) => merge_rows(effects_of(a), effects_of(b))
     Switch(_, arms) =>
       foldl(\(xs, p) -> merge_rows(xs, effects_of(snd(p))), [], arms)
+    BuiltinCall(op, _) =>
+      let (_, _, io, _) = builtin_info(op)
+      if io then
+        [NamedEffect("IO", [])]
+      else
+        []
     PrintInt(_) | PrintText(_) | Newline => [NamedEffect("IO", [])]
     _ => []
 
@@ -253,7 +401,7 @@ pub type CompNode
   | Switch(Value, List((Branch, Comp)))
   | PrintInt(Value)
   | PrintText(Value)
-  | TextPrim(TextOp, List(Value))
+  | BuiltinCall(BuiltinOp, List(Value))
   | Newline
 
 pub type CoreFn = CoreFn {
@@ -338,6 +486,13 @@ fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
   match v of
     UnitVal => TUnit
     IntVal(_) => TInt
+    WordVal(_) => TData("U64", [])
+    AsChar(inner) =>
+      expect_type(TInt, value_type(scope, inner))
+      TData("Char", [])
+    AsInt(inner) =>
+      expect_type(TData("Char", []), value_type(scope, inner))
+      TInt
     TextVal(_) => TString
     Product(ts, xs) =>
       arguments(scope, ts, xs)
@@ -463,8 +618,8 @@ fn node_type(
       expect_type(TInt, value_type(scope, v))
       TUnit
     Newline => TUnit
-    TextPrim(op, vs) =>
-      let (args, ret) = text_signature(op)
+    BuiltinCall(op, vs) =>
+      let (args, ret) = builtin_signature(op)
       arguments(scope, args, vs)
       ret
     IntPrim(op, a, b) =>

@@ -49,3 +49,13 @@ native source output: build core-backend
 
 core-test: build core-backend
     python3 tests/differential/core.py "{{compiler}}" "{{checkout}}/target/release/examples/core-native"
+
+# Rebuild the frontend twice from its own verified Core.
+bootstrap: stage0 core-backend
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cc=$(command -v "${PRISM_CC:-clang}")
+    [[ "$cc" = /* ]] || cc="$PWD/$cc"
+    env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PRISM_CC="$cc" \
+        PRISM_SCC_BACKEND="{{backend}}" /bin/bash scripts/bootstrap.sh \
+        "{{compiler}}" "{{checkout}}"

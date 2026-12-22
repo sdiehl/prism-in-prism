@@ -1,16 +1,17 @@
 -- | Resolve the source graph and check its dependency groups in order.
 
 import Coverage (..)
-import Elaborate.Effects (operations_of, cell_operations)
-import Elaborate (elaborate_module)
+import Elaborate.Effects (operations_of, cell_operations, failure_operation)
+import Elaborate (elaborate_module, ClassImports)
 import Refusal (Refusal, reject, attempt)
 import Desugar (desugar_decl)
 import Resolve (ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types, missing_signature_names)
 import Control.Fresh (Fresh, gensym)
 import Data.Map (map_from_list, map_lookup)
+import Data.Maybe (unwrap_or)
 import Data.Set (set_from_list, set_size, set_member)
 import Data.Graph (graph_from_edges, graph_reachable)
-import Data.Foldable (length, all, any)
+import Data.Foldable (length, all, any, elem)
 import Data.List (..)
 import Data.String (str_join)
 import Syntax.Ast (..)
@@ -79,7 +80,9 @@ pub fn infer_program(
       exports = append(headers, exports),
       entry = deps.entry
     }
-  match attempt(\() -> solve_project(project, mode)) of
+  match (attempt(
+        \() -> solve_project(project, mode, prelude, append(implicit, base), ctors),
+      )) of
     Err(msg) => Err(msg)
     Ok((plans, run)) =>
       let methods = map(
@@ -120,7 +123,7 @@ pub fn infer_program(
         Err(str_join("\n", failures))
       elif mode == CoreCoverage || mode == EmitCore then
         match (attempt(
-              \() -> emit_project(deps.entry, mode, wired, plans, length(files), run),
+              \() -> emit_project(deps.entry, mode, wired, plans, length(files), run, prelude, prelude_scope),
             )) of
           Err(msg) => Err(msg)
           Ok(text) => Ok(Report { text = text, complete = true })
@@ -136,25 +139,91 @@ pub fn infer_program(
             },
           )
 
+-- Primitive dictionaries are built directly in Core. These instances
+-- instead use the implementation and helper functions from the prelude.
+fn standard_method(item : Item) =
+  match item of
+    IInstance { head = TyTuple(_), .. } => true
+    IInstance { head = TyCon(n, _), cls = c, .. } => n == "List" && c == "Show"
+    IInstance { head = TyStr, cls = c, .. } => c == "Show"
+    _ => false
+
+fn qualify_method(owner : String, m : Implementation) =
+  let input = m.input
+  { m | input = { input | display = Some("{owner}.{input.decl.name}") } }
+
+fn methods_for(
+  p : FilePlan,
+  solved : List(EnvEntry)
+) : List(Implementation) ! {Fresh, Refusal} =
+  method_bodies(
+      p.source.items,
+      { p.methods | env = append(solved, p.methods.env) },
+    )
+
+fn method_helpers(
+  ms : List(Implementation),
+  prelude : List(Item),
+  scope : MethodScope
+) : List((SourceDecl, Inferred)) ! {Fresh, Refusal} =
+  let roots = map(\(m) -> m.input, ms)
+  let inputs = map(
+      \(d) -> { d | display = Some("$prelude.{d.decl.name}") },
+      prelude_inputs(roots, prelude, scope.env, scope.ctors),
+    )
+  match run_tc(\() -> infer_group_nodes(inputs, true)) of
+    Err(e) => reject(diagnostic(e))
+    Ok(done) => zip(inputs, map(snd, done))
+
 fn emit_project(
   entry : String,
   mode : ReportMode,
   wired : List(CtorInfo),
   plans : List(FilePlan),
   count : Int,
-  run : Run
+  run : Run,
+  prelude : List(Item),
+  prelude_scope : MethodScope
 ) : String ! {Fresh, Refusal} =
-  let methods = concat_map(
-      \(p) -> method_bodies(p.source.items, { p.methods | env = append(run.solved, p.methods.env) }),
-      plans,
+  let (sources, library) = split_at(count, plans)
+  let standard = method_bodies(filter(standard_method, prelude), prelude_scope)
+  let imported = concat_map(
+      \(p) -> map(\(m) -> qualify_method(p.source.path, m), methods_for(p, run.solved)),
+      library,
     )
-  let operations = concat_map(
+  let support = ClassImports {
+    helpers = method_helpers(standard, prelude, prelude_scope),
+    methods = append(map(\(m) -> qualify_method("$prelude", m), standard), imported),
+    declarations = append(
+        map(\(i) -> ("", i), prelude),
+        concat_map(
+            \(p) -> map(\(i) -> (p.source.path, i), p.source.items),
+            library,
+          ),
+      )
+  }
+  let methods = concat_map(\(p) -> methods_for(p, run.solved), sources)
+  let ops = concat_map(
       \(p) -> concat_map(\(i) -> operations_of(if p.source.path == entry then "" else "{p.source.path}.", p.methods.env, i), p.source.items),
       plans,
     )
+  let world = Cons(
+      failure_operation(),
+      concat_map(\(i) -> operations_of("", prelude_scope.env, i), prelude),
+    )
+  let used = set_from_list(
+      concat_map(
+          \(p) -> variable_names(p.decl.body),
+          append(run.extra, concat_map(inputs_of, plans)),
+        ),
+    )
+  let world_handler = any(\(d) -> d.decl.name == "run_io", run.extra)
+  let operations = append(
+      ops,
+      filter(\(op) -> set_member(op.name, used) || world_handler, world),
+    )
   let cells =
     concat_map(\(p) -> concat_map(cell_operations, snd(p).cells), run.checked)
-  let (sources, library) = split_at(count, plans)
   let folds = fold_inputs(library)
   let concrete = concat_map(\(input) -> list_evidence(input, run.solved), folds)
   let replaced = set_from_list(map(fst, concrete))
@@ -166,12 +235,13 @@ fn emit_project(
       append(operations, cells),
       mode == CoreCoverage,
       append(wired, concat_map(\(p) -> p.local, library)),
-      concat_map(\(p) -> p.source.items, plans),
+      concat_map(\(p) -> p.source.items, sources),
       concat_map(inputs_of, sources),
-      concat_map(inputs_of, library),
+      append(concat_map(inputs_of, library), run.extra),
       checked,
       concat_map(\(p) -> p.local, sources),
       methods,
+      support,
     )
 
 fn audit_errors(report : Audit) : List(String) =
@@ -305,6 +375,7 @@ fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(St
     _ :: rest => member_issue(rest)
 
 type Run = Run {
+  extra: List(SourceDecl),
   checked: List((String, Inferred)),
   solved: List(EnvEntry),
   lines: List(String),
@@ -367,29 +438,54 @@ fn module_edges(m : ModuleSource) =
   else
     edges
 
+fn library_declaration(i : Item) =
+  match i of
+    IEffect { .. } | IData { .. } => true
+    IInstance { cls = c, .. } => c == "Eq" || c == "Ord" || c == "Show"
+    _ => false
+
+fn instance_edges(root : String, m : ModuleSource) =
+  let methods = concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => ds, _ => [] },
+      filter(library_declaration, m.items),
+    )
+  let calls = concat_map(\(d) -> variable_names(d.body), methods)
+  map(\(key) -> (root, "{m.path}.{key}"), calls)
+
 fn library_slice(p : FilePlan, used : Map(String, Unit)) : List(FilePlan) =
   let members = filter(
       \(pair) -> set_member("{p.source.path}.{fst(pair).name}", used),
       p.members,
     )
-  let effects = filter(
-      \(item) -> match item of { IEffect { .. } => true, _ => false },
-      p.source.items,
-    )
-  if is_nil(members) && is_nil(effects) && is_nil(p.local) then
+  let declarations = filter(library_declaration, p.source.items)
+  if is_nil(members) && is_nil(declarations) && is_nil(p.local) then
     []
   else
-    let source = { p.source | items = effects }
+    let source = { p.source | items = declarations }
     [{ p | members = members, source = source }]
 
 fn body_edges(d : SourceDecl) =
   map(\(key) -> (d.decl.name, key), variable_names(d.decl.body))
 
+-- Include implicit imports called by prelude helpers. In particular the
+-- hash map implementation calls list functions through the prelude.
+fn prelude_edges(items : List(Item), modules : List(Export)) =
+  let imports = map_from_list(map(canonical_import, imports_of(items, modules)))
+  let edges = concat_map(
+      \(p) -> map(\(n) -> (fst(p).name, n), variable_names(fst(p).body)),
+      item_decls(items),
+    )
+  map(\(p) -> (fst(p), unwrap_or(snd(p), map_lookup(snd(p), imports))), edges)
+
 fn link_inputs(
+  prelude : List(Item),
   project : Project,
   sources : List(FilePlan)
 ) : List(FilePlan) ! {Fresh, Refusal} =
-  let graph = graph_from_edges(concat_map(module_edges, project.modules))
+  let opened =
+    map(\(key) -> (project.entry, key), concat_map(import_key, prelude))
+  let graph =
+    graph_from_edges(append(opened, concat_map(module_edges, project.modules)))
   let reachable = set_from_list(graph_reachable(graph, project.entry))
   let own = set_from_list(map(\(m) -> m.path, project.files))
   let deps = filter(
@@ -404,35 +500,78 @@ fn link_inputs(
       folds,
     )
   let edges = append(
-      extra,
+      append(prelude_edges(prelude, project.exports), extra),
       concat_map(body_edges, append(roots, concat_map(inputs_of, library))),
     )
   let root = "$project"
-  let start = map(\(d) -> (root, d.decl.name), roots)
+  let providers = concat_map(\(p) -> instance_edges(root, p.source), library)
+  let start = append(providers, map(\(d) -> (root, d.decl.name), roots))
   let used =
     set_from_list(graph_reachable(graph_from_edges(append(start, edges)), root))
   append(sources, concat_map(\(p) -> library_slice(p, used), library))
 
+fn prelude_inputs(
+  roots : List(SourceDecl),
+  prelude : List(Item),
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) =
+  let declarations = item_decls(prelude)
+  let root = "$prelude"
+  let start = concat_map(
+      \(d) -> map(\(name) -> (root, name), variable_names(d.decl.body)),
+      roots,
+    )
+  let edges = concat_map(
+      \(p) -> map(\(n) -> (fst(p).name, n), variable_names(fst(p).body)),
+      declarations,
+    )
+  let keys =
+    set_from_list(graph_reachable(graph_from_edges(append(start, edges)), root))
+  map(
+      \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = env, ctors = ctors, display = None },
+      filter(
+          \(p) -> set_member(fst(p).name, keys) && not(elem(fst(p).name, ["not", "fst", "snd"])),
+          declarations,
+        ),
+    )
+
 fn solve_project(
   project : Project,
-  mode : ReportMode
+  mode : ReportMode,
+  prelude : List(Item),
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
 ) : (List(FilePlan), Run) ! {Fresh, Refusal} =
   let sources = map(\(m) -> plan_file(m, project, mode), project.files)
   let plans =
     if mode == EmitCore || mode == CoreCoverage then
-      link_inputs(project, sources)
+      link_inputs(prelude, project, sources)
     else
       sources
-  let inputs = world_entry(project.entry, concat_map(inputs_of, plans))
+  let roots = world_entry(project.entry, concat_map(inputs_of, plans))
+  let extra =
+    if mode == EmitCore || mode == CoreCoverage then
+      prelude_inputs(roots, prelude, env, ctors)
+    else
+      []
+  let inputs = append(roots, extra)
   let decls = map(\(p) -> (p.decl, p.constant), inputs)
   let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
-  let empty = Run { checked = [], solved = [], lines = [], statuses = [] }
+  let empty =
+    Run {
+      extra = [],
+      checked = [],
+      solved = [],
+      lines = [],
+      statuses = []
+    }
   let run = foldl(
       \(acc, group) -> check_group(acc, group, index, mode),
       empty,
       components(decls),
     )
-  (plans, run)
+  (plans, { run | extra = extra })
 
 fn plan_file(
   m : ModuleSource,

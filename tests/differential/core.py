@@ -20,6 +20,8 @@ EFFECTS = {
 }
 MODULES = {"LibraryFresh": 42, "LibraryWriter": 42, "LibraryState": 42, "RefusalMain": 42}
 LINKED = {
+    "BigInt": 4611686018427387904, "Scalars": 18446744073709551615, "Storage": 42, "Widen": 42, "Loop": 42,
+    "Names": 42, "Instances": 42, "RenderList": '[(1, "a\\n"), (3, "λ")]',
     "Callbacks": 42, "Folds": 42, "Lists": 42, "Layouts": 42, "JsonFields": 42,
     "SyntaxTypes": 42, "EffectMap": "20\n20\n42",
 }
@@ -121,6 +123,20 @@ def check_frontend():
             assert result.returncode == 0, (path, result.stderr)
             module = json.loads(result.stdout)
             names = {f["tokens"][0] for f in module["functions"]}
+            if name == "Widen":
+                # The pure lambda must use the effectful callback ABI even
+                # when optimization can inline the consumer in this fixture.
+                tokens = next(f["tokens"] for f in module["functions"]
+                              if f["tokens"][0] == "test_callback")
+                lam = tokens.index("Lam")
+                assert tokens[lam - 5:lam] == ["Extend", "Ask", 0, "Empty", "Empty"]
+            if name == "Instances":
+                assert {"$derive.Eq.Option", "$derive.Eq.List", "$prelude.$instance.eqPair.eq",
+                        "$prelude.$instance.ordTriple.cmp"} <= names
+                assert "$derive.Show.Option" not in names
+            if name == "Names":
+                assert {"Data.Name.$instance.eqBinder.eq", "Data.Name.$instance.eqName.eq",
+                        "Data.Name.$instance.ordBinder.cmp", "Data.Name.$instance.ordName.cmp"} <= names
             if name == "SyntaxTypes":
                 assert {"Syntax.Ast.Ty", "Syntax.Ast.CField", "Syntax.Ast.Row"} <= set(module["declarations"])
                 assert "Syntax.Ast.Expr" not in module["declarations"]
@@ -137,7 +153,9 @@ def check_frontend():
                 [FRONTEND, "core-coverage", "--lib", RUST / "lib", path], text=True,
             )
             assert all("\telaborated" in row for row in report.splitlines()), report
-            assert len(report.splitlines()) == (2 if name in {"Layouts", "JsonFields", "SyntaxTypes", "EffectMap"} else 1)
+            pairs = {"Layouts", "JsonFields", "SyntaxTypes", "EffectMap", "Instances", "Names", "Loop"}
+            expected = 3 if name == "Widen" else 2 if name in pairs else 1
+            assert len(report.splitlines()) == expected, report
         path = empty / "Unsupported.pr"
         path.write_text("type Tree = Tip | Fork(Tree, Tree) deriving (Plate)\nfn main() = println(1)\n")
         bad = emit(path, empty)
@@ -148,15 +166,19 @@ def check_frontend():
         bad = emit(path, empty)
         assert bad.returncode and not bad.stdout and b"inconsistent function instantiation" in bad.stderr
         partial = empty / "Partial.pr"
-        partial.write_text("fn ok() = 1\nfn bad() = 1.0\n")
+        partial.write_text("fn ok() = 1\nfn bad() = 1i64\n")
         report = subprocess.check_output(
             [FRONTEND, "core-coverage", "--lib", RUST / "lib", partial], text=True,
         )
         assert "Partial.ok\telaborated" in report and "Partial.bad\trefused\t" in report, report
         for source in [
+            "type Token = Token(Int)\n"
+            "instance left : Eq(Token)\n  fn eq(x, y) = true\n"
+            "instance right : Eq(Token)\n  fn eq(x, y) = false\n"
+            "fn main() = println(if Token(1) == Token(2) then 42 else 0)",
+            "type Opaque = Opaque\nfn main() = println(if [Opaque] == [Opaque] then 1 else 0)",
             "fn main() = println(missing)",
             "fn main() = println(1 + true)",
-            "fn main() = println(4611686018427387904)",
             "fn main() = println((1, 2))",
             "fn main() = println(show(1) + 2)",
             "fn main() = println(true)",

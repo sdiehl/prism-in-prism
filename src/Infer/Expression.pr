@@ -7,7 +7,7 @@ import Syntax.Walk (expr_children)
 import Test (expect_equal)
 import Data.Foldable (length, elem, all, any)
 import Data.List (..)
-import Data.Name (fresh_binder, bound_name, name_id)
+import Data.Name (Name, fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Solve (..)
@@ -180,6 +180,9 @@ fn synth_expr(
 ) : VTy ! {Infer} =
   infer_mode(sp, None, ambient, scope)
 
+fn fresh_rigid(hint : String) : Name(TyVarSpace) ! {Fresh} =
+  bound_name(fresh_binder(hint))
+
 fn check_expr(
   sp : Sp(Expr),
   wanted : VTy,
@@ -190,7 +193,7 @@ fn check_expr(
   match expected of
     VForall(b, body) =>
       let (tys, rows) = held_metas(ambient, scope.env)
-      let rigid = bound_name(fresh_binder(b.hint))
+      let rigid = fresh_rigid(b.hint)
       let opening = subst_ty(subst_empty, bound_name(b), VVar(rigid))
       check_expr(sp, apply_v(opening, body), ambient, scope)
       let scope = name_id(rigid)
@@ -219,7 +222,7 @@ fn subsume(found : VTy, expected : VTy) : Unit ! {Fresh, Solve(Sol), TcFail} =
     (_, VUsage(body, _)) => subsume(actual, body)
     (_, VForall(b, body)) =>
       let outer = VTuple([zonk_v(actual), body])
-      let rigid = bound_name(fresh_binder(b.hint))
+      let rigid = fresh_rigid(b.hint)
       let opening = subst_ty(subst_empty, bound_name(b), VVar(rigid))
       subsume(actual, apply_v(opening, body))
       check_escape(
