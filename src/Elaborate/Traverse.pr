@@ -1,4 +1,3 @@
--- lint: allow-file(L0203)
 -- | A traversal visits immediate children in declaration order. A carrier
 -- can contain itself, so discover the graph before generating workers.
 import Control.Fresh (Fresh, fresh)
@@ -214,6 +213,7 @@ fn worker(
         variables = plan.params,
         rows = [id],
         params = [x, f],
+        row = effects_of(body),
         body = body
       },
       plan.span,

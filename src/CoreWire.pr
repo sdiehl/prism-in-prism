@@ -1,10 +1,17 @@
 -- | Flat prefix streams. A closed module with nominal declarations uses
--- version two. Version three adds operation declarations.
+-- version two. Version three adds operation declarations. Version four
+-- gives each declared parameter a kind, so a parameter can stand for a row.
 import Core (..)
 import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
-import Data.Foldable (length)
-import Data.List (map, split_at)
+import Data.Foldable (length, elem, any)
+import Data.List (
+  map, split_at, foldl, filter, zip_with, zip, take, is_nil, partition, append,
+  concat_map
+)
+import Unboxed (unboxed_tuple, unboxed_labels, unboxed_product)
+import Data.Map (map_from_list, map_to_list)
+import Data.Set (set_insert, set_member, set_from_list)
 import Json (Json, JInt, JStr, JBool, JArr, JObj, encode)
 import Syntax.Source (Span)
 import Refusal (Refusal, reject)
@@ -30,6 +37,10 @@ fn vector(
 
 fn type_name(id : Int) = tag("t{id}")
 
+-- The nullable is a representation the backend owns: it has a type form of
+-- its own and its two constructors are never declared.
+let wired_nullable : String = "OrNull"
+
 fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
   match t of
     TUnit => tag("Unit")
@@ -40,11 +51,23 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       tag("Tuple")
       vector(source_type, xs)
     TBool => tag("Bool")
+    TNat(n) =>
+      tag("Nat")
+      tell(JInt(n))
     TParam(id) =>
       tag("Var")
       type_name(id)
     TData(name, []) if name == "Char" || name == "U64" || name == "I64" =>
       tag(name)
+    TData(name, [element]) if name == wired_nullable =>
+      tag(wired_nullable)
+      source_type(element)
+    TData(name, args) if name == unboxed_tuple =>
+      tag("UnboxedTuple")
+      vector(source_type, args)
+    TData(name, args) if unboxed_product(name) =>
+      tag("UnboxedRecord")
+      vector(named_type, zip(unboxed_labels(name), args))
     TData(name, args) =>
       tag("Con")
       tag(name)
@@ -55,6 +78,17 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       vector(source_type, params)
       write_row(row)
       source_type(result)
+    TRow(row) =>
+      tag("Row")
+      write_row(row)
+    TApply(head, args) =>
+      write_items(\(_) -> tag("App"), args)
+      source_type(head)
+      write_items(source_type, args)
+
+fn named_type(field : (String, CoreType)) : Unit ! {Writer(Json)} =
+  tag(fst(field))
+  source_type(snd(field))
 
 fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
   match t of
@@ -62,8 +96,10 @@ fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
       tag("Thunk")
       signature(result, [])
     TFunction(ids, params, result, row) =>
+      let tails = open_tails(t)
+      let (rows, types) = partition(\(id) -> elem(id, tails), ids)
       tag("Function")
-      function_sig(ids, [], params, result, row)
+      function_sig(types, rows, params, result, row)
     _ =>
       tag("Source")
       source_type(t)
@@ -72,9 +108,12 @@ fn quantifier(id : Int) =
   tag("Type")
   type_name(id)
 
-fn type_argument(ty : CoreType) =
-  tag("Type")
-  source_type(ty)
+fn type_argument(ty : CoreType) : Unit ! {Writer(Json)} =
+  match ty of
+    TRow(row) => row_argument(row)
+    _ =>
+      tag("Type")
+      source_type(ty)
 
 fn write_row(row : List(CoreEffect)) : Unit ! {Writer(Json)} =
   match row of
@@ -136,12 +175,20 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
       write_type(TTuple(ts))
       tag("Tuple")
       vector(write_value, xs)
+    Unboxed(ty, xs) =>
+      write_type(ty)
+      tag("UnboxedTuple")
+      vector(write_value, xs)
     WordVal(i) =>
-      write_type(TData("U64", []))
+      write_type(word_type)
       tag("U64")
       tell(JInt(i))
+    LongVal(i) =>
+      write_type(long_type)
+      tag("I64")
+      tell(JInt(i))
     AsChar(x) =>
-      write_type(TData("Char", []))
+      write_type(char_type)
       tag("Reinterpret")
       write_value(x)
     AsInt(x) =>
@@ -177,6 +224,11 @@ fn write_request(r : Request) =
   tag(r.op.name)
   vector(type_argument, r.types)
 
+fn write_forward(r : Request) : Unit ! {Writer(Json)} =
+  tag(r.op.name)
+  tag(r.op.owner)
+  vector(source_type, take(r.op.arity, r.types))
+
 fn write_clause(arm : ClauseBody) : Unit ! {Writer(Json)} =
   write_request(arm.request)
   vector(write_local, arm.params)
@@ -184,13 +236,17 @@ fn write_clause(arm : ClauseBody) : Unit ! {Writer(Json)} =
   write_comp(arm.body)
 
 fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
-  signature(c.result, effects_of(c))
+  match c.node of
+    -- The node itself performs its label alone. The rows it passes reach
+    -- the enclosing computation, whose row may include more than its parts.
+    Perform(r, _) => signature(c.result, [request_label(r)])
+    _ => signature(c.result, effects_of(c))
   match c.node of
     Perform(r, vs) =>
       tag("Do")
       write_request(r)
       vector(write_value, vs)
-    Handle(action, x, ret, cleanup, arms, _) =>
+    Handle(action, x, ret, cleanup, arms, forwarded, _) =>
       tag("Handle")
       write_comp(action)
       optional_local(Some(x))
@@ -202,7 +258,7 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
           tell(JBool(true))
           write_comp(body)
       vector(write_clause, arms)
-      tell(JInt(0))
+      vector(write_forward, forwarded)
     Return(v) =>
       tag("Return")
       write_value(v)
@@ -210,6 +266,10 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Bind")
       write_comp(first)
       write_local(x)
+      write_comp(body)
+    Mask(names, body) =>
+      tag("Mask")
+      vector(tag, names)
       write_comp(body)
     Force(v) =>
       tag("Force")
@@ -251,50 +311,54 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Io")
       tag("PrintNl")
       tell(JInt(0))
-    BuiltinCall(FloatEq, [x, y]) =>
-      tag("Prim")
-      tag("Eqf")
-      write_value(x)
-      write_value(y)
-    BuiltinCall(FloatSub, [x, y]) =>
-      tag("Prim")
-      tag("Subf")
-      write_value(x)
-      write_value(y)
     BuiltinCall(op, vs) =>
-      let (name, types, _, io) = builtin_info(op)
-      tag(if io then "Io" else "StrBuiltin")
-      match op of
-        JoinText => tag("Concat")
-        TextSize => tag("StrLen")
-        SameText => tag("StrEq")
-        CompareText => tag("StrCmp")
-        RenderInt => tag("ShowInt")
-        ByteSize => tag("ByteLen")
-        CodepointAt => tag("CharAt")
-        SliceText => tag("Substring")
-        WordMul => tag("I64Mul")
-        WordRem => tag("U64Rem")
-        _ => tag(name)
-      if not(io) then
-        vector(type_argument, types)
-      vector(write_value, vs)
+      match (op.convention, vs) of
+        (Unary, [v]) =>
+          tag("FloatBuiltin")
+          tag(op.name)
+          write_value(v)
+        (Port, _) =>
+          tag("Io")
+          tag(op.name)
+          vector(write_value, vs)
+        _ =>
+          tag("StrBuiltin")
+          tag(op.name)
+          vector(type_argument, op.types)
+          vector(write_value, vs)
     IntPrim(op, a, b) =>
       tag("Prim")
-      match op of
-        IntAdd => tag("Add")
-        IntSub => tag("Sub")
-        IntMul => tag("Mul")
-        IntEq => tag("Eq")
-        IntLt => tag("Lt")
-        IntGt => tag("Gt")
-        IntLe => tag("Le")
-        IntGe => tag("Ge")
-        IntNe => tag("Ne")
-        IntDiv => tag("Div")
-        IntRem => tag("Rem")
+      tag(op_tag(op))
       write_value(a)
       write_value(b)
+    FloatPrim(op, a, b) =>
+      tag("Prim")
+      tag("{op_tag(op)}f")
+      write_value(a)
+      write_value(b)
+    Trap(v) =>
+      tag("Error")
+      write_value(v)
+    Negate(v) =>
+      tag("Neg")
+      tag(
+          if c.result == TFloat then "Float" elif c.result == TInt then "Int" else "I64",
+        )
+      write_value(v)
+
+fn op_tag(op : IntOp) : String =
+  match op of
+    IntAdd => "Add"
+    IntSub => "Sub"
+    IntMul => "Mul"
+    IntEq => "Eq"
+    IntLt => "Lt"
+    IntGt => "Gt"
+    IntLe => "Le"
+    IntGe => "Ge"
+    IntNe => "Ne"
+    IntDiv => "Div"
+    IntRem => "Rem"
 
 fn optional_local(x : Option(Local)) =
   match x of
@@ -323,9 +387,20 @@ fn write_variant(v : Variant) =
   tag(v.symbol)
   vector(source_type, v.fields)
 
+fn kinded(rows : List(Int), id : Int) =
+  if elem(id, rows) then
+    row_quantifier(id)
+  else
+    quantifier(id)
+
 fn write_data(d : DataDef) =
   tag(d.name)
   vector(type_name, d.params)
+  vector(write_variant, d.variants)
+
+fn kinded_data(d : DataDef) =
+  tag(d.name)
+  vector(\(id) -> kinded(d.rows, id), d.params)
   vector(write_variant, d.variants)
 
 fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
@@ -337,7 +412,7 @@ fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
       f.rows,
       map(\(x) -> x.ty, f.params),
       f.body.result,
-      effects_of(f.body),
+      f.row,
     )
   tell(JInt(0))
 
@@ -356,40 +431,98 @@ fn write_operation(op : Operation) =
   vector(source_type, op.inputs)
   source_type(op.answer)
 
+fn kinded_operation(op : Operation) =
+  let (params, locals) = split_at(op.arity, op.variables)
+  tag(op.name)
+  tag(op.owner)
+  vector(type_name, params)
+  vector(\(id) -> kinded(op.rows, id), locals)
+  vector(source_type, op.inputs)
+  source_type(op.answer)
+
 fn declarations(data : List(DataDef), ops : List(Operation)) =
   vector(write_data, data)
   vector(write_operation, ops)
 
+fn kinded_declarations(data : List(DataDef), ops : List(Operation)) =
+  vector(kinded_data, data)
+  vector(kinded_operation, ops)
+
+-- The effects whose operations the handlers of a computation answer. A
+-- handler names an operation even when its body never performs the effect.
+fn answered(c : Comp) : List(String) =
+  let inner = concat_map(answered, nested_comps(c))
+  match c.node of
+    Handle(_, _, _, _, arms, _, _) =>
+      append(map(\(a) -> a.request.op.owner, arms), inner)
+    _ => inner
+
+-- An operation is declared when a linked function names its effect or
+-- answers one of its operations.
+fn note_owner(
+  owners : Map(String, Unit),
+  found : Map(String, Unit),
+  token : Json
+) : Map(String, Unit) =
+  match token of
+    JStr(s) if set_member(s, owners) => set_insert(s, found)
+    _ => found
+
+-- Core token arrays can contain hundreds of thousands of entries. Copy
+-- each fragment once, retaining Json's scalar encoding and sorted keys.
+fn comma_list(parts : List(String)) =
+  match parts of
+    [] => ""
+    x :: rest => concat_all(x :: map(\(part) -> concat(",", part), rest))
+
+fn encode_document(j : Json) : String =
+  match j of
+    JArr(xs) => "[{comma_list(map(encode_document, xs))}]"
+    JObj(fields) =>
+      let ordered = map_to_list(map_from_list(fields))
+      let members =
+        map(\(p) -> "{encode(JStr(fst(p)))}:{encode_document(snd(p))}", ordered)
+      "\{{comma_list(members)}\}"
+    _ => encode(j)
+
 -- | Check the linked functions and encode a complete module as JSON.
 pub fn document(
   ops : List(Operation),
-  data : List(DataDef),
+  declared : List(DataDef),
   entries : List((CoreFn, Span))
 ) : String ! {Refusal} =
+  let data = filter(\(d) -> not(d.name == wired_nullable), declared)
   let functions = map(fst, entries)
-  let records =
-    map(\(entry) -> record_function(functions, fst(entry), snd(entry)), entries)
+  let streams = map(\(f) -> linked_tokens(functions, f), functions)
+  let owners = set_from_list(map(\(op) -> op.owner, ops))
+  let named = foldl(
+      \(found, tokens) -> foldl(\(acc, t) -> note_owner(owners, acc, t), found, tokens),
+      set_from_list(concat_map(\(f) -> answered(f.body), functions)),
+      streams,
+    )
+  let live = filter(\(op) -> set_member(op.owner, named), ops)
+  let records = zip_with(
+      \(tokens, entry) -> JObj([("span", JArr([JInt(snd(entry).lo), JInt(snd(entry).hi)])), ("tokens", JArr(tokens))]),
+      streams,
+      entries,
+    )
+  let rows = any(\(d) -> not(is_nil(d.rows)), data)
+    || any(\(op) -> not(is_nil(op.rows)), live)
   let fields =
-    match (data, ops) of
+    match (data, live) of
+      _ if rows =>
+        let tokens = exec_writer(\() -> kinded_declarations(data, live))
+        [("schema", JStr("prism.typed-core/4")), ("declarations", JArr(tokens))]
       (_, _ :: _) =>
-        let tokens = exec_writer(\() -> declarations(data, ops))
+        let tokens = exec_writer(\() -> declarations(data, live))
         [("schema", JStr("prism.typed-core/3")), ("declarations", JArr(tokens))]
       ([], []) => [("schema", JStr("prism.typed-core/1"))]
       _ =>
         let tokens = exec_writer(\() -> vector(write_data, data))
         [("schema", JStr("prism.typed-core/2")), ("declarations", JArr(tokens))]
-  encode(JObj(Cons(("functions", JArr(records)), fields)))
+  encode_document(JObj(Cons(("functions", JArr(records)), fields)))
 
-fn record_function(
-  fs : List(CoreFn),
-  f : CoreFn,
-  span : Span
-) : Json ! {Refusal} =
+fn linked_tokens(fs : List(CoreFn), f : CoreFn) : List(Json) ! {Refusal} =
   match verify_in(fs, f) of
     Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
-    Ok(_) =>
-      let tokens = exec_writer(\() -> write_function(f))
-      JObj([
-          ("span", JArr([JInt(span.lo), JInt(span.hi)])),
-          ("tokens", JArr(tokens)),
-        ])
+    Ok(_) => exec_writer(\() -> write_function(f))

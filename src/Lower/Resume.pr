@@ -1,0 +1,46 @@
+-- | Recognize one lexical use of the resumption in tail position.
+import Core (..)
+import Data.Name (bound_name)
+import Lower.Analysis (Analysis, direct, immediate_node)
+import Optimize.Facts (inspect, uses)
+
+-- | The prefix stays in order and the final application keeps its argument.
+pub type Tail = Answer(Value) | Before(Comp, Local, Tail)
+
+-- | Bind the word directly only when the right hand side cannot suspend.
+pub fn strict(facts : Analysis, node : CompNode) =
+  match node of
+    Direct(name, _, _, _, _) => direct(facts, name)
+    _ => immediate_node(node)
+
+fn recognize(
+  facts : Analysis,
+  cleanup : Bool,
+  k : Local,
+  c : Comp
+) : Option(Tail) =
+  match c.node of
+    Bind(a, x, rest) =>
+      -- A suspension in the prefix could discard the clause before it
+      -- resumes. Keep the abandonment guard if cleanup might then be owed.
+      if cleanup && not(strict(facts, a.node)) then
+        None
+      else
+        match recognize(facts, cleanup, k, rest) of
+          None => None
+          Some(tail) => Some(Before(a, x, tail))
+    App(g, [arg]) =>
+      match g.node of
+        Force(Var(key, _, [])) if key == bound_name(k.binder) =>
+          Some(Answer(arg))
+        _ => None
+    _ => None
+
+-- | Count uses under thunks too. A captured or repeated resume needs the
+-- ordinary closure even when the final application looks like a tail call.
+pub fn tail_resume(facts : Analysis, cleanup : Bool, arm : ClauseBody) =
+  let key = bound_name(arm.resume.binder)
+  if uses(inspect(arm.body), key) == 1 then
+    recognize(facts, cleanup, arm.resume, arm.body)
+  else
+    None

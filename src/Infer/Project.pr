@@ -1,30 +1,59 @@
 -- | Resolve the source graph and check its dependency groups in order.
 
 import Coverage (..)
-import Elaborate.Effects (operations_of, cell_operations, failure_operation)
-import Elaborate (elaborate_module, ModuleInput)
+import Elaborate.Effects (
+  operations_of, cell_operations, failure_operation, exit_operations,
+  alias_operation
+)
+import Elaborate (elaborate_module)
+import Core (Operation)
+import HIR (ModuleInput)
 import Refusal (Refusal, reject, attempt)
 import Desugar (desugar_decl)
-import Resolve (ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types, missing_signature_names)
+import Deriving (derive_unknown)
+import Resolve (
+  ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types,
+  missing_signature_names, intercepts_output
+)
 import Control.Fresh (Fresh, gensym)
 import Data.Map (map_from_list, map_lookup)
 import Data.Maybe (unwrap_or)
-import Data.Set (set_from_list, set_size, set_member)
+import Data.Set (set_from_list, set_size, set_member, set_insert)
 import Data.Graph (graph_from_edges, graph_reachable)
 import Data.Foldable (length, all, any, elem)
 import Data.List (..)
 import Data.Result (map_result)
-import Data.String (str_join)
+import Data.String (str_join, split)
 import Syntax.Ast (..)
 import Primitives (primitive_names)
 import Solve (..)
-import Infer.Environment (CtorInfo, EnvEntry, BScope, lookup_scheme, scope_items, string_member, global_pair, indexed_globals)
-import Infer.Annotation (annotation_scope, item_decls, item_data, row_kind_data_names, FieldScope, ctor_infos, ctor_env, op_env)
+import Infer.Environment (
+  CtorInfo, EnvEntry, BScope, lookup_scheme, scope_items, string_member,
+  global_pair, indexed_globals, loop_break_op, loop_continue_op
+)
+import Syntax.Walk (expr_children)
+import Infer.Annotation (
+  annotation_scope, item_decls, item_data, FieldScope, ctor_infos, ctor_env,
+  op_env
+)
 import Infer.Eligibility (variable_names, refusal)
+import Infer.Handler (handler_ops)
+import Infer.Wellformed (declaration_faults)
+import Infer.Scoped (scoped_faults)
 import Infer.Instance (Inferred, publish, project)
 import Infer.Expression (generated_call, state_lambda)
-import Infer.Declaration (components, infer_group_nodes, SourceDecl, support_solutions, publish_solution)
-import Infer.Module (Export, nominal_names, public_value, import_spellings, imports_of, imported_scope, exported_ctors, exported_operations, method_exports, module_instances, imported_instance, instance_items, instance_issues, with_instances, infer_modules, library_pass, diagnostic, failure_status, MethodScope, check_methods, scheme_line, library_audit, ModuleContext, prepare_module, source_item, import_errors, canonical_import, class_methods, primitive_env, with_failure, Implementation, method_bodies)
+import Infer.Declaration (
+  components, infer_group_nodes, SourceDecl, support_solutions, publish_solution
+)
+import Infer.Module (
+  Export, nominal_names, public_value, import_spellings, imports_of,
+  imported_scope, exported_ctors, exported_operations, method_exports,
+  module_instances, imported_instance, instance_items, instance_issues,
+  with_instances, infer_modules, library_pass, diagnostic, failure_status,
+  MethodScope, check_methods, scheme_line, library_audit, ModuleContext,
+  prepare_module, source_item, import_errors, canonical_import, class_methods,
+  primitive_env, with_failure, Implementation, method_bodies, prelude_values
+)
 
 -- | Check the entry module against its dependencies and prelude.
 pub fn infer_program(
@@ -39,17 +68,17 @@ pub fn infer_program(
       prelude,
       FieldScope {
         annotations = annotation_scope(prelude),
-        rows = [],
         declarations = item_data(prelude)
       },
       [],
     )
   let initial = with_failure(primitive_env(types, []))
-  let standard = concat_map(module_instances, deps.library)
+  let standard =
+    concat_map(\(m) -> module_instances(m, deps.library), deps.library)
   let builtin = concat_map(\(i) -> instance_items([], i), item_data(prelude))
   let initial_scope = Cons(
       BScope(append(standard, append(builtin, prelude))),
-      class_methods(prelude, ctor_env(wired, op_env(prelude, [], initial))),
+      class_methods(prelude, ctor_env(wired, op_env(prelude, initial))),
     )
   -- The prelude and its implicit imports depend on one another. Seed
   -- library inference with closed helpers, then retry the remaining bodies
@@ -68,7 +97,7 @@ pub fn infer_program(
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
   let own = concat_map(\(i) -> imported_instance([], i), items)
-  let imported = concat_map(module_instances, deps.modules)
+  let imported = concat_map(\(m) -> module_instances(m, modules), deps.modules)
   let project_env = with_instances(base, append(own, imported))
   let headers =
     concat_map(\(m) -> source_headers(m, modules, wired, project_env), files)
@@ -79,7 +108,8 @@ pub fn infer_program(
       wired = wired,
       base = project_env,
       exports = append(headers, exports),
-      entry = deps.entry
+      entry = deps.entry,
+      implicit = filter(is_import, prelude)
     }
   let prelude_scope = MethodScope {
     env = append(implicit, base),
@@ -100,7 +130,10 @@ pub fn infer_program(
         concat_map(\(i) -> import_errors(i, deps.library, exports, []), prelude)
       let core = library_audit(
           mode,
-          ModuleSource { path = "<prelude>", items = prelude },
+          ModuleSource {
+            path = "<prelude>",
+            items = filter(written_item, prelude)
+          },
           (ds, append(seeds, retry)),
           append(
               errors,
@@ -120,7 +153,7 @@ pub fn infer_program(
         Ok(render_coverage(append(support, files_checked)))
       elif not(is_nil(failures)) then
         Err(str_join("\n", failures))
-      elif mode == CoreCoverage || mode == EmitCore then
+      elif elaborates(mode) then
         emit_report(project, mode, (plans, run), prelude, prelude_scope)
       else
         Ok(render_lines(mode, support, run))
@@ -145,13 +178,57 @@ fn render_lines(mode : ReportMode, support : List(Audit), run : Run) =
       lines
   Report { text = str_join("\n", output), complete = true }
 
--- Primitive dictionaries are built directly in Core. These instances
--- instead use the implementation and helper functions from the prelude.
+-- Equality, ordering and rendering of the common scalars are built
+-- directly in Core. Every other prelude instance of a first-order class
+-- uses the implementation and helper functions from the prelude.
+-- The operations the loop control keywords of a body perform.
+fn exit_names(e : Sp(Expr)) : List(String) =
+  match e.node of
+    EBreak => [loop_break_op]
+    EContinue => [loop_continue_op]
+    EHandle(_, arms, _) | ENamedHandle(_, _, arms) =>
+      append(handler_ops(arms), concat_map(exit_names, expr_children(e)))
+    _ => concat_map(exit_names, expr_children(e))
+
 fn standard_method(item : Item) =
   match item of
-    IInstance { head = TyTuple(_), .. } => true
-    IInstance { head = TyCon(n, _), cls = c, .. } => n == "List" && c == "Show"
-    IInstance { head = TyStr, cls = c, .. } => c == "Show"
+    IInstance { head = h, cls = c, .. } => standard_instance(h, c)
+    _ => false
+
+-- The prelude classes whose parameter stands for a type constructor.
+fn constructor_classes(prelude : List(Item)) : List(String) =
+  concat_map(
+      \(i) -> match i of { IClass { name = n, param = p, methods = ms, .. } if any(\(m : Method) -> applies(p, m.ty), ms) => [n], _ => [] },
+      prelude,
+    )
+
+fn applies(param : String, t : Ty) : Bool =
+  match t of
+    TyApp(n, ts) => n == param || any(\(x) -> applies(param, x), ts)
+    TyCon(_, ts) | TyTuple(ts) => any(\(x) -> applies(param, x), ts)
+    TyFun(args, _, ret) => any(\(x) -> applies(param, x), Cons(ret, args))
+    _ => false
+
+-- An instance of such a class is linked when the program calls one of
+-- its methods by name.
+fn lifted_method(
+  classes : List(String),
+  called : Map(String, Unit),
+  item : Item
+) : Bool =
+  match item of
+    IInstance { cls = c, decls = ds, .. } =>
+      elem(c, classes) && any(\(d : Decl) -> set_member(d.name, called), ds)
+    _ => false
+
+fn standard_instance(head : Ty, cls : String) =
+  match head of
+    TyTuple(_) => true
+    TyCon(n, _) => n == "List" && cls == "Show"
+    TyStr => cls == "Show" || cls == "Hash"
+    TyFloat | TyI64 | TyU64 => not(cls == "Show")
+    TyChar => cls == "Ord" || cls == "Hash"
+    TyInt | TyBool | TyUnit => not(cls == "Eq" || cls == "Ord" || cls == "Show")
     _ => false
 
 fn qualify_method(owner : String, m : Implementation) =
@@ -165,6 +242,18 @@ fn methods_for(
   method_bodies(
       p.source.items,
       { p.methods | env = append(solved, p.methods.env) },
+    )
+
+-- A library instance outside the supported surface gives no dictionary.
+-- A program that needs it is refused where the dictionary is requested.
+fn library_methods(
+  p : FilePlan,
+  solved : List(EnvEntry)
+) : List(Implementation) ! {Fresh} =
+  let scope = { p.methods | env = append(solved, p.methods.env) }
+  concat_map(
+      \(i) -> match attempt(\() -> method_bodies([i], scope)) of { Ok(ms) => ms, Err(_) => [] },
+      p.source.items,
     )
 
 fn method_helpers(
@@ -181,6 +270,92 @@ fn method_helpers(
     Err(e) => reject(diagnostic(e))
     Ok(done) => zip(inputs, map(snd, done))
 
+-- The classes a project file declares, under the path its importers use.
+fn class_items(entry : String, p : FilePlan) : List((String, Item)) =
+  let path =
+    if p.source.path == entry then
+      ""
+    else
+      p.source.path
+  concat_map(
+      \(i) -> match i of { IClass { .. } => [(path, i)], _ => [] },
+      p.source.items,
+    )
+
+type ClassMethods = ClassMethods {
+  owner: String,
+  parents: List(String),
+  names: List(String)
+}
+
+fn roster_entry(i : Item) : List(ClassMethods) =
+  match i of
+    IClass { name = n, supers = ps, methods = ms, .. } =>
+      let names = map(\(m : Method) -> m.name, ms)
+      [ClassMethods { owner = n, parents = ps, names = names }]
+    _ => []
+
+fn method_roster(prelude : List(Item)) : List(ClassMethods) =
+  concat_map(roster_entry, prelude)
+
+fn class_ancestors(classes : List(ClassMethods), key : String) : List(String) =
+  concat_map(\(c : ClassMethods) -> ancestors_through(classes, key, c), classes)
+
+fn ancestors_through(
+  classes : List(ClassMethods),
+  key : String,
+  c : ClassMethods
+) : List(String) =
+  if c.owner == key then
+    concat_map(\(p) -> Cons(p, class_ancestors(classes, p)), c.parents)
+  else
+    []
+
+-- A constraint on a class asks its caller for the methods of every
+-- superclass, so calling one method of a class calls for those as well.
+fn inherited_calls(
+  prelude : List(Item),
+  called : Map(String, Unit)
+) : Map(String, Unit) =
+  let classes = method_roster(prelude)
+  let live = filter(
+      \(c : ClassMethods) -> any(\(m) -> set_member(m, called), c.names),
+      classes,
+    )
+  let above =
+    concat_map(\(c : ClassMethods) -> class_ancestors(classes, c.owner), live)
+  let extra =
+    concat_map(\(c : ClassMethods) -> inherited_names(above, c), classes)
+  foldr(\(n, acc) -> set_insert(n, acc), called, extra)
+
+fn inherited_names(above : List(String), c : ClassMethods) : List(String) =
+  if elem(c.owner, above) then
+    c.names
+  else
+    []
+
+-- Every name the program's bodies and instance methods mention.
+fn called_names(plans : List(FilePlan), run : Run) : Map(String, Unit) =
+  set_from_list(
+      append(
+          concat_map(
+              \(p) -> variable_names(p.decl.body),
+              append(run.extra, concat_map(inputs_of, plans)),
+            ),
+          concat_map(\(p) -> instance_calls([], [], p), plans),
+        ),
+    )
+
+-- The operations a file declares, spelled with its module in front unless
+-- the file is the entry.
+fn file_operations(entry : String, p : FilePlan) : List(Operation) =
+  let prefix =
+    if p.source.path == entry then
+      ""
+    else
+      "{p.source.path}."
+  concat_map(\(i) -> operations_of(prefix, p.methods.env, i), p.source.items)
+
 fn emit_project(
   project : Project,
   mode : ReportMode,
@@ -190,62 +365,81 @@ fn emit_project(
 ) : String ! {Fresh, Refusal} =
   let (plans, run) = solved
   let (sources, library) = split_at(length(project.files), plans)
-  let standard = method_bodies(filter(standard_method, prelude), prelude_scope)
+  let called = inherited_calls(prelude, called_names(plans, run))
+  let lifted = constructor_classes(prelude)
+  let standard = method_bodies(
+      filter(
+          \(i) -> standard_method(i) || lifted_method(lifted, called, i),
+          prelude,
+        ),
+      prelude_scope,
+    )
   let imported = concat_map(
-      \(p) -> map(\(m) -> qualify_method(p.source.path, m), methods_for(p, run.solved)),
+      \(p) -> map(\(m) -> qualify_method(p.source.path, m), library_methods(p, run.solved)),
       library,
     )
   let helpers = method_helpers(standard, prelude, prelude_scope)
   let methods = concat_map(\(p) -> methods_for(p, run.solved), sources)
-  let ops = concat_map(
-      \(p) -> concat_map(\(i) -> operations_of(if p.source.path == project.entry then "" else "{p.source.path}.", p.methods.env, i), p.source.items),
-      plans,
-    )
+  let ops = concat_map(\(p) -> file_operations(project.entry, p), plans)
   let world = Cons(
       failure_operation(),
-      concat_map(\(i) -> operations_of("", prelude_scope.env, i), prelude),
+      append(
+          exit_operations(),
+          concat_map(\(i) -> operations_of("", prelude_scope.env, i), prelude),
+        ),
     )
+  -- A handled name the program declares itself is not the world's.
+  let own = set_from_list(map(\(op) -> op.name, ops))
   let used = set_from_list(
       concat_map(
-          \(p) -> variable_names(p.decl.body),
+          \(p) -> append(variable_names(p.decl.body), filter(\(n) -> not(set_member(n, own)), exit_names(p.decl.body))),
           append(run.extra, concat_map(inputs_of, plans)),
         ),
     )
   let world_handler = any(\(d) -> d.decl.name == "run_io", run.extra)
+  let reached =
+    \(n : String) -> set_member(n, called) && not(set_member(n, own))
+  let wanted =
+    \(op : Operation) -> set_member(op.name, used) || reached(op.name)
+  let printing = intercepts_output(project.modules)
   let operations = append(
       ops,
-      filter(\(op) -> set_member(op.name, used) || world_handler, world),
+      filter(
+          \(op) -> world_handler || wanted(op) || printing && op.owner == "Output",
+          world,
+        ),
     )
   let cells =
     concat_map(\(p) -> concat_map(cell_operations, snd(p).cells), run.checked)
-  let folds = fold_inputs(library)
-  let concrete = concat_map(\(input) -> list_evidence(input, run.solved), folds)
-  let replaced = set_from_list(map(fst, concrete))
-  let checked = append(
-      concrete,
-      filter(\(p) -> not(set_member(fst(p), replaced)), run.checked),
+  let declared = append(ops, world)
+  let aliases = concat_map(
+      \(p) -> map(\(a) -> alias_operation(declared, a), snd(p).aliases),
+      run.checked,
     )
   let input =
     ModuleInput {
-      ops = append(operations, cells),
+      ops = append(operations, append(cells, aliases)),
       wired = append(project.wired, concat_map(\(p) -> p.local, library)),
       items = concat_map(\(p) -> p.source.items, sources),
       inputs = concat_map(inputs_of, sources),
       library = append(concat_map(inputs_of, library), run.extra),
-      checked = checked,
+      checked = run.checked,
       owned = concat_map(\(p) -> p.local, sources),
       implementations = methods,
       helpers = helpers,
       methods = append(map(\(m) -> qualify_method("$prelude", m), standard), imported),
       declarations = append(
           map(\(i) -> ("", i), prelude),
-          concat_map(
-              \(p) -> map(\(i) -> (p.source.path, i), p.source.items),
-              library,
+          append(
+              concat_map(
+                  \(p) -> map(\(i) -> (p.source.path, i), p.source.items),
+                  library,
+                ),
+              concat_map(\(p) -> class_items(project.entry, p), sources),
             ),
         )
     }
-  elaborate_module(input, mode == CoreCoverage)
+  elaborate_module(input, mode)
 
 fn audit_errors(report : Audit) : List(String) =
   let errors = append(report.issues, concat_map(body_error, report.findings))
@@ -262,7 +456,8 @@ type Project = Project {
   wired: List(CtorInfo),
   base: List(EnvEntry),
   exports: List(Export),
-  entry: String
+  entry: String,
+  implicit: List(Item)
 }
 
 -- Headers for data and operations do not depend on inferred function
@@ -289,20 +484,26 @@ type FilePlan = FilePlan {
   issues: List(String)
 }
 
--- Follow resolved calls so a local function named like a capability does
--- not trigger the implicit world handler.
+-- Reachability follows resolved calls, and the trigger is the spelling: a
+-- reached declaration that names a capability wrapper anywhere, a local
+-- binder included, asks for the implicit world handler. The reference
+-- compiler decides on spellings, and the backend accepts some programs
+-- only in the wrapped shape.
 fn world_entry(
   owner : String,
-  inputs : List(SourceDecl)
-) : List(SourceDecl) ! {Fresh} =
+  printing : Bool,
+  plans : List(FilePlan),
+  beyond : (Unit) -> List(FilePlan) ! {Fresh, Refusal}
+) : List(SourceDecl) ! {Fresh, Refusal} =
   let key = "{owner}.main"
+  let inputs = concat_map(inputs_of, plans)
   match filter(\(d) -> d.decl.name == key, inputs) of
     [entry] =>
-      let edges = concat_map(
-          \(d) -> map(\(n) -> (d.decl.name, n), variable_names(d.decl.body)),
-          inputs,
-        )
-      let reachable = graph_reachable(graph_from_edges(edges), key)
+      let printers =
+        if printing then
+          ["print", "println"]
+        else
+          []
       let wrappers = [
           "read_int",
           "read_line",
@@ -316,8 +517,8 @@ fn world_entry(
           "arg",
           "args",
         ]
-      if (any(\(w) -> string_member(w, reachable), wrappers)
-          && not(lookup_scheme("run_io", entry.scope) == None)) then
+      if (not(lookup_scheme("run_io", entry.scope) == None)
+          && reaches_world(owner, append(printers, wrappers), plans, beyond)) then
         let body =
           generated_call("run_io", [state_lambda(gensym("@"), entry.decl.body)])
         map(
@@ -327,6 +528,76 @@ fn world_entry(
       else
         inputs
     _ => inputs
+
+-- The declarations of the project answer first. A call that leaves them
+-- is followed into the modules it reaches only when they did not.
+fn reaches_world(
+  owner : String,
+  triggers : List(String),
+  plans : List(FilePlan),
+  beyond : (Unit) -> List(FilePlan) ! {Fresh, Refusal}
+) : Bool ! {Fresh, Refusal} =
+  let key = "{owner}.main"
+  let inputs = concat_map(inputs_of, plans)
+  let near =
+    graph_reachable(graph_from_edges(concat_map(body_edges, inputs)), key)
+  let own = map(\(d : SourceDecl) -> d.decl.name, inputs)
+  if spells_world(owner, triggers, near, plans) then
+    true
+  elif (all(\(n) -> string_member(n, own) || final_segment(n) == n, near)) then
+    false
+  else
+    let wider = append(plans, beyond(()))
+    let far = graph_reachable(
+        graph_from_edges(concat_map(body_edges, concat_map(inputs_of, wider))),
+        key,
+      )
+    spells_world(owner, triggers, far, wider)
+
+fn spells_world(
+  owner : String,
+  triggers : List(String),
+  reached : List(String),
+  plans : List(FilePlan)
+) : Bool =
+  let live = set_from_list(reached)
+  any(
+      \(plan : FilePlan) -> any(\(m) -> member_spells(owner, triggers, live, m), plan.members),
+      plans,
+    )
+
+-- A name another module's declaration answers is not the prelude's wrapper,
+-- whatever it is spelled. The entry file shares the prelude's namespace.
+fn member_spells(
+  owner : String,
+  triggers : List(String),
+  live : Map(String, Unit),
+  m : (Decl, Result(SourceDecl, Verdict))
+) : Bool =
+  match m of
+    (d, Ok(input)) if set_member(input.decl.name, live) =>
+      let spelled = spelled_names(d.body)
+      let elsewhere = concat_map(
+          \(n) -> module_answer(owner, n),
+          spelled_names(input.decl.body),
+        )
+      any(
+          \(w) -> string_member(w, spelled) && not(string_member(w, elsewhere)),
+          triggers,
+        )
+    _ => false
+
+fn module_answer(owner : String, key : String) : List(String) =
+  let last = final_segment(key)
+  if last == key || key == "{owner}.{last}" then
+    []
+  else
+    [last]
+
+fn spelled_names(e : Sp(Expr)) : List(String) =
+  match e.node of
+    EVar(n) => [n]
+    _ => concat_map(spelled_names, expr_children(e))
 
 fn inputs_of(plan : FilePlan) : List(SourceDecl) =
   concat_map(\(p) -> accepted(snd(p)), plan.members)
@@ -392,80 +663,147 @@ fn import_key(i : Item) : List(String) =
     IImport { path = parts, .. } => [str_join(".", parts)]
     _ => []
 
--- The prelude implements Foldable(List) by forwarding to Data.List.
--- Retain the source body of each combinator and check its specialized
--- signature again. The generic scheme remains in scope for all callers.
-let folds_module = "Data.Foldable"
+fn is_import(i : Item) : Bool = not(is_nil(import_key(i)))
 
-let list_module = "Data.List"
-
-fn fold_inputs(library : List(FilePlan)) =
-  concat_map(inputs_of, filter(\(p) -> p.source.path == folds_module, library))
-
-fn list_fold(d : Decl) : Option(Decl) =
-  let ECall(head, args) = d.body.node else None
-  let EVar(method) = head.node else None
-  let target =
-    if method == "fold_l" then
-      Some("{list_module}.foldl")
-    elif method == "fold_r" then
-      Some("{list_module}.foldr")
-    else
-      None
-  let Some(key) = target else None
-  let (folds, rest) = partition(\(c) -> c.cls == "Foldable", d.constraints)
-  let [Constraint { ty = TyVar(f), .. }] = folds else None
-  let params = map(
-      \(p) -> match p.ty of { Some(TyApp(k, ts)) if k == f => { p | ty = Some(TyCon("List", ts)) }, _ => p },
-      d.params,
-    )
-  let body = { d.body | node = ECall({ head | node = EVar(key) }, args) }
-  Some({ d | body = body, params = params, constraints = rest })
-
-fn list_evidence(
-  input : SourceDecl,
-  solved : List(EnvEntry)
-) : List((String, Inferred)) ! {Fresh, Refusal} =
-  match list_fold(input.decl) of
-    None => []
-    Some(d) =>
-      let local = { input | decl = d, scope = append(solved, input.scope) }
-      match run_tc(\() -> infer_group_nodes([local], true)) of
-        Err(err) => reject("{d.name}: {diagnostic(err)}")
-        Ok(done) => done
-
-fn module_edges(m : ModuleSource) =
-  let edges = map(\(key) -> (m.path, key), concat_map(import_key, m.items))
-  if m.path == folds_module then
-    Cons((m.path, list_module), edges)
-  else
-    edges
-
-fn library_declaration(i : Item) =
+-- A type the language provides stands among the prelude's items, though
+-- no library file declares it and no report should count it.
+fn written_item(i : Item) : Bool =
   match i of
-    IEffect { .. } | IData { .. } => true
-    IInstance { cls = c, .. } => c == "Eq" || c == "Ord" || c == "Show"
+    IData { name = n, .. } => not(string_member(n, primitive_names()))
+    _ => true
+
+-- The declarations a file can call besides its own: the prelude's and
+-- those of the modules it imports.
+fn visible_items(m : ModuleSource, project : Project) : List(Item) =
+  let wanted = concat_map(import_key, m.items)
+  let reached = filter(
+      \(x : ModuleSource) -> elem(x.path, wanted),
+      append(project.files, project.modules),
+    )
+  append(
+      scope_items(project.base),
+      concat_map(\(x : ModuleSource) -> x.items, reached),
+    )
+
+-- The entry file sees what the prelude imports, below its own imports
+-- and below the prelude's own declarations. No other module does.
+fn entry_module(m : ModuleSource, project : Project) : ModuleSource =
+  { m | path = "", items = append(m.items, project.implicit) }
+
+fn implicit_imports(
+  m : ModuleSource,
+  project : Project
+) : List((String, String)) =
+  if m.path == project.entry then
+    let declared = set_from_list(
+        map(fst, concat_map(global_pair, prelude_values(project.base))),
+      )
+    filter(
+        \(p) -> not(set_member(fst(p), declared)),
+        map(canonical_import, imports_of(project.implicit, project.exports)),
+      )
+  else
+    []
+
+-- A library instance is linked when the program can reach one of its
+-- methods by name. The standard classes are reached by derived code.
+fn library_declaration(called : Map(String, Unit), i : Item) =
+  match i of
+    IEffect { .. } | IData { .. } | IClass { .. } => true
+    IInstance { cls = c, decls = ds, .. } =>
+      elem(c, ["Eq", "Ord", "Show"])
+        || any(\(d) -> set_member(d.name, called), ds)
     _ => false
 
-fn instance_edges(root : String, m : ModuleSource) =
+fn final_segment(key : String) : String =
+  match last(split(ord('.'), key)) of
+    Some(name) => name
+    None => key
+
+-- A method names a function of its own module, or one the module imports.
+fn instance_edges(
+  root : String,
+  called : Map(String, Unit),
+  modules : List(Export),
+  m : ModuleSource
+) =
+  let imports =
+    map_from_list(map(canonical_import, imports_of(m.items, modules)))
   let methods = concat_map(
       \(i) -> match i of { IInstance { decls = ds, .. } => ds, _ => [] },
-      filter(library_declaration, m.items),
+      filter(\(i) -> library_declaration(called, i), m.items),
     )
   let calls = concat_map(\(d) -> variable_names(d.body), methods)
-  map(\(key) -> (root, "{m.path}.{key}"), calls)
+  map(
+      \(key) -> (root, unwrap_or("{m.path}.{key}", map_lookup(key, imports))),
+      calls,
+    )
 
-fn library_slice(p : FilePlan, used : Map(String, Unit)) : List(FilePlan) =
+-- A prelude instance the program calls reaches the library functions
+-- its methods are written with.
+fn lifted_edges(
+  root : String,
+  called : Map(String, Unit),
+  prelude : List(Item),
+  modules : List(Export)
+) : List((String, String)) =
+  let imports =
+    map_from_list(map(canonical_import, imports_of(prelude, modules)))
+  let classes = constructor_classes(prelude)
+  let calls = concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => concat_map(\(d : Decl) -> variable_names(d.body), ds), _ => [] },
+      filter(\(i) -> lifted_method(classes, called, i), prelude),
+    )
+  -- A name the prelude both declares and imports is reached either way.
+  append(
+      map(\(key) -> (root, key), calls),
+      map(\(key) -> (root, unwrap_or(key, map_lookup(key, imports))), calls),
+    )
+
+fn library_slice(
+  p : FilePlan,
+  used : Map(String, Unit),
+  called : Map(String, Unit)
+) : List(FilePlan) =
   let members = filter(
       \(pair) -> set_member("{p.source.path}.{fst(pair).name}", used),
       p.members,
     )
-  let declarations = filter(library_declaration, p.source.items)
+  let declarations =
+    filter(\(i) -> library_declaration(called, i), p.source.items)
   if is_nil(members) && is_nil(declarations) && is_nil(p.local) then
     []
   else
     let source = { p.source | items = declarations }
     [{ p | members = members, source = source }]
+
+-- An instance method of the project reaches library functions too, by
+-- the name its file or the prelude imports them under.
+fn instance_calls(
+  prelude : List(Item),
+  modules : List(Export),
+  p : FilePlan
+) : List(String) =
+  let imports = map_from_list(
+      map(
+          canonical_import,
+          append(
+              imports_of(prelude, modules),
+              imports_of(p.source.items, modules),
+            ),
+        ),
+    )
+  let calls = concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => concat_map(\(d : Decl) -> variable_names(d.body), ds), _ => [] },
+      p.source.items,
+    )
+  append(
+      calls,
+      concat_map(
+          \(key) -> match map_lookup(key, imports) of { Some(name) => [name], None => [] },
+          calls,
+        ),
+    )
 
 fn body_edges(d : SourceDecl) =
   map(\(key) -> (d.decl.name, key), variable_names(d.decl.body))
@@ -480,38 +818,90 @@ fn prelude_edges(items : List(Item), modules : List(Export)) =
     )
   map(\(p) -> (fst(p), unwrap_or(snd(p), map_lookup(snd(p), imports))), edges)
 
-fn link_inputs(
+-- Every module the entry file reaches through its imports, the prelude's
+-- included.
+fn library_plans(
   prelude : List(Item),
-  project : Project,
-  sources : List(FilePlan)
+  project : Project
 ) : List(FilePlan) ! {Fresh, Refusal} =
   let opened =
     map(\(key) -> (project.entry, key), concat_map(import_key, prelude))
-  let graph =
-    graph_from_edges(append(opened, concat_map(module_edges, project.modules)))
+  let graph = graph_from_edges(
+      append(
+          opened,
+          concat_map(
+              \(m) -> map(\(key) -> (m.path, key), concat_map(import_key, m.items)),
+              project.modules,
+            ),
+        ),
+    )
   let reachable = set_from_list(graph_reachable(graph, project.entry))
   let own = set_from_list(map(\(m) -> m.path, project.files))
   let deps = filter(
       \(m) -> set_member(m.path, reachable) && not(set_member(m.path, own)),
       project.modules,
     )
-  let library = map(\(m) -> plan_file(m, project, CheckCoverage), deps)
-  let roots = concat_map(inputs_of, sources)
-  let folds = fold_inputs(library)
-  let extra = concat_map(
-      \(input) -> match list_fold(input.decl) of { Some(d) => body_edges({ input | decl = d }), None => [] },
-      folds,
+  map(\(m) -> plan_file(m, project, CheckCoverage), deps)
+
+-- The edges that exist only once the given calls are known to be made.
+fn called_edges(
+  root : String,
+  called : Map(String, Unit),
+  prelude : List(Item),
+  project : Project,
+  library : List(FilePlan)
+) : List((String, String)) =
+  append(
+      concat_map(
+          \(p) -> instance_edges(root, called, project.exports, p.source),
+          library,
+        ),
+      lifted_edges(root, called, prelude, project.exports),
     )
+
+fn link_inputs(
+  prelude : List(Item),
+  project : Project,
+  sources : List(FilePlan)
+) : List(FilePlan) ! {Fresh, Refusal} =
+  let library = library_plans(prelude, project)
+  let roots = concat_map(inputs_of, sources)
   let edges = append(
-      append(prelude_edges(prelude, project.exports), extra),
+      prelude_edges(prelude, project.exports),
       concat_map(body_edges, append(roots, concat_map(inputs_of, library))),
     )
   let root = "$project"
-  let providers = concat_map(\(p) -> instance_edges(root, p.source), library)
-  let start = append(providers, map(\(d) -> (root, d.decl.name), roots))
-  let used =
-    set_from_list(graph_reachable(graph_from_edges(append(start, edges)), root))
-  append(sources, concat_map(\(p) -> library_slice(p, used), library))
+  let start = append(
+      map(\(d) -> (root, d.decl.name), roots),
+      map(
+          \(key) -> (root, key),
+          concat_map(
+              \(p) -> instance_calls(prelude, project.exports, p),
+              sources,
+            ),
+        ),
+    )
+  let fixed = append(start, edges)
+  let found = \(called) -> called_edges(root, called, prelude, project, library)
+  let reach = \(called) -> graph_reachable(graph_from_edges(append(found(called), fixed)), root)
+  let called = settled_calls(prelude, reach, set_from_list([]))
+  let used = set_from_list(reach(called))
+  append(sources, concat_map(\(p) -> library_slice(p, used, called), library))
+
+-- A called method links the instances that implement it, and their bodies
+-- call further methods, so the called names grow until nothing new is
+-- reached.
+fn settled_calls(
+  prelude : List(Item),
+  reach : (Map(String, Unit)) -> List(String),
+  called : Map(String, Unit)
+) : Map(String, Unit) =
+  let next =
+    inherited_calls(prelude, set_from_list(map(final_segment, reach(called))))
+  if set_size(next) == set_size(called) then
+    called
+  else
+    settled_calls(prelude, reach, next)
 
 fn prelude_inputs(
   roots : List(SourceDecl),
@@ -539,6 +929,19 @@ fn prelude_inputs(
         ),
     )
 
+-- An instance method reaches prelude functions exactly as a declaration
+-- does, so its body is a root of the prelude link too.
+fn method_roots(
+  p : FilePlan,
+  env : List(EnvEntry),
+  ctors : List(CtorInfo)
+) : List(SourceDecl) =
+  let rooted = \(d) -> SourceDecl { decl = d, constant = false, scope = env, ctors = ctors, display = None }
+  concat_map(
+      \(i) -> match i of { IInstance { decls = ds, .. } => map(rooted, ds), _ => [] },
+      p.source.items,
+    )
+
 fn solve_project(
   project : Project,
   mode : ReportMode,
@@ -548,14 +951,25 @@ fn solve_project(
 ) : (List(FilePlan), Run) ! {Fresh, Refusal} =
   let sources = map(\(m) -> plan_file(m, project, mode), project.files)
   let plans =
-    if mode == EmitCore || mode == CoreCoverage then
+    if elaborates(mode) then
       link_inputs(prelude, project, sources)
     else
       sources
-  let roots = world_entry(project.entry, concat_map(inputs_of, plans))
+  let linked = elaborates(mode)
+  let roots = world_entry(
+      project.entry,
+      intercepts_output(project.modules),
+      plans,
+      \(_) -> if linked then [] else library_plans(prelude, project),
+    )
   let extra =
-    if mode == EmitCore || mode == CoreCoverage then
-      prelude_inputs(roots, prelude, env, ctors)
+    if elaborates(mode) then
+      prelude_inputs(
+          append(roots, concat_map(\(p) -> method_roots(p, env, ctors), plans)),
+          prelude,
+          env,
+          ctors,
+        )
     else
       []
   let inputs = append(roots, extra)
@@ -582,7 +996,7 @@ fn plan_file(
   mode : ReportMode
 ) : FilePlan ! {Fresh, Refusal} =
   let context = prepare_module(
-      if m.path == project.entry then { m | path = "" } else m,
+      if m.path == project.entry then entry_module(m, project) else m,
       project.modules,
       project.wired,
       project.base,
@@ -600,9 +1014,7 @@ fn check_group(
   mode : ReportMode
 ) : Run ! {Fresh, Refusal} =
   let inputs = map(\(p) -> source_input(fst(p).name, index, run.solved), group)
-  match (run_tc(
-        \() -> infer_group_nodes(inputs, mode == EmitCore || mode == CoreCoverage),
-      )) of
+  match run_tc(\() -> infer_group_nodes(inputs, elaborates(mode))) of
     Err(err) if mode == CheckCoverage =>
       let failures =
         map(\(d) -> (d.decl.name, failure_status(err, d.ctors, [])), inputs)
@@ -613,7 +1025,7 @@ fn check_group(
     Ok(done) =>
       let solved =
         foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
-      if mode == EmitCore || mode == CoreCoverage then
+      if elaborates(mode) then
         { run | solved = solved, checked = append(done, run.checked) }
       elif mode == CheckCoverage then
         let statuses = map(\(p) -> (fst(p), Checked), done)
@@ -708,7 +1120,6 @@ fn resolve_file(
   project : Project
 ) : FilePlan ! {Fresh} =
   let decls = item_decls(m.items)
-  let rows = row_kind_data_names(m.items)
   let own = concat_map(\(i) -> local_symbols(i, m.path), m.items)
   let globals = map(fst, concat_map(global_pair, context.scope))
   let values = concat_map(\(i) -> project_imports(i, project.files), m.items)
@@ -721,7 +1132,9 @@ fn resolve_file(
           nominal_names(scope_items(context.scope)),
         ),
     )
-  let missing = unknown_types(filter(is_header, m.items), known)
+  let absent = unknown_types(filter(is_header, m.items), known)
+  let underived = derive_unknown(m.items, absent)
+  let missing = filter(\(n) -> not(string_member(n, underived)), absent)
   let errors = concat_map(
       \(i) -> import_errors(i, project.modules, project.exports, project.files),
       m.items,
@@ -733,9 +1146,15 @@ fn resolve_file(
     else
       []
   let issues = append(
-      append(errors, clashes),
       append(
-          file_issues(m.items, missing, duplicate),
+          append(errors, clashes),
+          map(\(c) -> "unknown class in deriving: {c}", underived),
+        ),
+      append(
+          append(
+              file_issues(m.items, missing, duplicate),
+              scoped_faults(m.items, visible_items(m, project)),
+            ),
           instance_issues(
               m.items,
               context.local,
@@ -744,14 +1163,13 @@ fn resolve_file(
             ),
         ),
     )
-  let scope = module_scope(own, opened, globals)
+  let scope = module_scope(own, opened, implicit_imports(m, project), globals)
   let env = indexed_globals(context.scope)
   let bindings =
     MemberScope {
       scope = scope,
       env = env,
       ctors = context.ctors,
-      rows = rows,
       entry = m.path == project.entry,
       duplicate = duplicate,
       known = known
@@ -798,13 +1216,15 @@ fn file_issues(
       ["duplicate declaration"]
     else
       []
-  append(types, append(unsupported, duplicates))
+  append(
+      types,
+      append(unsupported, append(duplicates, declaration_faults(items))),
+    )
 
 type MemberScope = MemberScope {
   scope: Names,
   env: List(EnvEntry),
   ctors: List(CtorInfo),
-  rows: List(String),
   entry: Bool,
   duplicate: Bool,
   known: List(String)
@@ -817,7 +1237,6 @@ fn resolve_member(
   let scope = bindings.scope
   let env = bindings.env
   let ctors = bindings.ctors
-  let rows = bindings.rows
   let entry = bindings.entry
   let duplicate = bindings.duplicate
   let known = bindings.known
@@ -829,7 +1248,7 @@ fn resolve_member(
   elif duplicate then
     Err(Skipped("duplicate", "duplicate declaration in module"))
   else
-    match refusal(d, rows) of
+    match refusal(d) of
       Some((kind, _, reason)) => Err(Skipped(kind, reason))
       None =>
         match resolve_one(p, scope) of

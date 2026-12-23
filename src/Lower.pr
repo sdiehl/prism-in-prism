@@ -1,0 +1,291 @@
+-- | Reify checked Core into the post-effect input of the ownership pass.
+import Core (..)
+import Optimize.Facts (inspect)
+import Lower.Analysis (Analysis, analyze, unknown, direct)
+import Lower.Resume (Tail, Answer, Before, strict, tail_resume)
+import Lower.Terms (
+  node, term, ref, number, flag, unit, ret, tuple, bound, invoke, closure, call,
+  cond, binary, select, alternative, entry
+)
+import Lower.Drive (jump)
+import Lower.Steps (
+  done, perform, chain, ensure, helpers, install, forward, matching, caught,
+  finish, accept, resume_now, queue_layout
+)
+import Json (Json, JArr, JStr, JInt, JObj, JNull)
+import Refusal (Refusal, reject)
+import Data.Name (Name, bound_name, name_id)
+import Data.List (..)
+import Data.Map (map_lookup, map_from_list)
+import Data.Foldable (length, elem, any)
+import Syntax.Source (Span)
+
+type Context = Context {
+  facts: Analysis,
+  cleanup: Bool,
+  optimized: Bool,
+  ids: Map(String, Int),
+  cells: List(String)
+}
+
+fn index_ops(ops : List(Operation), i : Int) : List((String, Int)) =
+  match ops of
+    [] => []
+    op :: rest => (op.name, i) :: index_ops(rest, i + 1)
+
+fn identity_of(ctx : Context, name : String) : Int ! {Refusal} =
+  match map_lookup(name, ctx.ids) of
+    Some(i) => i
+    None => reject("missing operation {name}")
+
+fn variable(n : Name(LocalSpace)) = "v{name_id(n)}"
+
+fn binder(x : Local) = variable(bound_name(x.binder))
+
+fn slot(x : Option(Local)) =
+  match x of
+    None => JNull
+    Some(y) => JStr(binder(y))
+
+fn symbol(v : Variant) =
+  if v.parent == "OrNull" then
+    v.name
+  else
+    v.symbol
+
+fn lower_pattern(p : Branch) =
+  match p of
+    Otherwise => JStr("Wild")
+    Whole(x) => node("Var", JStr(binder(x)))
+    Split(xs) => term("Tuple", map(\(x) -> JStr(binder(x)), xs))
+    Unpack(v, _, xs) => term("Ctor", [JStr(symbol(v)), JArr(map(slot, xs))])
+
+fn operation(op : IntOp) =
+  match op of
+    IntAdd => "Add"
+    IntSub => "Sub"
+    IntMul => "Mul"
+    IntEq => "Eq"
+    IntNe => "Ne"
+    IntLt => "Lt"
+    IntGt => "Gt"
+    IntLe => "Le"
+    IntGe => "Ge"
+    IntDiv => "Div"
+    IntRem => "Rem"
+
+fn atom(ctx : Context, v : Value) : Json ! {Refusal} =
+  match v of
+    UnitVal => unit
+    IntVal(n) => number(n)
+    BoolVal(b) => flag(b)
+    TextVal(t) => node("Str", JStr(t))
+    WordVal(n) => node("U64", JInt(n))
+    LongVal(n) => node("I64", JInt(n))
+    Var(n, _, _) => ref(variable(n))
+    AsChar(x) | AsInt(x) => atom(ctx, x)
+    Product(_, vs) | Unboxed(_, vs) => tuple(atoms(ctx, vs))
+    Packed(vr, _, vs) =>
+      term("Ctor", [JStr(symbol(vr)), JInt(vr.tag), JArr(atoms(ctx, vs))])
+    Thunk(c) =>
+      match c.node of
+        Lam(_, params, body) => closure(map(binder, params), lower(ctx, body))
+        _ => closure([], lower(ctx, c))
+
+fn atoms(ctx : Context, vs : List(Value)) = map(\(v) -> atom(ctx, v), vs)
+
+fn sequence(
+  ctx : Context,
+  a : Comp,
+  x : Local,
+  body : Json,
+  raw : Bool
+) : Json ! {Refusal} =
+  if raw || strict(ctx.facts, a.node) then
+    bound(emit_body(ctx, a, true), binder(x), body)
+  else
+    chain(lower(ctx, a), binder(x), body)
+
+fn emit_tail(ctx : Context, tail : Tail) : Json ! {Refusal} =
+  match tail of
+    Answer(v) => resume_now(atom(ctx, v))
+    Before(a, x, rest) => sequence(ctx, a, x, emit_tail(ctx, rest), false)
+
+fn dispatch(ctx : Context, arms : List(ClauseBody)) : Json ! {Refusal} =
+  match arms of
+    [] => forward(ref("skip"))
+    arm :: rest =>
+      let op = arm.request.op
+      let params = map(binder, arm.params)
+      let tail =
+        if ctx.optimized then
+          tail_resume(ctx.facts, ctx.cleanup, arm)
+        else
+          None
+      let body =
+        match tail of
+          Some(t) => accept(params, emit_tail(ctx, t))
+          None =>
+            caught(
+                params,
+                binder(arm.resume),
+                lower(ctx, arm.body),
+                ctx.cleanup && not(elem(op.name, ctx.cells)),
+              )
+      matching(identity_of(ctx, op.name), body, dispatch(ctx, rest))
+
+fn masked(ctx : Context, names : List(String)) : Json ! {Refusal} =
+  match names of
+    [] => forward(ref("skip"))
+    name :: rest =>
+      let pass = bound(
+          binary("Add", ref("skip"), number(1)),
+          "more",
+          forward(ref("more")),
+        )
+      matching(identity_of(ctx, name), pass, masked(ctx, rest))
+
+fn io(name, vs) = term("Io", [JStr(name), JArr(vs)])
+
+-- A primitive can perform IO or fail, yet cannot suspend on a user
+-- operation. Keep its strict bind without allocating a resumption.
+fn immediate(ctx : Context, c : Comp) : Json ! {Refusal} =
+  match c.node of
+    Return(v) => ret(atom(ctx, v))
+    IntPrim(op, a, b) => binary(operation(op), atom(ctx, a), atom(ctx, b))
+    FloatPrim(op, a, b) =>
+      binary("{operation(op)}f", atom(ctx, a), atom(ctx, b))
+    Negate(v) =>
+      let kind =
+        if c.result == TFloat then
+          "Float"
+        elif c.result == TInt then
+          "Int"
+        else
+          "I64"
+      term("Neg", [JStr(kind), atom(ctx, v)])
+    PrintInt(v) => io("Print", [atom(ctx, v)])
+    PrintText(v) => io("PrintS", [atom(ctx, v)])
+    Newline => io("PrintNl", [])
+    Trap(Var(n, TString, _)) => io("Fatal", [ref(variable(n))])
+    Trap(v) => node("Error", atom(ctx, v))
+    BuiltinCall(op, vs) =>
+      let args = atoms(ctx, vs)
+      match (op.convention, args) of
+        (Unary, [x]) => term("FloatBuiltin", [JStr(op.name), x])
+        (Port, _) => io(op.name, args)
+        _ => term("StrBuiltin", [JStr(op.name), JArr(args)])
+    _ => reject("expected an immediate computation")
+
+fn target(name : String) =
+  if name == "main" then
+    "$lower.main"
+  else
+    name
+
+fn lower(ctx : Context, c : Comp) : Json ! {Refusal} = emit_body(ctx, c, false)
+
+-- Only named definitions and their statically known call sites change
+-- convention. Thunk bodies and indirect calls always use steps.
+fn emit_body(ctx : Context, c : Comp, raw : Bool) : Json ! {Refusal} =
+  match c.node of
+    Return(v) =>
+      if raw then
+        ret(atom(ctx, v))
+      else
+        done(atom(ctx, v))
+    Bind(a, x, b) => sequence(ctx, a, x, emit_body(ctx, b, raw), raw)
+    Direct(name, _, _, vs, _) =>
+      let invoked = call(target(name), atoms(ctx, vs))
+      if direct(ctx.facts, name) then
+        if raw then
+          invoked
+        else
+          bound(invoked, "result", done(ref("result")))
+      elif raw then
+        reject("missing direct calling convention for {name}")
+      else
+        jump(invoked)
+    IfThenElse(v, yes, no) =>
+      cond(atom(ctx, v), emit_body(ctx, yes, raw), emit_body(ctx, no, raw))
+    Switch(v, arms) =>
+      select(
+          atom(ctx, v),
+          map(
+              \(a) -> alternative(lower_pattern(fst(a)), emit_body(ctx, snd(a), raw)),
+              arms,
+            ),
+        )
+    _ if raw => immediate(ctx, c)
+    Perform(r, vs) =>
+      perform(identity_of(ctx, r.op.name), atoms(ctx, vs), ctx.cleanup)
+    Handle(a, x, ret_body, cleanup, arms, _, _) =>
+      let complete = bound(ret(ref("value")), binder(x), lower(ctx, ret_body))
+      let handled = install(lower(ctx, a), complete, dispatch(ctx, arms))
+      match cleanup of
+        None => handled
+        Some(_) if not(ctx.cleanup) =>
+          reject("missing finalizer in cleanup analysis")
+        Some(fin) => ensure(handled, closure([], lower(ctx, fin)))
+    Mask(names, body) =>
+      install(lower(ctx, body), done(ref("value")), masked(ctx, names))
+    Lam(_, xs, body) => ret(closure(map(binder, xs), lower(ctx, body)))
+    Force(v) =>
+      match c.result of
+        TFunction(_, _, _, _) => ret(atom(ctx, v))
+        _ => jump(invoke(atom(ctx, v), []))
+    App(g, vs) => jump(term("App", [lower(ctx, g), JArr(atoms(ctx, vs))]))
+    _ => bound(immediate(ctx, c), "result", done(ref("result")))
+
+fn definition(ctx : Context, fs : List(CoreFn), f : CoreFn) : Json ! {Refusal} =
+  match verify_in(fs, f) of
+    Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
+    Ok(_) =>
+      entry(
+          target(f.name),
+          map(binder, f.params),
+          emit_body(ctx, f.body, direct(ctx.facts, f.name)),
+        )
+
+fn layout(v : Variant) =
+  (symbol(v), JArr([JInt(v.tag), JInt(length(v.fields))]))
+
+-- | The runtime ABI is supplied separately by the toolchain.
+pub fn lower_module(
+  optimized : Bool,
+  cells : List(String),
+  ops : List(Operation),
+  data : List(DataDef),
+  entries : List((CoreFn, Span))
+) : Json ! {Refusal} =
+  let fs = map(fst, entries)
+  let facts =
+    if optimized then
+      analyze(fs)
+    else
+      unknown()
+  -- A request can escape through thunks and indirect calls. Only drop
+  -- abandonment when the entire linked module has no cleanup clauses.
+  let cleanup =
+    not(optimized) || any(\(f : CoreFn) -> inspect(f.body).finalizes, fs)
+  let ctx =
+    Context {
+      facts = facts,
+      optimized = optimized,
+      cleanup = cleanup,
+      ids = map_from_list(index_ops(ops, 0)),
+      cells = cells
+    }
+  let invoke_main = call(target("main"), [])
+  let start = entry(
+      "main",
+      [],
+      if direct(facts, "main") then invoke_main else finish(invoke_main),
+    )
+  let bodies =
+    append(start :: helpers(cleanup), map(\(f) -> definition(ctx, fs, f), fs))
+  let cs = concat_map(\(d) -> map(layout, d.variants), data)
+  JObj([
+      ("constructors", JObj(queue_layout :: cs)),
+      ("core", JObj([("fns", JArr(bodies))])),
+    ])

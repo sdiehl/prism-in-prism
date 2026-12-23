@@ -1,4 +1,3 @@
--- lint: allow-file(L0203)
 -- | Lexical bindings, constructor metadata and lookup precedence.
 
 import Control.Fresh (Fresh, gensym)
@@ -15,6 +14,12 @@ import Json (Json)
 -- and turns each into a coverage row, so the two ends are one table and a
 -- rename cannot silently turn a refusal into a disagreement.
 pub let want_t1_binding : String = "known T1 binding"
+
+-- | Operation a `break` performs, handled by the loop it leaves.
+pub let loop_break_op : String = "loop@break"
+
+-- | Operation a `continue` performs, handled around one run of a loop body.
+pub let loop_continue_op : String = "loop@continue"
 
 -- | Expected binding for a named handler instance.
 pub let want_instance = "known instance"
@@ -268,7 +273,9 @@ fn frame_metas(frame : List((String, List(VTy)))) : (List(Int), List(Int)) ! {So
 pub type Inputs = Inputs {
   params: List(VTy),
   result: VTy,
-  rows: List((String, Tail))
+  rows: List((String, Tail)),
+  ambient: Tail,
+  declared: List(Label)
 }
 
 -- | The lexical environment and shared inputs for one inference step.

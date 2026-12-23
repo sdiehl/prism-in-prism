@@ -1,0 +1,93 @@
+"""Hold the frontend to the reference compiler's verdict on its negative fixtures.
+
+A file the reference checker rejects must not elaborate. The table lists the
+files where the two still disagree, and it may only shrink: an unlisted
+disagreement fails, and so does a listed one that has gone away.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+RUST = ROOT.parent / "prism"
+FRONTEND = ROOT / "target/prism-in-prism"
+TABLE = Path(__file__).with_name("rejection.tsv")
+DEADLINE_SECONDS = 120
+WORKERS = 4
+COLUMNS = ["entry", "kind", "detail"]
+# A leak is a file the reference rejects and the frontend elaborates. A refusal
+# is a file the reference accepts and the frontend does not.
+LEAK, REFUSAL = "leak", "refusal"
+FOLDERS = [
+    "tests/cases",
+    "tests/cases/alloc_certificate/reject",
+    "tests/cases/callable_certificate/reject",
+    "tests/cases/linear_certificate/reject",
+    "tests/cases/shape",
+    "tests/cases/stack_certificate/reject",
+    "tests/fixtures/language/finally",
+    "tests/fixtures/language/soundness",
+    "tests/fixtures/programs/signature_rows",
+    "tests/fixtures/programs/unformatted/soundness",
+    "tests/fixtures/programs/unformatted/tc",
+    "tests/fixtures/programs/unformatted/verify",
+]
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+CODE = re.compile(r"\b[EL]\d{4}\b")
+NUMBER = re.compile(r"\d+")
+
+
+def run(command, env):
+    try:
+        done = subprocess.run(command, cwd=RUST, env=env, capture_output=True, text=True,
+                              errors="replace", timeout=DEADLINE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return 1, "deadline"
+    return done.returncode, ANSI.sub("", done.stdout + done.stderr)
+
+
+def verdict(compiler, entry):
+    rejected, said = run([compiler, "check", entry], dict(os.environ))
+    refused, reason = run([FRONTEND, "core", "--lib", "lib", entry], {"PATH": str(RUST)})
+    if rejected and not refused:
+        return entry, LEAK, ",".join(sorted(set(CODE.findall(said))))
+    if refused and not rejected:
+        first = (reason.strip().splitlines() or ["no reason given"])[0]
+        return entry, REFUSAL, NUMBER.sub("N", first.partition(": ")[2] or first)
+    return entry, "", ""
+
+
+def main():
+    compiler, write = sys.argv[1], "--write" in sys.argv[2:]
+    entries = sorted(str(path.relative_to(RUST))
+                     for folder in FOLDERS for path in (RUST / folder).glob("*.pr"))
+    with ThreadPoolExecutor(WORKERS) as pool:
+        rows = list(pool.map(lambda entry: verdict(compiler, entry), entries))
+    found = {entry: (kind, detail) for entry, kind, detail in rows if kind}
+    if write:
+        lines = ["\t".join(COLUMNS)]
+        lines += [f"{entry}\t{kind}\t{detail}" for entry, (kind, detail) in sorted(found.items())]
+        TABLE.write_text("\n".join(lines) + "\n")
+    listed = {}
+    for line in TABLE.read_text().splitlines()[1:]:
+        entry, kind, _ = line.split("\t")
+        listed[entry] = kind
+    actual = {entry: kind for entry, (kind, _) in found.items()}
+    leaks = sum(1 for kind in actual.values() if kind == LEAK)
+    print(f"{len(entries)} files, {leaks} leaks, {len(actual) - leaks} refusals")
+    unlisted = sorted(entry for entry in actual if listed.get(entry) != actual[entry])
+    stale = sorted(entry for entry in listed if entry not in actual)
+    for entry in unlisted:
+        print(f"unlisted {actual[entry]}: {entry} ({found[entry][1]})")
+    for entry in stale:
+        print(f"no longer a {listed[entry]}, delete its row: {entry}")
+    if unlisted or stale:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

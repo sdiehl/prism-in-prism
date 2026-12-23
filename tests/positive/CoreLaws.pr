@@ -9,6 +9,7 @@ fn entry(body : Comp) : CoreFn =
     variables = [],
     name = "main",
     params = [],
+    row = [],
     body = body
   }
 
@@ -49,6 +50,7 @@ test fn duplicate_parameter_identity_is_invalid() =
       variables = [],
       name = "f",
       params = [x, x],
+      row = [],
       body = literal(1)
     }
   expect_equal(Err(ReusedBinder(bound_name(x.binder))), verify_function(f))
@@ -90,6 +92,7 @@ test fn wrong_local_witness_is_rejected() =
       variables = [],
       name = "f",
       params = [x],
+      row = [],
       body = read
     }
   expect_equal(Err(WrongType(TInt, TBool)), verify_function(f))
@@ -114,11 +117,14 @@ test fn callback_row_must_be_bound() =
   let x = run_fresh(\() -> local("callback", ty))
   let f = entry(literal(0))
   let with_param = { f | params = [x] }
-  expect_equal(Err(InvalidRow), verify_function(with_param))
+  expect_equal(Err(InvalidRow([OpenTail(1)])), verify_function(with_param))
   expect_equal(Ok(TInt), verify_function({ with_param | rows = [1] }))
 
 test fn call_cannot_invent_an_effect() =
   let target = entry(literal(0))
   let caller =
     entry(int_result(Direct("main", [], [], [], [NamedEffect("IO", [])])))
-  expect_equal(Err(InvalidRow), verify_in([target], caller))
+  expect_equal(
+      Err(WrongRow([NamedEffect("IO", [])], [])),
+      verify_in([target], caller),
+    )

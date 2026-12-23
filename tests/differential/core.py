@@ -8,22 +8,31 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[2]
-RUST = ROOT.parent / "prism"
+import native
+
+ROOT = native.ROOT
+RUST = native.RUST
 FRONTEND = ROOT / "target/prism-in-prism"
+# Core fixtures whose declarations carry operations, or row kinds as well.
+OPERATIONS = {"Grid": 4, "Rungs": 3, "WorldSpelling": 3, "ValueWorld": 3, "IdleHandler": 3}
+# A stable block composes the names of the steps written in it.
+COMPOSED = {"Rungs": ("upgrade_", "downgrade_")}
+# Generated declarations stand past the end of any source file.
+GENERATED = 1 << 30
 
 
 EFFECTS = {
     "Masked": "1\n42", "VisitState": 42,
     "Poly": 42, "Ask": 42, "Abort": 42, "Branches": 21, "Cell": 42, "Choice": 42, "Cleanup": 0,
     "Fresh": 42, "Install": "1\n2\n42", "Once": 42, "Reader": 42,
+    "Answer": "3\n10\n10", "Shadowed": 42, "Instanced": 52,
 }
 MODULES = {"LibraryFresh": 42, "LibraryWriter": 42, "LibraryState": 42, "RefusalMain": 42}
 LINKED = {
     "BigInt": 4611686018427387904, "Scalars": 18446744073709551615, "Storage": 42, "Widen": 42, "Loop": 42,
     "Names": 42, "Instances": 42, "RenderList": '[(1, "a\\n"), (3, "λ")]',
     "Callbacks": 42, "Folds": 42, "Lists": 42, "Layouts": 42, "JsonFields": 42,
-    "SyntaxTypes": 42, "EffectMap": "20\n20\n42",
+    "SyntaxTypes": 42, "EffectMap": "20\n20\n42", "Opened": 42,
 }
 CASES = {
     "Guard": "1\n2\n42", "NestedVisit": "1\n4\n5\n48", "Rose": 42,
@@ -35,6 +44,15 @@ CASES = {
     "Manual": 42, "Point": 23, "Products": 42, "Main": 42,
     "Factorial": 720, "Generic": 40, "Identity": 17, "List": 25,
     "Local": 31, "Map": 6, "Maybe": 13, "Result": 110, "Tree": 42,
+    "Partial": "make\nbound\napply\n3\napply\n4", "CallOrder": "arg\nmake\napply\n3",
+    "Containers": "1\n3\n1\n10\n7\ntrue",
+    "Forwarded": "Some(6)\nSome([1, 2])\nNone\n[[1, 3], [2, 3]]\nSome(3)",
+    "Branded": "8\n6\n16",
+    "Sized": "[7]\n[]", "WorldSpelling": 42, "Defaults": "3\n5\n8\n10\n8\n17",
+    "Irrefutable": 6, "ValueWorld": 42, "IdleHandler": 5,
+    "Rungs": ('Order.V1 { id = 7, qty = 3, sym = "ABC" }\n["venue", "tif"]\n'
+              'Order { id = 7, qty = 3, sym = "ABC", tif = 0, venue = 7 }\ntrue\na50f56d8b33fd611'),
+    "Grid": "1.5\n0\n-1\n1.5\n7",
 }
 
 
@@ -57,6 +75,37 @@ def emit(path, empty):
                           env={"PATH": str(empty)}, cwd=empty, capture_output=True)
 
 
+def written_in(path, name):
+    """The files a linked function can have been written in, nearest first."""
+    prelude = RUST / "lib/prelude.pr"
+    if name.startswith("$prelude."):
+        return [prelude]
+    parts = name.split(".")
+    module = []
+    while parts and parts[0][:1].isupper():
+        module.append(parts.pop(0))
+    if not module:
+        return [path, prelude]
+    relative = Path(*module).with_suffix(".pr")
+    local = path.parent / relative
+    return [local if local.exists() else RUST / "lib/std" / relative]
+
+
+def check_span(path, function):
+    """A function stands where its source does, or past every file if generated."""
+    lo, hi = function["span"]
+    name = function["tokens"][0]
+    if lo >= GENERATED:
+        assert hi == lo + 1, (path, name)
+        return
+    last = name.split(".")[-1]
+    # A helper the compiler names itself is spelled nowhere in the source.
+    composed = last.startswith("$") or last.startswith(COMPOSED.get(path.stem, ()))
+    word = b"deriving" if "$derive." in name else b"" if composed else last.encode()
+    sources = [file.read_bytes() for file in written_in(path, name)]
+    assert any(0 <= lo < hi <= len(source) and word in source[lo:hi] for source in sources), (path, name, lo, hi)
+
+
 def check_frontend():
     with TemporaryDirectory() as tmp:
         empty = Path(tmp)
@@ -69,8 +118,9 @@ def check_frontend():
             assert result.stdout == emit(path, empty).stdout, path
             module = json.loads(result.stdout)
             version = 3 if path.stem in EFFECTS else 2 if "declarations" in module else 1
+            version = OPERATIONS.get(path.stem, version)
             assert module["schema"] == f"prism.typed-core/{version}"
-            if version == 3:
+            if path.stem in EFFECTS:
                 tokens = {t for f in module["functions"] for t in f["tokens"]}
                 assert {"Do", "Handle"} <= tokens, path
             if path.stem == "Poly":
@@ -87,17 +137,7 @@ def check_frontend():
                 tokens = [t for f in module["functions"] for t in f["tokens"]]
                 assert {"Ctor", "Case", "Type", "Lam", "Force", "App"} <= set(tokens)
             for function in module["functions"]:
-                lo, hi = function["span"]
-                name = function["tokens"][0]
-                owner = path
-                if path.stem == "Main" and "." in name:
-                    owner = path.with_name(name.partition(".")[0] + ".pr")
-                assert 0 <= lo < hi <= owner.stat().st_size
-                source = owner.read_bytes()[lo:hi]
-                if name.startswith("$derive."):
-                    assert b"deriving" in source
-                else:
-                    assert name.split(".")[-1].encode() in source
+                check_span(path, function)
             if path.stem == "Main":
                 names = {f["tokens"][0] for f in module["functions"]}
                 assert {"RightSide.Pair", "LeftSide.Pair"} <= set(module["declarations"])
@@ -149,24 +189,42 @@ def check_frontend():
                 assert {"Data.List.foldl", "Data.Foldable.any", "Data.Foldable.length"} <= names
             if name == "Lists":
                 assert {"Data.List.map", "Data.List.filter", "Data.List.foldl"} <= names
+            if name == "Opened":
+                # The entry file sees what the prelude imports, and its own definition wins.
+                assert {"Data.Foldable.length", "Data.List.reverse", "Data.Map.map_size"} <= names
+                assert "sum" in names and "Data.Foldable.sum" not in names
             report = subprocess.check_output(
                 [FRONTEND, "core-coverage", "--lib", RUST / "lib", path], text=True,
             )
             assert all("\telaborated" in row for row in report.splitlines()), report
-            pairs = {"Layouts", "JsonFields", "SyntaxTypes", "EffectMap", "Instances", "Names", "Loop"}
+            pairs = {"Layouts", "JsonFields", "SyntaxTypes", "EffectMap", "Instances", "Names", "Loop", "Opened"}
             expected = 3 if name == "Widen" else 2 if name in pairs else 1
             assert len(report.splitlines()) == expected, report
-        path = empty / "Unsupported.pr"
+        path = empty / "DerivedTree.pr"
         path.write_text("type Tree = Tip | Fork(Tree, Tree) deriving (Plate)\nfn main() = println(1)\n")
+        result = emit(path, empty)
+        assert result.returncode == 0, result.stderr
+        names = {f["tokens"][0] for f in json.loads(result.stdout)["functions"]}
+        assert {"$instance.plateTree.children", "$instance.plateTree.rebuild"} <= names
+        path.write_text("type Tree = Tip deriving (Unknown)\nfn main() = println(1)\n")
         bad = emit(path, empty)
-        assert bad.returncode and not bad.stdout and b"unsupported derive Plate" in bad.stderr, bad
-        # The linked Foldable implementation is specialized for List.
+        assert bad.returncode and not bad.stdout and b"unknown class in deriving" in bad.stderr, bad
+        # A linked Foldable function serves every instance, not only List.
         path = empty / "NonList.pr"
         path.write_text("import Data.Foldable (length)\nfn main() = println(length(Some(1)))\n")
+        result = emit(path, empty)
+        assert result.returncode == 0, result.stderr
+        # Only the entry file sees what the prelude imports.
+        (empty / "Counted.pr").write_text("pub fn count(xs : List(Int)) : Int = length(xs)\n")
+        path = empty / "Counts.pr"
+        path.write_text("import Counted (count)\nfn main() = println(count([1]))\n")
         bad = emit(path, empty)
-        assert bad.returncode and not bad.stdout and b"inconsistent function instantiation" in bad.stderr
+        assert bad.returncode and not bad.stdout and b"unbound name length" in bad.stderr, bad
         partial = empty / "Partial.pr"
-        partial.write_text("fn ok() = 1\nfn bad() = 1i64\n")
+        partial.write_text(
+            "effect Ask\n  ask() : Int\n"
+            "fn ok() : Int = mask<Ask>(1)\nfn bad(x : Int) = match x of { _ => 1, _ => 2 }\n"
+        )
         report = subprocess.check_output(
             [FRONTEND, "core-coverage", "--lib", RUST / "lib", partial], text=True,
         )
@@ -179,9 +237,7 @@ def check_frontend():
             "type Opaque = Opaque\nfn main() = println(if [Opaque] == [Opaque] then 1 else 0)",
             "fn main() = println(missing)",
             "fn main() = println(1 + true)",
-            "fn main() = println((1, 2))",
             "fn main() = println(show(1) + 2)",
-            "fn main() = println(true)",
             "fn main() = println(match Some(1) of { Some(x) => x })",
             "fn main() = println(match Some(1) of { Some(x) => x + true, _ => 0 })",
             "fn id(x) = x\nfn main() = println(id(true) + 1)",
@@ -196,32 +252,21 @@ def check_frontend():
     print("Core emission is deterministic and rejects unsupported input")
 
 
-def check_native(compiler, bridge):
+def check_native(compiler, bridge, args):
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        empty = folder / "empty"
-        empty.mkdir()
         modules = {p.stem: p for p in effect_modules(folder)}
         modules.update({n: ROOT / "fixtures/link" / f"{n}.pr" for n in LINKED})
-        for name, value in {**CASES, **MODULES, **LINKED}.items():
-            expected = f"{value}\n".encode()
-            path = modules.get(name, fixture(name))
-            result = emit(path, empty)
-            assert result.returncode == 0, result.stderr
-            candidate, reference = folder / "candidate", folder / "reference"
-            subprocess.run([bridge, candidate], input=result.stdout, check=True)
-            subprocess.run([compiler, path, "-o", reference], check=True)
-            for binary in [reference, candidate]:
-                run = subprocess.run([binary], capture_output=True, timeout=10, check=True)
-                assert (run.stdout, run.stderr) == (expected, b""), (name, run)
-            print(f"{name}: native outputs match")
-            check_witnesses(name, json.loads(result.stdout), bridge, folder / "invalid")
+        fixtures = {name: (modules.get(name, fixture(name)), value)
+                    for name, value in {**CASES, **MODULES, **LINKED}.items()}
+        groups = {"core": CASES, "effects": {**EFFECTS, **MODULES}, "link": LINKED}
+        native.run(compiler, bridge, FRONTEND, fixtures, groups, check_witnesses, folder, args)
 
 
 def check_witnesses(name, module, bridge, out):
     def reject(candidate, reason=b"verification failed"):
         bad = subprocess.run([bridge, out], input=json.dumps(candidate).encode(),
-                             capture_output=True)
+                             capture_output=True, timeout=native.BUILD_SECONDS)
         assert bad.returncode and reason in bad.stderr, (name, bad)
         assert not out.exists()
 
@@ -261,8 +306,14 @@ def check_witnesses(name, module, bridge, out):
         index = tokens.index("Var", tokens.index("Lam"))
         tokens[index + 1] = "missing-local"
         reject(module)
+    elif name == "WorldSpelling":
+        # A binder spelled like a capability wrapper asks for the world handler.
+        assert any(f["tokens"][0] == "run_io" for f in module["functions"]), name
 
 
 if __name__ == "__main__":
-    check_frontend()
-    check_native(*sys.argv[1:])
+    if sys.argv[3:4] == ["--focus"]:
+        check_native(*sys.argv[1:3], sys.argv[4:])
+    else:
+        check_frontend()
+        check_native(*sys.argv[1:3], ["--cold", "all"])

@@ -1,0 +1,32 @@
+-- Exercise unreachable paths and malformed ownership without executing them.
+import Lowered (..)
+import Ownership.Borrow (Loans)
+import Ownership.Balance (balanced)
+import Refusal (attempt)
+import Data.Map (map_empty)
+import Data.Set (set_from_list)
+
+fn accepts(loans, b) =
+  let info = Loans { formals = map_empty, borrowed = set_from_list(loans) }
+  match attempt(\() -> balanced(info, ["x"], [], b)) of
+    Ok(_) => true
+    Err(_) => false
+
+fn main() =
+  let x = NamedLocal("x")
+  let unit = Yield(Immediate(0))
+  let give = Yield(x)
+  let release = Primitive("Drop", [x])
+  let twice = Bind(release, "_", give)
+  let leak = Choose(Immediate(true_word), give, unit)
+  let shell = Recycle("shell", x, unit)
+  let copy = Bind(Primitive("Dup", [x]), "_", give)
+  if (accepts([], give)
+      && accepts(["x"], copy)
+      && not(accepts(["x"], give))
+      && not(accepts([], twice))
+      && not(accepts([], leak))
+      && not(accepts([], shell))) then
+    println("balanced")
+  else
+    exit(1)

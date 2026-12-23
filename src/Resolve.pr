@@ -1,12 +1,12 @@
--- lint: allow-file(L0203)
 import Refusal (Refusal, reject, attempt)
 import Control.Fresh (Fresh)
 import Data.Name (Binder, fresh_binder, render_binder)
 import Data.String (str_join)
 import Data.List (..)
 import Data.Map (map_empty, map_from_list, map_lookup, map_insert)
+import Data.Maybe (is_none)
 import Data.Set (set_from_list, set_member)
-import Data.Foldable (elem, length, all)
+import Data.Foldable (elem, length, all, any)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children, expr_rebuild)
 import Parser (parse_source_items)
@@ -21,6 +21,26 @@ pub type Sources = Sources {
   library: List(ModuleSource),
   modules: List(ModuleSource)
 }
+
+-- The drivers that intercept console output, by module.
+fn output_drivers() : List((String, List(String))) =
+  [
+      ("Replay", ["record", "replay", "durable"]),
+      ("Incr", ["run_incr_durable_replay", "run_incr_store_replay"]),
+    ]
+
+fn output_driver(drivers : List(String), item : Item) : Bool =
+  match item of
+    IDecl { decl = d, .. } => elem(d.name, drivers)
+    _ => false
+
+-- | Whether a linked module declares a driver that intercepts console
+-- output. Such a program prints through the Output effect.
+pub fn intercepts_output(modules : List(ModuleSource)) : Bool =
+  any(
+      \(m : ModuleSource) -> any(\(p) -> fst(p) == m.path && any(\(i) -> output_driver(snd(p), i), m.items), output_drivers()),
+      modules,
+    )
 
 fn imports(items : List(Item)) : List(List(String)) =
   concat_map(import_path, items)
@@ -41,6 +61,14 @@ fn loaded(key : String, modules : List(ModuleSource)) =
       else
         loaded(key, rest)
 
+-- A file that imports the module it would be loaded as is not that module.
+-- Where file names ignore case, it is a file whose own name differs only in
+-- case, and the module it imports is the one meant.
+fn names_itself(file : String, parts : List(String)) : Bool ! {FileSystem} =
+  match parse_source_items(read_file(file)) of
+    Ok(items) => elem(parts, imports(items))
+    Err(_) => false
+
 fn load(
   parts : List(String),
   roots : Roots,
@@ -54,7 +82,8 @@ fn load(
   else
     let rel = str_join("/", parts)
     let local = "{roots.project}/{rel}.pr"
-    let builtin = standard || not(file_exists(local))
+    let builtin =
+      standard || not(file_exists(local)) || names_itself(local, parts)
     let file =
       if builtin then
         "{roots.library}/std/{rel}.pr"
@@ -169,7 +198,9 @@ fn item_refs(i : Item) : List(String) =
             ),
         )
     IEffAlias { labels = labels, .. } => row_refs(Row(labels, None))
-    IData { ctors = cs, .. } => concat_map(ctor_refs, cs)
+    -- A row parameter is written in a field where a label would be.
+    IData { params = ps, ctors = cs, .. } =>
+      filter(\(n) -> not(elem(n, ps)), concat_map(ctor_refs, cs))
     IEffect { ops = ops, .. } =>
       concat_map(\(op) -> concat_map(type_refs, Cons(op.ret, op.params)), ops)
     _ => []
@@ -181,7 +212,17 @@ fn ctor_refs(c : Ctor) : List(String) =
 
 -- | Collect references to types outside the visible namespace.
 pub fn unknown_types(items : List(Item), known : List(String)) : List(String) =
-  filter(\(n) -> not(elem(n, known)), concat_map(item_refs, items))
+  let aliases = concat_map(alias_name, items)
+  filter(
+      \(n) -> not(elem(n, known) || elem(n, aliases)),
+      concat_map(item_refs, items),
+    )
+
+-- An effect alias may be written in terms of another alias of the same file.
+fn alias_name(i : Item) : List(String) =
+  match i of
+    IEffAlias { name = name, .. } => [name]
+    _ => []
 
 type Local = Term
 
@@ -205,15 +246,19 @@ fn add_opened(
       map_insert(name, None, index)
     _ => index
 
--- | Assemble the global names visible in a module.
+-- | Assemble the global names visible in a module. An implicit import
+-- yields to every explicit one, so only names within one group can clash.
 pub fn module_scope(
   own : List((String, String)),
   opened : List((String, String)),
+  implicit : List((String, String)),
   available : List(String)
 ) : Names =
+  let explicit = foldl(add_opened, map_empty, opened)
+  let fallback = filter(\(p) -> is_none(map_lookup(fst(p), explicit)), implicit)
   Names {
     own = map_from_list(reverse(own)),
-    opened = foldl(add_opened, map_empty, opened),
+    opened = foldl(add_opened, explicit, fallback),
     available = set_from_list(available)
   }
 

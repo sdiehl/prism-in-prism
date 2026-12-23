@@ -37,6 +37,21 @@ pub fn primitive_names() : List(String) =
 
 -- | fail is installed as an operation by Infer.with_failure. The internal
 -- interpolation helper __display is callable but absent from the index.
+-- | The primitive signatures of one program. Linked with a driver that
+-- intercepts console output, the printers perform the Output effect.
+pub fn program_signatures(intercepted : Bool) : List((String, String)) =
+  if intercepted then
+    map(output_printer, primitive_signatures())
+  else
+    primitive_signatures()
+
+fn output_printer(p : (String, String)) : (String, String) =
+  if fst(p) == "print" || fst(p) == "println" then
+    (fst(p), "forall a. (a) -> Unit ! \{Output\}")
+  else
+    p
+
+-- | The name and scheme of every primitive the frontend knows.
 pub fn primitive_signatures() : List((String, String)) =
   concat_map(\(xs) -> xs, [
       arrays(),

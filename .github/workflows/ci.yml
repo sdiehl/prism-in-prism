@@ -4,12 +4,30 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      prism_ref:
+        description: Optional Prism branch or SHA for a candidate native bootstrap
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=$(cat prism-version)" >> "$GITHUB_OUTPUT"
+
   stable:
+    needs: pin
+    env:
+      PRISM_VERSION: ${{ needs.pin.outputs.version }}
     name: Test with stable Prism
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -18,9 +36,6 @@ jobs:
         with:
           path: prism-in-prism
           persist-credentials: false
-
-      - name: Read pinned Prism version
-        run: echo "PRISM_VERSION=$(cat prism-in-prism/prism-version)" >> "$GITHUB_ENV"
 
       - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14 # v1.0.0
         id: prism
@@ -56,3 +71,53 @@ jobs:
       - name: Compare structured schemes with the stable compiler library
         working-directory: prism-in-prism
         run: just schemes
+
+  native:
+    name: Native bootstrap on ${{ matrix.runner }}
+    needs: pin
+    # Manual only: the bootstrap is not yet verified on Linux runners.
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+      PRISM: ${{ github.workspace }}/prism/target/release/prism
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: prism-in-prism
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sdiehl/prism
+          ref: ${{ inputs.prism_ref || format('refs/tags/v{0}', needs.pin.outputs.version) }}
+          path: prism
+          persist-credentials: false
+
+      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
+
+      - name: Build the reference compiler
+        working-directory: prism
+        run: |
+          bash .github/actions/setup-llvm/apt.sh
+          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
+          echo "$LLVM_SYS_221_PREFIX/bin" >> "$GITHUB_PATH"
+          cargo build --release --locked --features native --bin prism
+
+      - name: Compare two independent native fixed points
+        working-directory: prism-in-prism
+        env:
+          CANDIDATE: ${{ inputs.prism_ref }}
+        run: |
+          if [[ -n "$CANDIDATE" ]]; then
+            PRISM_VERSION=$("$PRISM" --version | cut -d' ' -f2)
+            export PRISM_VERSION
+          fi
+          just stage0
+          python3 scripts/native_bootstrap.py --build --repeat

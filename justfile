@@ -45,6 +45,15 @@ schemes:
 benchmark phase="frontend" runs="3":
     PRISM_SCC_BACKEND={{backend}} python3 benches/bootstrap.py "{{phase}}" --runs "{{runs}}"
 
+# Measure the library, examples and program corpus of the checkout, build every
+# program both ways, and hold each entry to the table. `--write` rewrites it.
+corpus *flags: build core-backend
+    python3 tests/differential/corpus.py "{{compiler}}" "{{checkout}}/target/release/examples/core-native" {{flags}}
+
+# A file the reference rejects must not elaborate; the table only shrinks.
+rejection *flags: build
+    python3 tests/differential/rejection.py "{{compiler}}" {{flags}}
+
 # The native bridge consumes only a verified interchange document.
 core-backend:
     cd "{{checkout}}" && cargo build --locked --release --example core-native
@@ -66,3 +75,35 @@ bootstrap: stage0 core-backend
     env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PRISM_CC="$cc" \
         PRISM_SCC_BACKEND="{{backend}}" /bin/bash scripts/bootstrap.sh \
         "{{compiler}}" "{{checkout}}"
+
+# Reuse built tools. Select fixtures, core, effects, link, order, names or .pr paths.
+[positional-arguments]
+differential *cases:
+    python3 tests/differential/core.py "{{compiler}}" "{{checkout}}/target/release/examples/core-native" --focus "$@"
+
+# Build the Prism driver, the frontend it calls and the C runtime.
+native-tools: stage0
+    python3 scripts/runtime.py
+    python3 scripts/build.py
+
+# Compile with the already-built Prism tools. Keep intermediate files beside output.
+native-prism source output:
+    PRISM_FRONTEND="$PWD/target/prism-in-prism" target/native/driver build "{{source}}" "{{checkout}}/lib" target/native/runtime-libs "{{output}}" "${PRISM_CC:-clang}" -O2
+
+# Compare the Prism ABI to the reference compiler and run the native suite.
+native-check: native-tools
+    python3 tests/lowering/check_passes.py
+    python3 tests/lowering/abi.py
+    python3 tests/lowering/test.py --suite
+
+# Rebuild the native compiler twice without the Rust Core bridge.
+native-bootstrap: native-tools
+    python3 scripts/native_bootstrap.py
+
+# Run every optimizer stage through the Rust verifier and the native bridge.
+optimizer-check *flags: build core-backend
+    python3 tests/optimizer/check.py {{flags}}
+
+# Compare the Prism emitter with the reference backend on captured programs.
+backend-check *flags:
+    python3 tests/backend/check.py {{flags}}

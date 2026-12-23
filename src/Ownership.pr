@@ -1,0 +1,48 @@
+-- | Turn validated post-effect captures into explicit ownership operations.
+import Lowered (..)
+import Ownership.Names (unique)
+import Ownership.Balance (balanced)
+import Ownership.Borrow (infer)
+import Ownership.Insert (own_entry, own_lambda)
+import Ownership.Reuse (reuse)
+import Data.List (map)
+import Refusal (attempt, reject)
+
+fn optimize(mode, b) =
+  if mode == "reuse" then
+    reuse(b)
+  else
+    b
+
+fn entry(info, mode, f : Entry) =
+  let b = optimize(mode, own_entry(info, f))
+  Entry {
+    name = f.name,
+    params = f.params,
+    body = balanced(info, f.params, [], b)
+  }
+
+fn lifted(info, mode, f : Lifted) =
+  let b = optimize(mode, own_lambda(info, f))
+  Lifted {
+    id = f.id,
+    captures = f.captures,
+    params = f.params,
+    body = balanced(info, f.params, f.captures, b)
+  }
+
+fn transform(mode, raw, pure) =
+  if (not(mode == "reuse" || mode == "borrow" || mode == "conservative")) then
+    reject("unknown ownership mode {mode}")
+  let p = unique(raw)
+  let info = infer(p, if mode == "conservative" then [] else pure)
+  Program {
+    layout = p.layout,
+    entries = map(\(f) -> entry(info, mode, f), p.entries),
+    lambdas = map(\(f) -> lifted(info, mode, f), p.lambdas),
+    strings = p.strings,
+    applications = p.applications
+  }
+
+-- | Apply a single consistent calling convention across the closed program.
+pub fn own(mode, raw, pure) = attempt(\() -> transform(mode, raw, pure))

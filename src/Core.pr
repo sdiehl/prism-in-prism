@@ -1,10 +1,10 @@
--- lint: allow-file(L0203)
 -- | Typed Core. A computation's result type is explicit.
 -- Suspensions and callable closures are distinct even at arity zero.
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
 import Data.List (..)
 import Data.Foldable (length, elem)
+import Unboxed (unboxed_product)
 
 -- | Namespace for lexical Core binders.
 pub type LocalSpace = LocalTag
@@ -27,7 +27,16 @@ pub type CoreType
   | TData(String, List(CoreType))
   | TThunk(CoreType)
   | TFunction(List(Int), List(CoreType), CoreType, List(CoreEffect))
+  | TRow(List(CoreEffect))
+  | TApply(CoreType, List(CoreType))
+  | TNat(Int)
   deriving (Eq, Show)
+
+-- | The field types of an unboxed product, in written order.
+pub fn unboxed_parts(t : CoreType) : Option(List(CoreType)) =
+  match t of
+    TData(name, ts) if unboxed_product(name) => Some(ts)
+    _ => None
 
 -- | Constructor tag and field order within a nominal type.
 pub type Variant = Variant {
@@ -41,9 +50,11 @@ pub type Variant = Variant {
 }
 
 -- | A type declaration with its parameters and constructors in tag order.
+-- The row parameters are the members of `params` that stand for an effect row.
 pub type DataDef = DataDef {
   name: String,
   params: List(Int),
+  rows: List(Int),
   variants: List(Variant)
 }
 
@@ -70,7 +81,66 @@ pub fn specialize_type(
           specialize_type(env, rows, result),
           substitute_row(env, rows, row),
         )
+    TRow(row) => TRow(substitute_row(env, rows, row))
+    TApply(head, args) =>
+      apply_type(
+          specialize_type(env, rows, head),
+          map(\(arg) -> specialize_type(env, rows, arg), args),
+        )
     _ => t
+
+-- | Apply a type constructor to further arguments. A constructor that is
+-- known takes them directly, and a variable waits for its instantiation.
+pub fn apply_type(head : CoreType, args : List(CoreType)) : CoreType =
+  match (head, args) of
+    (_, []) => head
+    (TData(name, held), _) => TData(name, append(held, args))
+    (TApply(inner, held), _) => TApply(inner, append(held, args))
+    _ => TApply(head, args)
+
+-- | The row variables a type mentions, in the order it mentions them.
+pub fn open_tails(t : CoreType) : List(Int) =
+  match t of
+    TTuple(ts) | TData(_, ts) => concat_map(open_tails, ts)
+    TThunk(body) => open_tails(body)
+    TFunction(_, args, result, row) =>
+      append(concat_map(open_tails, append(args, [result])), row_tails(row))
+    TRow(row) => row_tails(row)
+    TApply(head, args) => concat_map(open_tails, Cons(head, args))
+    _ => []
+
+-- | The type variables a type mentions, in the order it mentions them.
+pub fn type_parameters(t : CoreType) : List(Int) =
+  match t of
+    TParam(id) => [id]
+    TTuple(ts) | TData(_, ts) => concat_map(type_parameters, ts)
+    TThunk(body) => type_parameters(body)
+    TFunction(_, args, result, row) =>
+      append(
+          concat_map(type_parameters, append(args, [result])),
+          concat_map(
+              \(l) -> match l of { NamedEffect(_, ts) => concat_map(type_parameters, ts), _ => [] },
+              row,
+            ),
+        )
+    TApply(head, args) => concat_map(type_parameters, Cons(head, args))
+    _ => []
+
+-- | Each identifier once, at its first position.
+pub fn distinct_ids(ids : List(Int)) : List(Int) =
+  reverse(
+      foldl(
+          \(seen, id) -> if elem(id, seen) then seen else Cons(id, seen),
+          [],
+          ids,
+        ),
+    )
+
+fn row_tails(row : List(CoreEffect)) : List(Int) =
+  concat_map(
+      \(l) -> match l of { OpenTail(id) => [id], NamedEffect(_, ts) => concat_map(open_tails, ts) },
+      row,
+    )
 
 fn replacement(n : Int, env : List((Int, CoreType))) : CoreType =
   match env of
@@ -81,10 +151,30 @@ fn replacement(n : Int, env : List((Int, CoreType))) : CoreType =
       else
         replacement(n, rest)
 
+fn row_argument(pair : (Int, CoreType)) : List((Int, List(CoreEffect))) =
+  match snd(pair) of
+    TRow(row) => [(fst(pair), row)]
+    _ => []
+
+-- | Bind declared parameters to the arguments of a use. A row argument
+-- binds the row parameter in its position.
+pub fn bind_parameters(params : List(Int), args : List(CoreType), t : CoreType) =
+  let env = zip(params, args)
+  specialize_type(env, concat_map(row_argument, env), t)
+
+-- | The rows a request passes for the row parameters of its operation. An
+-- operation performs them along with its own label, since the handler may
+-- run an action it was handed.
+pub fn request_rows(r : Request) : List(CoreEffect) =
+  foldl(
+      merge_rows,
+      [],
+      map(snd, concat_map(row_argument, zip(r.op.variables, r.types))),
+    )
+
 -- | Instantiate constructor fields in their storage order.
 pub fn field_types(v : Variant, args : List(CoreType)) : List(CoreType) =
-  let env = zip(v.params, args)
-  map(\(field) -> replace_types(env, field), v.fields)
+  map(\(field) -> bind_parameters(v.params, args, field), v.fields)
 
 -- | A fresh binder paired with the type of its value.
 pub type Local = Local { binder: Binder(LocalSpace), ty: CoreType }
@@ -98,10 +188,12 @@ pub type Value
   = UnitVal
   | IntVal(Int)
   | WordVal(Int)
+  | LongVal(Int)
   | AsChar(Value)
   | AsInt(Value)
   | TextVal(String)
   | Product(List(CoreType), List(Value))
+  | Unboxed(CoreType, List(Value))
   | BoolVal(Bool)
   | Var(Name(LocalSpace), CoreType, List(CoreType))
   | Thunk(Comp)
@@ -113,7 +205,8 @@ pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
 -- | A computation paired with its result type.
 pub type Comp = Comp { result: CoreType, node: CompNode }
 
--- | Integer arithmetic and comparisons supported by Core.
+-- | Arithmetic and comparisons. The node that carries one selects the
+-- Int or the Float lane.
 pub type IntOp
   = IntAdd
   | IntSub
@@ -127,170 +220,69 @@ pub type IntOp
   | IntGe
   | IntGt
 
+-- | Whether an operator answers with a truth value.
+pub fn is_comparison(op : IntOp) : Bool =
+  match op of
+    IntEq | IntLt | IntNe | IntLe | IntGe | IntGt => true
+    IntAdd | IntSub | IntMul | IntDiv | IntRem => false
+
 -- | Comparisons return Bool and arithmetic returns Int.
 pub fn op_result(op : IntOp) : CoreType =
-  match op of
-    IntEq | IntLt | IntNe | IntLe | IntGe | IntGt => TBool
-    IntAdd | IntSub | IntMul | IntDiv | IntRem => TInt
+  if is_comparison(op) then
+    TBool
+  else
+    TInt
 
--- | Primitives with a calling convention known to the backend.
-pub type BuiltinOp
-  = JoinText
-  | TextSize
-  | SameText
-  | CompareText
-  | RenderInt
-  | ByteSize
-  | CodepointAt
-  | SliceText
-  | WordMul
-  | WordRem
-  | FloatSub
-  | FloatEq
-  | RtByteAt
-  | RtBlake3
-  | RtParseInt
-  | RtParseFloat
-  | RtShowChar
-  | RtShowFloat
-  | RtStrSlice
-  | RtFileExists
-  | RtReadFile
-  | RtReadBytesFile
-  | RtArgsCount
-  | RtArg
-  | RtGetenv
-  | RtEntropy
-  | RtEprint
-  | RtExit(CoreType)
-  | RtBufEmpty
-  | RtBufLen
-  | RtBufPush
-  | RtBufAppendStr
-  | RtBufOfString
-  | RtBufCat
-  | RtBufUtf8Valid
-  | RtStringOfBuf
-  | RtBufGet
-  | RtBufSlice
-  | RtBufNew
-  | RtBufSet
-  | RtToU64
-  | RtIntOfU64
-  | RtU64Xor
-  | RtArrayNew(CoreType)
-  | RtArrayEmpty(CoreType)
-  | RtArrayLen(CoreType)
-  | RtArrayGet(CoreType)
-  | RtArraySet(CoreType)
-  | RtArrayPush(CoreType)
-  | RtArrayPop(CoreType)
-  | RtReadInt
-  | RtReadLine
-  | RtRand
+-- | How the backend invokes a runtime primitive: a pure call, a call
+-- that performs IO, a stream or random source operation, or an inline
+-- unary float operation.
+pub type Convention
+  = Call
+  | Effect
+  | Port
+  | Unary
   deriving (Eq)
 
--- | Operand and result types for a primitive.
-pub fn builtin_signature(op : BuiltinOp) =
-  match op of
-    JoinText => ([TString, TString], TString)
-    TextSize | ByteSize => ([TString], TInt)
-    SameText => ([TString, TString], TBool)
-    CompareText => ([TString, TString], TInt)
-    RenderInt => ([TInt], TString)
-    CodepointAt => ([TString, TInt], TInt)
-    SliceText => ([TString, TInt, TInt], TString)
-    WordMul | WordRem =>
-      ([TData("U64", []), TData("U64", [])], TData("U64", []))
-    FloatSub => ([TFloat, TFloat], TFloat)
-    FloatEq => ([TFloat, TFloat], TBool)
-    RtByteAt => ([TString, TInt], TInt)
-    RtBlake3 => ([TString], TString)
-    RtParseInt => ([TString], TData("Option", [TInt]))
-    RtParseFloat => ([TString], TFloat)
-    RtShowChar => ([TData("Char", [])], TString)
-    RtShowFloat => ([TFloat], TString)
-    RtStrSlice => ([TString, TInt, TInt], TString)
-    RtFileExists => ([TString], TBool)
-    RtReadFile => ([TString], TString)
-    RtReadBytesFile => ([TString], TData("Buf", []))
-    RtArgsCount => ([], TInt)
-    RtArg => ([TInt], TString)
-    RtGetenv => ([TString], TString)
-    RtEntropy => ([], TInt)
-    RtEprint => ([TString], TUnit)
-    RtExit(t) => ([TInt], t)
-    RtBufEmpty => ([], TData("Buf", []))
-    RtBufLen => ([TData("Buf", [])], TInt)
-    RtBufPush => ([TData("Buf", []), TInt], TData("Buf", []))
-    RtBufAppendStr => ([TData("Buf", []), TString], TData("Buf", []))
-    RtBufOfString => ([TString], TData("Buf", []))
-    RtBufCat => ([TData("Buf", []), TData("Buf", [])], TData("Buf", []))
-    RtBufUtf8Valid => ([TData("Buf", [])], TBool)
-    RtStringOfBuf => ([TData("Buf", [])], TString)
-    RtBufGet => ([TData("Buf", []), TInt], TInt)
-    RtBufSlice => ([TData("Buf", []), TInt, TInt], TData("Buf", []))
-    RtBufNew => ([TInt, TInt], TData("Buf", []))
-    RtBufSet => ([TData("Buf", []), TInt, TInt], TData("Buf", []))
-    RtToU64 => ([TInt], TData("U64", []))
-    RtIntOfU64 => ([TData("U64", [])], TInt)
-    RtU64Xor => ([TData("U64", []), TData("U64", [])], TData("U64", []))
-    RtArrayNew(t) => ([TInt, t], TData("Array", [t]))
-    RtArrayEmpty(t) => ([], TData("Array", [t]))
-    RtArrayLen(t) => ([TData("Array", [t])], TInt)
-    RtArrayGet(t) => ([TData("Array", [t]), TInt], t)
-    RtArraySet(t) => ([TData("Array", [t]), TInt, t], TData("Array", [t]))
-    RtArrayPush(t) => ([TData("Array", [t]), t], TData("Array", [t]))
-    RtArrayPop(t) => ([TData("Array", [t])], TData("Array", [t]))
-    RtReadInt => ([], TInt)
-    RtReadLine => ([], TString)
-    RtRand => ([], TInt)
+-- | A runtime primitive named by its backend operation. The type
+-- arguments instantiate a polymorphic primitive.
+pub type BuiltinOp = BuiltinOp {
+  name: String,
+  convention: Convention,
+  types: List(CoreType),
+  params: List(CoreType),
+  result: CoreType
+} deriving (Eq)
 
--- | Backend name, type arguments and calling flags for a builtin.
-pub fn builtin_info(op : BuiltinOp) =
-  match op of
-    RtByteAt => ("ByteAt", [], false, false)
-    RtBlake3 => ("Blake3", [], false, false)
-    RtParseInt => ("ParseInt", [], false, false)
-    RtParseFloat => ("ParseFloat", [], false, false)
-    RtShowChar => ("ShowChar", [], false, false)
-    RtShowFloat => ("ShowFloat", [], false, false)
-    RtStrSlice => ("StrSlice", [], false, false)
-    RtFileExists => ("FileExists", [], true, false)
-    RtReadFile => ("ReadFile", [], true, false)
-    RtReadBytesFile => ("ReadBytesFile", [], true, false)
-    RtArgsCount => ("ArgsCount", [], true, false)
-    RtArg => ("Arg", [], true, false)
-    RtGetenv => ("Getenv", [], true, false)
-    RtEntropy => ("Entropy", [], true, false)
-    RtEprint => ("Eprint", [], true, false)
-    RtExit(t) => ("Exit", [t], false, false)
-    RtBufEmpty => ("BufEmpty", [], false, false)
-    RtBufLen => ("BufLen", [], false, false)
-    RtBufPush => ("BufPush", [], false, false)
-    RtBufAppendStr => ("BufAppendStr", [], false, false)
-    RtBufOfString => ("BufOfString", [], false, false)
-    RtBufCat => ("BufCat", [], false, false)
-    RtBufUtf8Valid => ("BufUtf8Valid", [], false, false)
-    RtStringOfBuf => ("StringOfBuf", [], false, false)
-    RtBufGet => ("BufGet", [], false, false)
-    RtBufSlice => ("BufSlice", [], false, false)
-    RtBufNew => ("BufNew", [], false, false)
-    RtBufSet => ("BufSet", [], false, false)
-    RtToU64 => ("ToU64", [], false, false)
-    RtIntOfU64 => ("IntOfU64", [], false, false)
-    RtU64Xor => ("U64Xor", [], false, false)
-    RtArrayNew(t) => ("ArrayNew", [t], false, false)
-    RtArrayEmpty(t) => ("ArrayEmpty", [t], false, false)
-    RtArrayLen(t) => ("ArrayLen", [t], false, false)
-    RtArrayGet(t) => ("ArrayGet", [t], false, false)
-    RtArraySet(t) => ("ArraySet", [t], false, false)
-    RtArrayPush(t) => ("ArrayPush", [t], false, false)
-    RtArrayPop(t) => ("ArrayPop", [t], false, false)
-    RtReadInt => ("ReadInt", [], true, true)
-    RtReadLine => ("ReadLine", [], true, true)
-    RtRand => ("Rand", [], true, true)
-    _ => ("", [], false, false)
+-- | A pure monomorphic runtime call.
+pub fn runtime(name : String, params : List(CoreType), result : CoreType) =
+  BuiltinOp {
+    name = name,
+    convention = Call,
+    types = [],
+    params = params,
+    result = result
+  }
+
+-- | Concatenate two strings.
+pub fn join_text() : BuiltinOp = runtime("Concat", [TString, TString], TString)
+
+-- | Test two strings for equality.
+pub fn same_text() : BuiltinOp = runtime("StrEq", [TString, TString], TBool)
+
+-- | Order two strings.
+pub fn compare_text() : BuiltinOp = runtime("StrCmp", [TString, TString], TInt)
+
+-- | Read a float from its decimal text.
+pub fn parse_float() : BuiltinOp = runtime("ParseFloat", [TString], TFloat)
+
+-- | The signed 64-bit integer type.
+pub let long_type : CoreType = TData("I64", [])
+
+-- | The unsigned 64-bit integer type.
+pub let word_type : CoreType = TData("U64", [])
+
+-- | The character type.
+pub let char_type : CoreType = TData("Char", [])
 
 -- | A case alternative with its pattern bindings.
 pub type Branch
@@ -305,6 +297,7 @@ pub type Operation = Operation {
   local_name: String,
   owner: String,
   variables: List(Int),
+  rows: List(Int),
   arity: Int,
   inputs: List(CoreType),
   answer: CoreType,
@@ -331,18 +324,23 @@ fn row_value(id : Int, rows : List((Int, List(CoreEffect)))) =
       else
         row_value(id, rest)
 
+fn substituted_label(
+  sub : List((Int, CoreType)),
+  rows : List((Int, List(CoreEffect))),
+  l : CoreEffect
+) : List(CoreEffect) =
+  match l of
+    NamedEffect(n, ts) =>
+      [NamedEffect(n, map(\(t) -> specialize_type(sub, rows, t), ts))]
+    OpenTail(id) => row_value(id, rows)
+
 -- | Apply row arguments to an effect signature.
 pub fn substitute_row(
   sub : List((Int, CoreType)),
   rows : List((Int, List(CoreEffect))),
   row : List(CoreEffect)
 ) : List(CoreEffect) =
-  ordered_row(
-      concat_map(
-          \(l) -> match l of { NamedEffect(n, ts) => [NamedEffect(n, map(\(t) -> specialize_type(sub, rows, t), ts))], OpenTail(id) => row_value(id, rows) },
-          row,
-        ),
-    )
+  ordered_row(concat_map(\(l) -> substituted_label(sub, rows, l), row))
 
 -- | The effect performed by an instantiated request.
 pub fn request_label(r : Request) =
@@ -350,11 +348,11 @@ pub fn request_label(r : Request) =
 
 -- | Parameter types at the request site.
 pub fn request_args(r : Request) =
-  map(\(t) -> replace_types(zip(r.op.variables, r.types), t), r.op.inputs)
+  map(\(t) -> bind_parameters(r.op.variables, r.types, t), r.op.inputs)
 
 -- | The type returned to the caller of an operation.
 pub fn request_result(r : Request) =
-  replace_types(zip(r.op.variables, r.types), r.op.answer)
+  bind_parameters(r.op.variables, r.types, r.op.answer)
 
 -- Sequential composition takes the maximum demand at each handler depth.
 fn remove_label(label : CoreEffect, xs : List(CoreEffect)) : List(CoreEffect) =
@@ -396,52 +394,99 @@ pub fn merge_rows(a : List(CoreEffect), b : List(CoreEffect)) : List(CoreEffect)
 pub fn residual(row : List(CoreEffect), handled : List(CoreEffect)) =
   foldl(\(xs, l) -> remove_label(l, xs), row, handled)
 
--- | Collect effects visible outside a computation.
+fn masks(names : List(String), l : CoreEffect) : Bool =
+  match l of
+    NamedEffect(n, _) => elem(n, names)
+    _ => false
+
+fn value_comps(v : Value) : List(Comp) =
+  match v of
+    Thunk(c) => [c]
+    Product(_, xs) | Packed(_, _, xs) | Unboxed(_, xs) =>
+      concat_map(value_comps, xs)
+    AsInt(x) | AsChar(x) => value_comps(x)
+    WordVal(_) | LongVal(_) | UnitVal | IntVal(_) => []
+    TextVal(_) | BoolVal(_) | Var(_, _, _) => []
+
+-- | The computations directly inside a computation, in source order. A
+-- thunk inside an operand counts, so a walk built on this reaches them all.
+pub fn nested_comps(c : Comp) : List(Comp) =
+  match c.node of
+    Return(v) | Force(v) | PrintInt(v) | PrintText(v) | Negate(v) | Trap(v) =>
+      value_comps(v)
+    Direct(_, _, _, args, _) => concat_map(value_comps, args)
+    BuiltinCall(_, xs) | Perform(_, xs) => concat_map(value_comps, xs)
+    Lam(_, _, body) | Mask(_, body) => [body]
+    App(f, args) => Cons(f, concat_map(value_comps, args))
+    Bind(a, _, b) => [a, b]
+    IntPrim(_, a, b) | FloatPrim(_, a, b) =>
+      append(value_comps(a), value_comps(b))
+    IfThenElse(v, a, b) => append(value_comps(v), [a, b])
+    Switch(v, arms) => append(value_comps(v), map(snd, arms))
+    Handle(body, _, ret, cleanup, arms, _, _) =>
+      let final =
+        match cleanup of
+          None => []
+          Some(x) => [x]
+      append([body, ret], append(final, map(\(a) -> a.body, arms)))
+    Newline => []
+
+-- | Collect effects visible outside a computation. A mask lists operations
+-- its body performs past the nearest handler, and hides a label of that name.
 pub fn effects_of(c : Comp) : List(CoreEffect) =
   match c.node of
-    Perform(r, _) => [request_label(r)]
-    Handle(_, _, _, _, _, row) | Direct(_, _, _, _, row) => row
+    Perform(r, _) => merge_rows([request_label(r)], request_rows(r))
+    Handle(_, _, _, _, _, _, row) | Direct(_, _, _, _, row) => row
     App(f, _) =>
       match f.result of
         TFunction(_, _, _, row) => merge_rows(effects_of(f), row)
         _ => []
     Bind(first, _, rest) => merge_rows(effects_of(first), effects_of(rest))
+    Mask(names, body) => filter(\(l) -> not(masks(names, l)), effects_of(body))
     IfThenElse(_, a, b) => merge_rows(effects_of(a), effects_of(b))
     Switch(_, arms) =>
       foldl(\(xs, p) -> merge_rows(xs, effects_of(snd(p))), [], arms)
     BuiltinCall(op, _) =>
-      let (_, _, io, _) = builtin_info(op)
-      if io then
+      if op.convention == Effect || op.convention == Port then
         [NamedEffect("IO", [])]
       else
         []
     PrintInt(_) | PrintText(_) | Newline => [NamedEffect("IO", [])]
+    Trap(_) => [NamedEffect("Exn", [])]
     _ => []
 
--- | The computation underlying a typed Core expression.
+-- | The computation underlying a typed Core expression. A handler lists,
+-- after its clauses, the operations of a handled effect it leaves to an
+-- outer handler.
 pub type CompNode
   = Return(Value)
   | Perform(Request, List(Value))
-  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List(CoreEffect))
+  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List(Request), List(CoreEffect))
   | Bind(Comp, Local, Comp)
+  | Mask(List(String), Comp)
   | Force(Value)
   | Lam(List(Int), List(Local), Comp)
   | App(Comp, List(Value))
   | IfThenElse(Value, Comp, Comp)
   | IntPrim(IntOp, Value, Value)
+  | FloatPrim(IntOp, Value, Value)
+  | Negate(Value)
   | Direct(String, List(CoreType), List(List(CoreEffect)), List(Value), List(CoreEffect))
   | Switch(Value, List((Branch, Comp)))
   | PrintInt(Value)
   | PrintText(Value)
   | BuiltinCall(BuiltinOp, List(Value))
+  | Trap(Value)
   | Newline
 
--- | A function with its binders, signature and checked body.
+-- | A function with its binders, signature and checked body. The row is
+-- the one its callers see, and the body may perform less.
 pub type CoreFn = CoreFn {
   rows: List(Int),
   name: String,
   variables: List(Int),
   params: List(Local),
+  row: List(CoreEffect),
   body: Comp
 }
 
@@ -453,7 +498,8 @@ pub type CoreError
   | ExpectedThunk(CoreType)
   | ExpectedFunction(CoreType)
   | UnknownFunction(String)
-  | InvalidRow
+  | InvalidRow(List(CoreEffect))
+  | WrongRow(List(CoreEffect), List(CoreEffect))
   | WrongArity
   deriving (Eq, Show)
 
@@ -484,18 +530,23 @@ fn check_row(scope : Scope, row : List(CoreEffect)) : Unit ! {InvalidCore} =
     NamedEffect(_, args) :: rest =>
       let _args = map(\(t) -> check_type_rows(scope, t), args)
       check_row(scope, rest)
-    _ => reject_core(InvalidRow)
+    _ => reject_core(InvalidRow(row))
 
 fn check_type_rows(scope : Scope, t : CoreType) : Unit ! {InvalidCore} =
   match t of
-    TFunction(_, args, result, row) =>
-      check_row(scope, row)
-      let _args = map(\(ty) -> check_type_rows(scope, ty), Cons(result, args))
+    TFunction(ids, args, result, row) =>
+      let inner = { scope | rows = append(ids, scope.rows) }
+      check_row(inner, row)
+      let _args = map(\(ty) -> check_type_rows(inner, ty), Cons(result, args))
       ()
     TTuple(ts) | TData(_, ts) =>
       let _items = map(\(ty) -> check_type_rows(scope, ty), ts)
       ()
     TThunk(body) => check_type_rows(scope, body)
+    TRow(row) => check_row(scope, row)
+    TApply(head, ts) =>
+      let _items = map(\(ty) -> check_type_rows(scope, ty), Cons(head, ts))
+      ()
     _ => ()
 
 fn extend(scope : Scope, x : Local) : Scope ! {InvalidCore} =
@@ -510,8 +561,38 @@ fn parameters(scope : Scope, xs : List(Local)) : Scope ! {InvalidCore} =
     [] => scope
     x :: rest => parameters(extend(scope, x), rest)
 
+-- | Whether two types agree up to the names their closures quantify.
+pub fn same_type(want : CoreType, got : CoreType) : Bool =
+  want == got || respelled_like(want, got) == got
+
+-- Spell the variables a closure type binds the way a type of the same
+-- shape spells them.
+fn respelled_like(want : CoreType, got : CoreType) : CoreType =
+  match (want, got) of
+    (TThunk(a), TThunk(b)) => TThunk(respelled_like(a, b))
+    (TFunction(ids, _, _, _), TFunction(others, ys, y, _)) if length(ids) == length(others) =>
+      let open = specialize_type(
+          zip(ids, map(TParam, others)),
+          zip(ids, map(\(o) -> [OpenTail(o)], others)),
+          want,
+        )
+      match open of
+        TFunction(_, xs, x, row) if length(xs) == length(ys) =>
+          TFunction(
+              others,
+              zip_with(respelled_like, xs, ys),
+              respelled_like(x, y),
+              row,
+            )
+        _ => want
+    (TTuple(xs), TTuple(ys)) if length(xs) == length(ys) =>
+      TTuple(zip_with(respelled_like, xs, ys))
+    (TData(n, xs), TData(m, ys)) if n == m && length(xs) == length(ys) =>
+      TData(n, zip_with(respelled_like, xs, ys))
+    _ => want
+
 fn expect_type(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
-  if want == got then
+  if same_type(want, got) then
     ()
   else
     reject_core(WrongType(want, got))
@@ -520,17 +601,22 @@ fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
   match v of
     UnitVal => TUnit
     IntVal(_) => TInt
-    WordVal(_) => TData("U64", [])
+    WordVal(_) => word_type
+    LongVal(_) => long_type
     AsChar(inner) =>
       expect_type(TInt, value_type(scope, inner))
-      TData("Char", [])
+      char_type
     AsInt(inner) =>
-      expect_type(TData("Char", []), value_type(scope, inner))
+      expect_type(char_type, value_type(scope, inner))
       TInt
     TextVal(_) => TString
     Product(ts, xs) =>
       arguments(scope, ts, xs)
       TTuple(ts)
+    Unboxed(ty, xs) =>
+      let Some(ts) = unboxed_parts(ty) else reject_core(WrongType(ty, ty))
+      arguments(scope, ts, xs)
+      ty
     BoolVal(_) => TBool
     Var(key, claimed, types) =>
       match lookup(scope.locals, key) of
@@ -538,11 +624,15 @@ fn value_type(scope : Scope, v : Value) : CoreType ! {InvalidCore} =
         Some(ty) =>
           let actual =
             match ty of
+              -- A generic closure named without type arguments is passed
+              -- on whole, still generic.
+              TThunk(TFunction(_ :: _, _, _, _)) if is_nil(types) => ty
               TThunk(TFunction(ids, args, result, row)) =>
                 if not(length(ids) == length(types)) then
                   reject_core(WrongArity)
-                replace_types(
-                    zip(ids, types),
+                bind_parameters(
+                    ids,
+                    types,
                     TThunk(TFunction([], args, result, row)),
                   )
               _ =>
@@ -591,24 +681,30 @@ fn node_type(
         reject_core(WrongArity)
       arguments(scope, request_args(r), vs)
       request_result(r)
-    Handle(action, binder, ret, cleanup, arms, row) =>
+    Handle(action, binder, ret, cleanup, arms, _, row) =>
       expect_type(binder.ty, check_comp(scope, action))
-      let result = expected
-      expect_answer(result, check_comp(extend(scope, binder), ret))
-      let _arms = map(\(arm) -> check_clause(scope, result, row, arm), arms)
+      expect_answer(expected, check_comp(extend(scope, binder), ret))
+      let _arms = map(\(arm) -> check_clause(scope, expected, row, arm), arms)
       match cleanup of
         Some(body) => expect_type(TUnit, check_comp(scope, body))
         None => ()
-      result
+      expected
     Bind(first, x, body) =>
       expect_type(x.ty, check_comp(scope, first))
       check_comp(extend(scope, x), body)
+    Mask(_, body) => check_comp(scope, body)
+    Trap(v) =>
+      let t = value_type(scope, v)
+      if not(t == TInt || t == TString) then
+        reject_core(WrongType(TInt, t))
+      expected
     Force(v) =>
       match value_type(scope, v) of
         TThunk(result) => result
         other => reject_core(ExpectedThunk(other))
     Lam(ids, xs, body) =>
-      let result = check_comp(parameters(scope, xs), body)
+      let inner = { scope | rows = append(ids, scope.rows) }
+      let result = check_comp(parameters(inner, xs), body)
       TFunction(ids, map(\(x) -> x.ty, xs), result, effects_of(body))
     App(callee, args) =>
       match check_comp(scope, callee) of
@@ -622,22 +718,13 @@ fn node_type(
       expect_type(result, check_comp(scope, no))
       result
     Direct(name, types, effects, args, row) =>
-      let target = find_function(scope.functions, name)
-      if not(length(target.variables) == length(types)) then
-        reject_core(WrongArity)
-      if not(length(target.rows) == length(effects)) then
-        reject_core(WrongArity)
-      let _checked = map(\(r) -> check_row(scope, r), effects)
-      let rows = zip(target.rows, effects)
-      let sub = zip(target.variables, types)
-      if (not(row == substitute_row(sub, rows, effects_of(target.body)))) then
-        reject_core(InvalidRow)
-      arguments(
+      direct_type(
           scope,
-          map(\(x) -> specialize_type(sub, rows, x.ty), target.params),
+          find_function(scope.functions, name),
+          (types, effects),
           args,
+          row,
         )
-      specialize_type(sub, rows, target.body.result)
     Switch(value, arms) =>
       let ty = value_type(scope, value)
       let first :: rest = arms else reject_core(WrongArity)
@@ -653,13 +740,50 @@ fn node_type(
       TUnit
     Newline => TUnit
     BuiltinCall(op, vs) =>
-      let (args, ret) = builtin_signature(op)
-      arguments(scope, args, vs)
-      ret
+      arguments(scope, op.params, vs)
+      op.result
     IntPrim(op, a, b) =>
       expect_type(TInt, value_type(scope, a))
       expect_type(TInt, value_type(scope, b))
       op_result(op)
+    FloatPrim(op, a, b) =>
+      expect_type(TFloat, value_type(scope, a))
+      expect_type(TFloat, value_type(scope, b))
+      if is_comparison(op) then
+        TBool
+      else
+        TFloat
+    Negate(v) =>
+      let t = value_type(scope, v)
+      if not(t == TInt || t == TFloat || t == long_type) then
+        reject_core(WrongType(TInt, t))
+      t
+
+-- A direct call instantiates the callee's declared row and parameters.
+fn direct_type(
+  scope : Scope,
+  target : CoreFn,
+  chosen : (List(CoreType), List(List(CoreEffect))),
+  args : List(Value),
+  row : List(CoreEffect)
+) : CoreType ! {InvalidCore} =
+  let (types, effects) = chosen
+  if not(length(target.variables) == length(types)) then
+    reject_core(WrongArity)
+  if not(length(target.rows) == length(effects)) then
+    reject_core(WrongArity)
+  let _checked = map(\(r) -> check_row(scope, r), effects)
+  let rows = zip(target.rows, effects)
+  let sub = zip(target.variables, types)
+  let expected = substitute_row(sub, rows, target.row)
+  if not(row == expected) then
+    reject_core(WrongRow(row, expected))
+  arguments(
+      scope,
+      map(\(x) -> specialize_type(sub, rows, x.ty), target.params),
+      args,
+    )
+  specialize_type(sub, rows, target.body.result)
 
 -- A pure returned closure can inhabit a handler answer with a wider
 -- latent row. Its argument and result types still have to agree.
@@ -701,7 +825,10 @@ fn check_arm(
     match fst(arm) of
       Otherwise => scope
       Split(xs) =>
-        expect_type(ty, TTuple(map(\(x) -> x.ty, xs)))
+        let found = TTuple(map(\(x : Local) -> x.ty, xs))
+        match unboxed_parts(ty) of
+          Some(ts) => expect_type(TTuple(ts), found)
+          None => expect_type(ty, found)
         parameters(scope, xs)
       Whole(x) =>
         expect_type(ty, x.ty)
@@ -736,6 +863,11 @@ pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f]
 -- | Check a function body against its parameters and sibling signatures.
 pub fn verify_in(fs : List(CoreFn), f : CoreFn) : Result(CoreType, CoreError) =
   let scope = Scope { rows = f.rows, locals = [], functions = fs }
+  let performed = effects_of(f.body)
   handle check_comp(parameters(scope, f.params), f.body) with
     never reject_core(problem) => Err(problem)
-    return ty => Ok(ty)
+    return ty =>
+      if is_nil(residual(performed, f.row)) then
+        Ok(ty)
+      else
+        Err(WrongRow(performed, f.row))

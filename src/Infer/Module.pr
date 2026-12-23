@@ -1,4 +1,3 @@
--- lint: allow-file(L0203)
 -- | Import and export interfaces, derive instances and check module bodies.
 
 import Refusal (Refusal, reject, or_reject)
@@ -15,11 +14,24 @@ import Data.Name (fresh_binder, bound_name)
 import Data.String (str_join, to_lower)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (CtorInfo, Global, EnvEntry, BValue, BScope, BTypes, BOperation, mono, env_put, scope_items, env_put_operation, operation_get, ctor_get, string_member, Goal, type_scope)
-import Infer.Annotation (AnnotationNames, annotation_scope, item_decls, item_data, row_kind_data_names, names_of_params, nominal_name, ty_of, annot_ty_of, FieldScope, ctor_infos, ctor_env, op_env, operation_table, row_names_of_params, tyvars_of, rowvars_of, unique_strings)
-import Infer.Eligibility (unsupported_tc_error, refusal)
+import Infer.Environment (
+  CtorInfo, Global, EnvEntry, BValue, BScope, BTypes, BOperation, mono, env_put,
+  scope_items, env_put_operation, operation_get, ctor_get, string_member, Goal,
+  type_scope
+)
+import Infer.Annotation (
+  AnnotationNames, annotation_scope, item_decls, item_data, names_of_params,
+  nominal_name, ty_of, annot_ty_of, FieldScope, ctor_infos, ctor_env, op_env,
+  operation_table, row_names_of_params, tyvars_of, rowvars_of, unique_strings
+)
+import Infer.Eligibility (
+  unsupported_tc_error, refusal, index_private, index_spelling
+)
 import Infer.Instance (Inferred, goal_of, candidates, solve_goal)
-import Infer.Declaration (annotated_seed, check_body, finish_body, wire_scheme, SourceDecl, support_solutions, publish_solution)
+import Infer.Declaration (
+  annotated_seed, check_body, finish_body, wire_scheme, SourceDecl,
+  support_solutions, publish_solution
+)
 
 type ExportKind
   = ValueExport
@@ -125,6 +137,12 @@ fn opened_types(
     _ => []
 
 fn open_export(item : Item, export : Export) : List((String, Export)) =
+  if index_private(export.path, export.name) then
+    [(index_spelling(export.path, export.name), export)]
+  else
+    opened_export(item, export)
+
+fn opened_export(item : Item, export : Export) : List((String, Export)) =
   let selector =
     match export.kind of
       MethodExport(cls) => cls
@@ -189,8 +207,10 @@ pub fn imported_scope(
   let opened = imports_of(items, exports)
   -- A helper may return a record declared in another module. Keep its
   -- public layout under the canonical name without opening new bindings.
-  let layouts =
-    concat_map(\(e) -> import_ctor(("{e.path}.{e.name}", e)), exports)
+  let layouts = concat_map(
+      \(e) -> import_ctor(("{e.path}.{e.name}", e)),
+      filter(\(e) -> not(index_private(e.path, e.name)), exports),
+    )
   (map(import_value, opened), append(concat_map(import_ctor, opened), layouts))
 
 fn import_value(entry : (String, Export)) : EnvEntry =
@@ -216,11 +236,14 @@ fn public_ctors(item : Item) : List(String) =
         []
     _ => []
 
+fn ctor_visible(path : String, public : List(String), info : CtorInfo) : Bool =
+  string_member(info.name, public) || index_private(path, info.name)
+
 -- | Select constructors visible to importers.
 pub fn exported_ctors(m : ModuleSource, local : List(CtorInfo)) : List(Export) =
   let public = concat_map(public_ctors, m.items)
   let visible = filter(
-      \(info) -> string_member(info.name, public) && info.refusal == None,
+      \(info) -> ctor_visible(m.path, public, info) && info.refusal == None,
       local,
     )
   map(\(info) -> export_ctor(m.path, info), visible)
@@ -294,7 +317,7 @@ pub fn method_exports(
   item : Item
 ) : List(Export) ! {Fresh} =
   match item of
-    IClass { name = cls, param = param, methods = methods, vis = Some(_), .. } =>
+    IClass { name = cls, param = param, methods = methods, .. } =>
       map(
           \(e) -> { e | kind = MethodExport(cls) },
           exported_entries(path, method_entries(scope, cls, param, methods)),
@@ -317,8 +340,11 @@ fn local_nominals(m : ModuleSource) : List((String, VTy)) =
     )
 
 -- | Collect instance declarations for the module.
-pub fn module_instances(m : ModuleSource) : List(Item) =
-  let local = local_nominals(m)
+pub fn module_instances(
+  m : ModuleSource,
+  dependencies : List(ModuleSource)
+) : List(Item) =
+  let local = module_names(m, dependencies)
   concat_map(\(item) -> imported_instance(local, item), m.items)
 
 -- | Translate an instance into the importing scope.
@@ -362,9 +388,9 @@ pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
         )
     _ => []
 
--- Identifiable is the identity bundle. An explicit member and the bundle
+-- | Identifiable is the identity bundle. An explicit member and the bundle
 -- must produce just one dictionary for the class.
-fn derive_classes(derivs : List(Deriving)) : List(Deriving) =
+pub fn derive_classes(derivs : List(Deriving)) : List(Deriving) =
   foldr(add_class, [], concat_map(expand_derive, derivs))
 
 fn add_class(d : Deriving, rest : List(Deriving)) : List(Deriving) =
@@ -373,6 +399,8 @@ fn add_class(d : Deriving, rest : List(Deriving)) : List(Deriving) =
 fn expand_derive(d : Deriving) : List(Deriving) =
   if d.name == "Identifiable" then
     map(\(n) -> { d | name = n }, ["Eq", "Ord", "Hash", "Show"])
+  elif d.name == "Portable" then
+    []
   else
     [d]
 
@@ -406,15 +434,75 @@ fn class_scope(
   scope : List(EnvEntry),
   dependencies : List(ModuleSource)
 ) : List(Item) =
-  append(
-      scope_items(scope),
-      concat_map(\(m) -> filter(public_class, m.items), dependencies),
-    )
+  append(scope_items(scope), concat_map(homed_classes, dependencies))
 
-fn public_class(item : Item) : Bool =
-  match item of
-    IClass { vis = Some(_), .. } => true
-    _ => false
+fn homed_class(m : ModuleSource, own : List(String), i : Item) : List(Item) =
+  match i of
+    IClass {
+      name = n,
+      param = p,
+      supers = ss,
+      methods = ms,
+      span = at,
+      vis = Some(v),
+      dep = d,
+    } =>
+      let homed =
+        map(\(x : Method) -> { x | ty = homed_type(x.ty, m.path, own) }, ms)
+      [
+          IClass {
+            name = n,
+            param = p,
+            supers = ss,
+            methods = homed,
+            span = at,
+            vis = Some(v),
+            dep = d
+          },
+        ]
+    _ => []
+
+-- A class read from another module names that module's types by their
+-- short spelling. The file that writes an instance may not open them, so
+-- they are spelled in full before a method is checked there.
+fn homed_classes(m : ModuleSource) : List(Item) =
+  let own = nominal_names(m.items)
+  concat_map(\(i) -> homed_class(m, own, i), m.items)
+
+fn homed_name(n : String, path : String, own : List(String)) : String =
+  if string_member(n, own) then
+    "{path}.{n}"
+  else
+    n
+
+fn homed_type(t : Ty, path : String, own : List(String)) : Ty =
+  let visit = \(a) -> homed_type(a, path, own)
+  match t of
+    TyCon(n, args) => TyCon(homed_name(n, path, own), map(visit, args))
+    TyApp(n, args) => TyApp(n, map(visit, args))
+    TyTuple(ts) => TyTuple(map(visit, ts))
+    TyUnboxedTuple(ts) => TyUnboxedTuple(map(visit, ts))
+    TyUnboxedRecord(fs) =>
+      TyUnboxedRecord(map(\(f : CField) -> { f | ty = visit(f.ty) }, fs))
+    TyUsage(body, facts) => TyUsage(visit(body), facts)
+    TyFun(ps, r, ret) =>
+      TyFun(map(visit, ps), homed_row(r, path, own), visit(ret))
+    TyForall(vs, body) => TyForall(vs, visit(body))
+    TyRowLit(r) => TyRowLit(homed_row(r, path, own))
+    TyShape(r) => TyShape(homed_row(r, path, own))
+    _ => t
+
+fn homed_row(
+  r : Syntax.Ast.Row,
+  path : String,
+  own : List(String)
+) : Syntax.Ast.Row =
+  { r
+  | labels = map(
+        \(l : EffLabel) -> EffLabel { name = homed_name(l.name, path, own), args = map(\(a) -> homed_type(a, path, own), l.args) },
+        r.labels,
+      )
+  }
 
 fn declares_class(cls : String, item : Item) : Bool =
   match item of
@@ -785,6 +873,7 @@ fn check_method(
             check_body(seed, scope.env, scope.ctors, record),
             scope.env,
             record,
+            scope.ctors,
           )
     _ => tc_fail(Mismatch("method signature", d.name))
 
@@ -838,7 +927,7 @@ fn library_finding(
   ctors : List(CtorInfo),
   ops : List((String, String))
 ) : Finding =
-  match refusal(d, []) of
+  match refusal(d) of
     Some((kind, _, reason)) => finding(d, Skipped(kind, reason))
     None =>
       match map_lookup(d.name, index) of
@@ -868,11 +957,9 @@ pub fn prepare_module(
       imported_names(m.items, dependencies)
     else
       module_names(m, dependencies)
-  let rows = row_kind_data_names(m.items)
   let local = ctor_infos(
       m.items,
       FieldScope {
-        rows = rows,
         annotations = annotation_scope(m.items),
         declarations = item_data(append(m.items, scope_items(base)))
       },
@@ -882,7 +969,6 @@ pub fn prepare_module(
   let outer = append(prelude_values(base), append(values, base))
   let scope = op_env(
       m.items,
-      rows,
       Cons(
           BScope(append(filter(scope_header, m.items), scope_items(base))),
           class_methods(m.items, Cons(BTypes(names), ctor_env(local, outer))),
@@ -906,7 +992,7 @@ fn publish_module(
     concat_map(\(item) -> method_exports(m.path, names, item), m.items)
   let exposed = concat_map(public_value, m.items)
   let published = filter(
-      \(e) -> string_member(e.name, exposed),
+      \(e) -> string_member(e.name, exposed) || index_private(m.path, e.name),
       exported_entries(m.path, checked),
     )
   append(
@@ -920,15 +1006,13 @@ fn publish_module(
 -- | Check whether the frontend accepts this kind of module item.
 pub fn source_item(item : Item) : Bool =
   match item of
-    IInstance { .. } | IClass { .. } => true
+    IInstance { .. } | IClass { .. } | ISynonym { .. } | ICanonical { .. } =>
+      true
     IDecl {
       ..
     } | IEffect {
       ..
-    } | IEffAlias {
-      vis = None,
-      ..
-    } | IData { .. } | IImport { reexport = false, .. } =>
+    } | IEffAlias { vis = None, .. } | IData { .. } | IImport { .. } =>
       true
     _ => false
 
@@ -951,12 +1035,13 @@ pub fn import_errors(
       let source = filter(\(m) -> m.path == key, done)
       let public =
         concat_map(visible_names, concat_map(\(m) -> m.items, source))
+      let types = map(fst, concat_map(\(m) -> exported_types(m, done), source))
       let available =
         if elem(key, map(\(m) -> m.path, files)) then
-          public
+          append(public, types)
         else
           append(
-              map(fst, concat_map(\(m) -> exported_types(m, done), source)),
+              types,
               map(\(e) -> e.name, filter(\(e) -> e.path == key, exports)),
             )
       map(
@@ -1042,8 +1127,12 @@ pub fn with_failure(env : List(EnvEntry)) : List(EnvEntry) ! {Fresh} =
 -- | The executable method uses the same rigid instance head and class
 -- signature as the ordinary check. Only Core emission retains witnesses.
 pub type Implementation = Implementation {
+  owner: String,
+  standby: Bool,
   cls: String,
   method: String,
+  param: String,
+  signature: Ty,
   input: SourceDecl,
   info: Inferred
 }
@@ -1054,20 +1143,42 @@ pub fn method_bodies(
   scope : MethodScope
 ) : List(Implementation) ! {Fresh, Refusal} =
   let classes = class_scope(scope.env, scope.dependencies)
-  concat_map(\(i) -> instance_bodies(i, classes, scope), items)
+  concat_map(
+      \(i) -> instance_bodies((i, outranked(i, items)), classes, scope),
+      items,
+    )
+
+-- A canonical declaration that names another instance of the same class
+-- and type leaves this one reachable only by name.
+fn outranked(i : Item, items : List(Item)) : Bool =
+  match i of
+    IInstance { name = n, cls = cls, head = head, .. } =>
+      any(\(x) -> prefers_other(x, (n, cls, head)), items)
+    _ => false
+
+fn prefers_other(x : Item, named : (String, String, Ty)) : Bool =
+  let (n, cls, head) = named
+  match x of
+    ICanonical { cls = c, head = h, name = chosen, .. } =>
+      c == cls && h == head && not(chosen == n)
+    _ => false
 
 fn instance_bodies(
-  i : Item,
+  found : (Item, Bool),
   classes : List(Item),
   scope : MethodScope
 ) : List(Implementation) ! {Fresh, Refusal} =
+  let (i, standby) = found
   match i of
     IInstance { cls = cls, decls = ds, .. } =>
       let c :: _ = filter(\(x) -> declares_class(cls, x), classes)
       else
         reject("missing class {cls}")
-      map(\(d) -> method_body(i, c, d, scope), ds)
+      map(\(d) -> standing(method_body(i, c, d, scope), standby), ds)
     _ => []
+
+fn standing(m : Implementation, standby : Bool) : Implementation =
+  { m | standby = standby }
 
 fn method_body(
   i : Item,
@@ -1100,8 +1211,12 @@ fn method_body(
               display = Some(key)
             }
           Implementation {
-            cls = cls,
+            owner = n,
+            standby = false,
+            cls = nominal_name(cls, type_scope(scope.env)),
             method = d.name,
+            param = param,
+            signature = m.ty,
             input = input,
             info = info
           }

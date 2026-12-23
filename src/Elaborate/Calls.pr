@@ -3,35 +3,9 @@
 import Core (..)
 import Data.List (..)
 
-fn value_calls(v : Value) : List(String) =
-  match v of
-    Thunk(c) => direct_calls(c)
-    Product(_, xs) | Packed(_, _, xs) => concat_map(value_calls, xs)
-    AsInt(x) | AsChar(x) => value_calls(x)
-    WordVal(_) | UnitVal | IntVal(_) | TextVal(_) | BoolVal(_) | Var(_, _, _) =>
-      []
-
 -- | Collect static call targets for linking.
 pub fn direct_calls(c : Comp) : List(String) =
+  let inner = concat_map(direct_calls, nested_comps(c))
   match c.node of
-    Return(v) | Force(v) | PrintInt(v) | PrintText(v) => value_calls(v)
-    Direct(name, _, _, args, _) => Cons(name, concat_map(value_calls, args))
-    BuiltinCall(_, xs) | Perform(_, xs) => concat_map(value_calls, xs)
-    Lam(_, _, body) => direct_calls(body)
-    App(f, args) => append(direct_calls(f), concat_map(value_calls, args))
-    Bind(a, _, b) => append(direct_calls(a), direct_calls(b))
-    IntPrim(_, a, b) => append(value_calls(a), value_calls(b))
-    IfThenElse(v, a, b) =>
-      append(value_calls(v), concat_map(direct_calls, [a, b]))
-    Switch(v, arms) =>
-      append(value_calls(v), concat_map(\(p) -> direct_calls(snd(p)), arms))
-    Handle(body, _, ret, cleanup, arms, _) =>
-      let final =
-        match cleanup of
-          None => []
-          Some(x) => [x]
-      concat_map(
-          direct_calls,
-          append([body, ret], append(final, map(\(a) -> a.body, arms))),
-        )
-    Newline => []
+    Direct(name, _, _, _, _) => Cons(name, inner)
+    _ => inner

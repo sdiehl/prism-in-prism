@@ -87,7 +87,7 @@ def incremental(count):
                 elif state == "body":
                     replace_in([pattern], "expanded pattern", "expanded alternative")
                 elif state == "interface":
-                    replace_in(infer.glob("*.pr"), "lookup_scheme(", "get_scheme(")
+                    replace_in(infer.glob("*.pr"), "lookup_scheme", "get_scheme")
                 result = sample(args, work, env, work / "output")
                 samples[state].append(result)
                 print("incremental", state, *result, file=sys.stderr, flush=True)

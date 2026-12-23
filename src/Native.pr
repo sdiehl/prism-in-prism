@@ -1,0 +1,25 @@
+-- | Select the calling convention for simplified, linked Core.
+import Control.Fresh (Fresh)
+import Core (CoreFn, DataDef, Operation)
+import Syntax.Source (Span)
+import Json (encode)
+import CoreWire (document)
+import Lower (lower_module)
+import Optimize (run_pass)
+import Optimize.Substitute (Simplify)
+import Refusal (Refusal)
+
+-- | Eliminate administrative binds before creating resumption closures.
+pub fn native_module(
+  optimized : Bool,
+  cells : List(String),
+  ops : List(Operation),
+  data : List(DataDef),
+  entries : List((CoreFn, Span))
+) : String ! {Fresh, Refusal} =
+  let core = document(ops, data, entries)
+  let lowered =
+    lower_module(optimized, cells, ops, data, run_pass(entries, Simplify))
+  -- Canonical JSON never contains a literal newline. Keep the two
+  -- documents separate so no parser needs to unescape the entire Core.
+  "{core}\n{encode(lowered)}"

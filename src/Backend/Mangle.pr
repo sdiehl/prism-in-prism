@@ -1,0 +1,41 @@
+-- | Encode UTF-8 bytes using the native linker's disjoint symbol families.
+import Data.String (str_slice)
+
+fn hex(i) = str_slice("0123456789abcdef", i, i + 1)
+
+let radix = 16
+
+fn escaped(s, i) =
+  let b = byte_at(s, i)
+  match b of
+    x if x == byte_at("Z", 0) => "ZZ"
+    x if x == byte_at(".", 0) => "Zd"
+    x if x == byte_at("@", 0) => "Za"
+    x if x == byte_at("$", 0) => "Zs"
+    x if x == byte_at("%", 0) => "Zp"
+    x if x == byte_at("#", 0) => "Zh"
+    _ => other_byte(s, i, b)
+
+fn other_byte(s, i, b) =
+  if (b >= byte_at("A", 0) && b <= byte_at("Z", 0)
+      || b >= byte_at("a", 0) && b <= byte_at("z", 0)
+      || b >= byte_at("0", 0) && b <= byte_at("9", 0)
+      || b == byte_at("_", 0)) then
+    str_slice(s, i, i + 1)
+  else
+    "Zx{hex(b / radix)}{hex(b % radix)}"
+
+-- | Encode a source function for the native linker.
+pub fn native_symbol(s : String) : String =
+  var name := "prismfn_"
+  var i := 0
+  while i < byte_len(s) do
+    name := concat(name, escaped(s, i))
+    i := i + 1
+  name
+
+-- | Private entry for a lifted closure.
+pub fn lambda_symbol(id : Int) = "prismlam_{id}"
+
+-- | Dispatch on a closure tag at a known application arity.
+pub fn apply_symbol(n : Int) = "prismap_{n}"

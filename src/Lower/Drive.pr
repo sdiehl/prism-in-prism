@@ -1,0 +1,58 @@
+-- | Explicit control stack for computations that can suspend. A work
+-- request evaluates one thunk, optionally saving a packet consumer.
+-- A delivery hands one packet to the most recent consumer. Only the
+-- driver loops, always by a same-arity tail call.
+import Json (Json)
+import Lower.Terms (
+  ref, unit, flag, tuple, ret, closure, call, bound, unpack, cond, invoke, entry
+)
+
+let loop_name = "$lower.drive"
+
+-- | Deliver a completed or suspended packet.
+pub fn deliver(packet : Json) = ret(tuple([flag(true), packet, flag(false), unit]))
+
+-- | A tail transfer leaves the current continuation unchanged.
+pub fn jump(action : Json) =
+  ret(tuple([flag(false), closure([], action), flag(false), unit]))
+
+-- | Evaluate the action before running the consumer on its packet.
+pub fn push(action : Json, consumer : Json) =
+  ret(tuple([flag(false), closure([], action), flag(true), consumer]))
+
+fn again(action, stack) =
+  bound(action, "command", call(loop_name, [ref("command"), stack]))
+
+fn pop() =
+  unpack(
+      ref("stack"),
+      ["present", "consumer", "rest"],
+      cond(
+          ref("present"),
+          again(invoke(ref("consumer"), [ref("payload")]), ref("rest")),
+          ret(ref("payload")),
+        ),
+    )
+
+fn advance() =
+  let saved = tuple([flag(true), ref("frame"), ref("stack")])
+  bound(
+      cond(ref("save"), ret(saved), ret(ref("stack"))),
+      "pending",
+      again(invoke(ref("payload"), []), ref("pending")),
+    )
+
+-- | Every action returns to this loop before the next action runs.
+pub fn driver_entry() =
+  entry(
+      loop_name,
+      ["instruction", "stack"],
+      unpack(
+          ref("instruction"),
+          ["ready", "payload", "save", "frame"],
+          cond(ref("ready"), pop(), advance()),
+        ),
+    )
+
+-- | Run a closed computation to its final packet.
+pub fn drive(action : Json) = again(action, tuple([flag(false), unit, unit]))

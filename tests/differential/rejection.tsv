@@ -1,0 +1,39 @@
+entry	kind	detail
+tests/cases/adapter_open_result_row.pr	refusal	Core requires a main() without parameters
+tests/cases/fip_budget.pr	refusal	Core requires a main() without parameters
+tests/cases/forall_multi.pr	refusal	unsupported instance Core.TParam(N)
+tests/cases/list.pr	refusal	unsupported Core call to Nil
+tests/cases/option.pr	refusal	unsupported Core call to Some
+tests/cases/rankn_church.pr	refusal	invalid Core in czero Core.WrongType(Core.TThunk(Core.TFunction([N], [Core.TThunk(Core.TFunction([], [Core.TParam(N)], Core.TParam(N), [])), Core.TParam(N)], Core.TParam(N), [])), Core.TThunk(Core.TFunction([], [Core.TThunk(Core.TFunction([], [Core.TParam(N)], Core.TParam(N), [])), Core.TParam(N)], Core.TParam(N), [])))
+tests/cases/rankn_data_field.pr	refusal	invalid Core in main Core.WrongType(Core.TThunk(Core.TFunction([N], [Core.TParam(N)], Core.TParam(N), [])), Core.TThunk(Core.TFunction([], [Core.TParam(N)], Core.TParam(N), [])))
+tests/cases/rankn_effect_poly.pr	refusal	rankn_effect_poly.runEff: Solve.Mismatch("known declaration row", "e")
+tests/cases/rankn_rank3.pr	refusal	invalid Core in rankN Core.WrongType(Core.TThunk(Core.TFunction([N], [Core.TParam(N)], Core.TParam(N), [])), Core.TThunk(Core.TFunction([], [Core.TParam(N)], Core.TParam(N), [])))
+tests/cases/rankn_relay.pr	refusal	inconsistent function instantiation
+tests/cases/rankn_return.pr	refusal	Core result mismatch in mkid
+tests/cases/rowcapture.pr	refusal	rowcapture.call_poly: Solve.Mismatch("known declaration row", "eN")
+tests/cases/rowforall.pr	refusal	rowforall.use_pure: Solve.Mismatch("known declaration row", "e")
+tests/fixtures/language/soundness/adjacent_partials.pr	refusal	Core requires a main() without parameters
+tests/fixtures/language/soundness/variance_callbacks.pr	refusal	variance_callbacks.narrow: Solve.Mismatch("(Int) -> Int ! {} @ once", "(Int) -> Int ! {}") EN at bytes N..N
+tests/fixtures/programs/signature_rows/handler.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/signature_rows/holes.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/signature_rows/instance.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/signature_rows/latent.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/soundness/helpers.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/a_binder_shadowing_the_continuation_loses_its_precision.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/adjacent.pr	refusal	adjacent.run: Solve.RowMismatch("{}", "{E}")
+tests/fixtures/programs/unformatted/tc/handler_arm_uses_are_unioned_into_the_residual.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/mask_forces_the_skipped_effect_to_remain_opaque.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/no_return_arm.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/operation_precision_does_not_cross_declaration_boundaries.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/outer_partial_cancels_the_known_operation_masked_past_inner.pr	refusal	outer_partial_cancels_the_known_operation_masked_past_inner.run: Solve.RowMismatch("{}", "{E}")
+tests/fixtures/programs/unformatted/tc/parametric_direct_operation_keeps_singleton_precision.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/pure_mask_does_not_borrow_prior_same_effect_precision.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/synthesized_lambda_keeps_latent_operations_out_of_handler_residual.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/tc/thunk_operation_retains_its_latent_effect_row.pr	refusal	Core requires a main() without parameters
+tests/fixtures/programs/unformatted/verify/call_requires.pr	refusal	call_requires: unsupported declaration positive: contracts are not TN
+tests/fixtures/programs/unformatted/verify/countdown.pr	refusal	countdown: unsupported declaration count: contracts are not TN
+tests/fixtures/programs/unformatted/verify/ranking_pends_mutual_recursion.pr	refusal	ranking_pends_mutual_recursion: unsupported declaration ping: contracts are not TN
+tests/fixtures/programs/unformatted/verify/vc_generates_postconditions_and_flags_unsupported_bodies.pr	refusal	vc_generates_postconditions_and_flags_unsupported_bodies: unsupported declaration clamp: contracts are not TN
+tests/fixtures/programs/unformatted/verify/verify_discharges_valid_and_refutes_invalid.pr	refusal	verify_discharges_valid_and_refutes_invalid: unsupported declaration inc: contracts are not TN
+tests/fixtures/programs/unformatted/verify/z3_keeps_termination_and_partial_correctness_distinct.pr	refusal	zN_keeps_termination_and_partial_correctness_distinct: unsupported declaration id_nonneg: contracts are not TN
+tests/fixtures/programs/unformatted/verify/z3_verifies_decreasing_and_refutes_nondecreasing.pr	refusal	zN_verifies_decreasing_and_refutes_nondecreasing: unsupported declaration count: contracts are not TN

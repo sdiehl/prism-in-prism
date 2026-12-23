@@ -1,4 +1,3 @@
--- lint: allow-file(L0203)
 -- | Resolve class goals and record the evidence used by a declaration.
 
 import Control.Fresh (Fresh)
@@ -12,8 +11,11 @@ import Data.Name (Binder, name_id)
 import Data.String (str_join)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (want_t1_binding, want_instance, Global, Bound, Mutable, EnvEntry, BValue, BPending, BGlobals, BOperation, BInstance, string_member, Goal)
-import Infer.Annotation (tyname_get, ty_of, binder_index)
+import Infer.Environment (
+  want_t1_binding, want_instance, Global, Bound, Mutable, EnvEntry, BValue,
+  BPending, BGlobals, BOperation, BInstance, string_member, Goal
+)
+import Infer.Annotation (tyname_get, ty_of, binder_index, tyvars_of)
 
 -- | Facts recorded while checking an expression.
 pub type Evidence
@@ -21,7 +23,9 @@ pub type Evidence
   | Applied(String)
   | NodeType(Sp(Expr), VTy)
   | CellOps(CellInfo)
+  | Aliased(Alias)
   | LetScheme(String, Scheme)
+  | Carried(Sp(Expr), List((String, VTy)))
   | DefaultInt(VTy)
   | DefaultNeg(VTy)
 
@@ -36,7 +40,11 @@ pub fn evidence_use(ev : Evidence) : List(Use) =
       _
     ) | DefaultInt(
       _
-    ) | DefaultNeg(_) | CellOps(_) | NodeType(_, _) | LetScheme(_, _) =>
+    ) | DefaultNeg(
+      _
+    ) | CellOps(
+      _
+    ) | Aliased(_) | NodeType(_, _) | LetScheme(_, _) | Carried(_, _) =>
       []
 
 -- | Extract the instance rule applied at a use site.
@@ -47,7 +55,11 @@ pub fn evidence_rule(ev : Evidence) : List(String) =
       _
     ) | DefaultInt(
       _
-    ) | DefaultNeg(_) | CellOps(_) | NodeType(_, _) | LetScheme(_, _) =>
+    ) | DefaultNeg(
+      _
+    ) | CellOps(
+      _
+    ) | Aliased(_) | NodeType(_, _) | LetScheme(_, _) | Carried(_, _) =>
       []
 
 -- | Default an unresolved integer literal to Int.
@@ -68,7 +80,8 @@ pub type Use = Use {
   at: Int,
   name: String,
   local: Option(String),
-  goals: List(Goal)
+  goals: List(Goal),
+  chosen: List(String)
 }
 
 -- | Evidence for a solved class constraint.
@@ -77,9 +90,19 @@ pub type Proof = Proof { at: Int, target: String, dictionaries: List(String) }
 -- | The binding and operation names of a scoped mutable cell.
 pub type CellInfo = CellInfo { owner: String, read: String, write: String }
 
+-- | The private copy a named handler instance makes of one operation of the
+-- effect it handles.
+pub type Alias = Alias {
+  source: String,
+  source_owner: String,
+  name: String,
+  owner: String
+}
+
 -- | The inferred scheme and evidence retained for elaboration.
 pub type Inferred = Inferred {
   cells: List(CellInfo),
+  aliases: List(Alias),
   nodes: List((Sp(Expr), VTy)),
   lets: List((String, Scheme)),
   scheme: Scheme,
@@ -118,6 +141,17 @@ pub fn open_use(
   at : Int,
   env : List(EnvEntry)
 ) : VTy ! {Solve(Sol), TcFail, Writer(Evidence)} =
+  open_selected(name, (at, []), env)
+
+-- | Instantiate a scheme whose constraints the source answers by naming
+-- one instance for each.
+pub fn open_selected(
+  name : String,
+  site : (Int, List((String, Option(VTy)))),
+  env : List(EnvEntry)
+) : VTy ! {Solve(Sol), TcFail, Writer(Evidence)} =
+  let (at, picks) = site
+  let chosen = map(fst, picks)
   match env of
     [] => tc_fail(Mismatch(want_t1_binding, name))
     BValue(key, scheme, local, goals) :: rest =>
@@ -126,10 +160,17 @@ pub fn open_use(
         match instantiate({ scheme | body = bundle }) of
           VTuple(body :: args) =>
             let fresh = zip_with(\(g, t) -> { g | arg = t }, goals, args)
+            settle_heads(fresh, picks)
             match local of
               Global(symbol) =>
                 tell_use(
-                    Use { at = at, name = symbol, local = None, goals = fresh },
+                    Use {
+                      at = at,
+                      name = symbol,
+                      local = None,
+                      goals = fresh,
+                      chosen = chosen
+                    },
                   )
               Mutable(_, _) => tc_fail(Mismatch("cell access", name))
               Bound(id) =>
@@ -138,34 +179,81 @@ pub fn open_use(
                       at = at,
                       name = name,
                       local = Some(id),
-                      goals = fresh
+                      goals = fresh,
+                      chosen = chosen
                     },
                   )
             body
           _ => tc_fail(Mismatch("qualified scheme", name))
       else
-        open_use(name, at, rest)
+        open_selected(name, site, rest)
     BOperation(key, symbol, scheme) :: rest =>
       if name == key then
-        tell_use(Use { at = at, name = symbol, local = None, goals = [] })
+        tell_use(
+            Use {
+              at = at,
+              name = symbol,
+              local = None,
+              goals = [],
+              chosen = []
+            },
+          )
         instantiate(scheme)
       else
-        open_use(name, at, rest)
+        open_selected(name, site, rest)
     BInstance(key, _) :: rest =>
       if name == key then
         tc_fail(Mismatch(want_t1_binding, name))
       else
-        open_use(name, at, rest)
+        open_selected(name, site, rest)
     BGlobals(index) :: _ =>
       match map_lookup(name, index) of
-        Some(entry) => open_use(name, at, [entry])
+        Some(entry) => open_selected(name, site, [entry])
         None => tc_fail(Mismatch(want_t1_binding, name))
     BPending(pending) :: rest =>
       if set_member(name, pending) then
         tc_fail(Mismatch(want_t1_binding, name))
       else
-        open_use(name, at, rest)
-    _ :: rest => open_use(name, at, rest)
+        open_selected(name, site, rest)
+    _ :: rest => open_selected(name, site, rest)
+
+-- A named instance fixes the type its constraint is asked at.
+fn settle_heads(
+  goals : List(Goal),
+  picks : List((String, Option(VTy)))
+) : Unit ! {Solve(Sol), TcFail} =
+  match (goals, picks) of
+    (g :: gs, (_, head) :: ps) =>
+      match head of
+        Some(t) => unify_v(g.arg, t)
+        None => ()
+      settle_heads(gs, ps)
+    _ => ()
+
+-- | Pair each instance a call names with the type it is declared at, when
+-- that type has no variables of its own.
+pub fn selected_heads(
+  chosen : List(String),
+  items : List(Item),
+  names : List((String, VTy))
+) : List((String, Option(VTy))) ! {Fresh} =
+  map(\(n) -> (n, declared_head(n, items, names)), chosen)
+
+fn declared_head(
+  key : String,
+  items : List(Item),
+  names : List((String, VTy))
+) : Option(VTy) ! {Fresh} =
+  match items of
+    [] => None
+    IInstance { name = name, head = head, .. } :: rest =>
+      if name == key && is_nil(tyvars_of(head)) then
+        Some(ty_of(head, names))
+      elif name == key then
+        None
+      else
+        declared_head(key, rest, names)
+    _ :: rest => declared_head(key, rest, names)
 
 -- Match without mutating the inference store. Repeated variables in the
 -- instance head must refer to the same solved type.
@@ -232,7 +320,8 @@ pub fn candidates(
         others
     _ :: rest => candidates(rest, goal)
 
-fn parents(items : List(Item), key : String) : List(String) =
+-- | The superclasses a class declares.
+pub fn parents(items : List(Item), key : String) : List(String) =
   match items of
     [] => []
     IClass { name = cls, supers = supers, .. } :: rest =>
@@ -347,7 +436,21 @@ fn solve_instance(
   goal : Goal,
   seen : List(Goal)
 ) : String ! {Fresh, TcFail} =
-  match select_instance(items, goal, candidates(items, goal)) of
+  instance_evidence(
+      items,
+      assumptions,
+      (goal, seen),
+      select_instance(items, goal, candidates(items, goal)),
+    )
+
+fn instance_evidence(
+  items : List(Item),
+  assumptions : List(Goal),
+  wanted : (Goal, List(Goal)),
+  choices : List((String, List(Goal)))
+) : String ! {Fresh, TcFail} =
+  let (goal, seen) = wanted
+  match choices of
     [(name, context)] =>
       let supers = map(
           \(cls) -> Goal { cls = cls, arg = goal.arg },
@@ -362,6 +465,19 @@ fn solve_instance(
       "Global({name}, [{str_join(", ", args)}])"
     [] => tc_fail(Mismatch(want_instance, goal.cls))
     _ => tc_fail(Mismatch("ambiguous instance", goal.cls))
+
+-- A named instance answers its goal without the search choosing one.
+fn selected_goals(
+  items : List(Item),
+  assumptions : List(Goal),
+  picks : List((Goal, String))
+) : List(String) ! {Fresh, TcFail} =
+  match picks of
+    [] => []
+    (goal, name) :: rest =>
+      let named = filter(\(pair) -> fst(pair) == name, candidates(items, goal))
+      let d = instance_evidence(items, assumptions, (goal, []), named)
+      Cons(d, selected_goals(items, assumptions, rest))
 
 fn solve_goals(
   items : List(Item),
@@ -401,7 +517,14 @@ pub fn prove(
   match uses of
     [] => []
     u :: rest =>
-      let ds = solve_goals(items, assumptions, settled(u.goals), [])
+      let goals = settled(u.goals)
+      let ds =
+        if length(u.chosen) == 0 then
+          solve_goals(items, assumptions, goals, [])
+        elif length(u.chosen) == length(goals) then
+          selected_goals(items, assumptions, zip(goals, u.chosen))
+        else
+          tc_fail(Mismatch("one instance for each constraint", u.name))
       let (target, next) =
         match u.local of
           None => (u.name, locals)

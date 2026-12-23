@@ -3,11 +3,15 @@
 import Control.Fresh (Fresh)
 import Core (..)
 import Data.List (..)
-import Data.Foldable (length, any)
-import Elaborate.Build (comp, bind_result, operands)
-import Elaborate.Types (Term, variables, core_type, instantiation)
-import Infer.Instance (CellInfo)
-import Infer.Environment (EnvEntry, operation_get)
+import Data.Foldable (length, any, elem)
+import Data.Name (bound_name, name_id)
+import Elaborate.Build (comp, bind_result, operands, widen_closure, pure_unit)
+import Elaborate.Types (variables, core_type, recovered, value_rows, used_rows)
+import HIR (Term)
+import Infer.Instance (CellInfo, Alias)
+import Infer.Environment (
+  EnvEntry, operation_get, loop_break_op, loop_continue_op
+)
 import Refusal (Refusal, reject)
 import Solve (..)
 import Syntax.Ast (..)
@@ -24,14 +28,22 @@ fn declaration(
   else
     reject("invalid operation signature")
   let [label] = row.labels else reject("missing effect label")
+  let inputs = map(core_type, args)
+  let answer = core_type(ret)
+  let used = value_rows(Cons(answer, inputs))
+  let rows = filter(
+      \(id) -> elem(id, used),
+      map(\(b) -> name_id(bound_name(b)), scheme.rowvars),
+    )
   Operation {
     local_name = op.name,
     name = concat(prefix, op.name),
     owner = label.name,
-    variables = variables(scheme),
+    variables = append(variables(scheme), rows),
+    rows = rows,
     arity = length(label.args),
-    inputs = map(core_type, args),
-    answer = core_type(ret),
+    inputs = inputs,
+    answer = answer,
     grade = op.grade
   }
 
@@ -42,11 +54,19 @@ pub fn failure_operation() =
     local_name = "fail",
     owner = "Fail",
     variables = [0],
+    rows = [],
     arity = 0,
     inputs = [],
     answer = TParam(0),
     grade = Some("never")
   }
+
+-- | Signatures of the operations `break` and `continue` perform.
+pub fn exit_operations() : List(Operation) =
+  map(\(p) -> { failure_operation() | name = fst(p), local_name = fst(p), owner = snd(p) }, [
+      (loop_break_op, "Break"),
+      (loop_continue_op, "Continue"),
+    ])
 
 -- | Collect operation signatures from effect declarations.
 pub fn operations_of(
@@ -69,6 +89,7 @@ pub fn cell_operations(c : CellInfo) : List(Operation) =
       local_name = c.read,
       owner = c.owner,
       variables = [parameter],
+      rows = [],
       arity = 1,
       inputs = [TUnit],
       answer = t,
@@ -78,6 +99,15 @@ pub fn cell_operations(c : CellInfo) : List(Operation) =
       read,
       { read | name = c.write, local_name = c.write, inputs = [t], answer = TUnit },
     ]
+
+-- | The operation a named handler instance performs in place of the source
+-- operation, so only that instance handles it.
+pub fn alias_operation(ops : List(Operation), a : Alias) : Operation ! {Refusal} =
+  let [op] =
+    filter(\(op) -> matches_op(op, a.source) && op.owner == a.source_owner, ops)
+  else
+    reject("unknown operation {a.source}")
+  { op | name = a.name, local_name = a.name, owner = a.owner }
 
 -- | Operations available to the current module.
 pub fn visible_ops(
@@ -92,14 +122,19 @@ fn visible_op(op : Operation, scope : List(EnvEntry)) : Operation =
       match s.body of
         VThunk(CFun(_, CRet(_, row))) if any(\(l) -> l.name == op.owner, row.labels) =>
           op
-        _ => { op | local_name = op.name }
+        _ =>
+          { op | local_name = if op.name == op.local_name then "" else op.name }
     None => { op | local_name = op.name }
 
--- | Check whether the operation matches the requested name.
+-- | Check whether the operation matches the requested name. An operation
+-- whose bare name another one holds in the module is reached by its
+-- qualified name, and a prelude operation has no other name, so no name
+-- in the module reaches it.
 pub fn matches_op(op : Operation, key : String) =
-  op.name == key || op.local_name == key
+  not(op.local_name == "") && (op.name == key || op.local_name == key)
 
-fn lookup_op(ops : List(Operation), name : String) : Operation ! {Refusal} =
+-- | Find the one operation a name refers to.
+pub fn lookup_op(ops : List(Operation), name : String) : Operation ! {Refusal} =
   let [op] = filter(\(op) -> matches_op(op, name), ops)
   else
     reject("unknown operation {name}")
@@ -125,9 +160,15 @@ pub fn perform_call(
         ),
     )
   let actual = TTuple(append(ts, Cons(ty, map(\(c) -> c.result, inputs))))
-  let r =
-    Request { op = op, types = instantiation(op.variables, declared, actual) }
-  operands(inputs, \(vs) -> comp(ty, Perform(r, vs)))
+  let types = recovered(op.variables, declared, actual)
+  -- An action handed to an operation takes the row its position declares.
+  let wants = map(\(t) -> bind_parameters(op.variables, types, t), op.inputs)
+  let widened = zip_with(widen_closure, wants, inputs)
+  let supplied = TTuple(append(ts, Cons(ty, map(\(c) -> c.result, widened))))
+  if (not(bind_parameters(op.variables, types, declared) == supplied)) then
+    reject("inconsistent operation instantiation")
+  operands(widened) fn(vs)
+    comp(ty, Perform(Request { op = op, types = types }, vs))
 
 type Resumption = Abort | Tail | ResumeWith(String)
 
@@ -142,6 +183,21 @@ fn owns(l : CoreEffect, op : Operation) =
   match l of
     NamedEffect(n, _) => n == op.owner
     _ => false
+
+-- A clause is checked at one instance of each local the operation
+-- declares. A row local takes the row the clause body uses it at, and a
+-- local the body never observes takes the least instance.
+fn local_argument(
+  op : Operation,
+  seen : List((Int, List(CoreEffect))),
+  id : Int
+) : CoreType =
+  if not(elem(id, op.rows)) then
+    TUnit
+  else
+    match filter(\(p) -> fst(p) == id, seen) of
+      (_, row) :: _ => TRow(row)
+      [] => TRow([])
 
 fn plan(
   op : Operation,
@@ -167,12 +223,17 @@ fn plan(
       NamedEffect(_, ts) :: _ => ts
       [] if op.arity == 0 => []
       _ => reject("cannot determine handler parameters for {op.name}")
-  let extra = length(op.variables) - op.arity
-  if extra > 0 && resumes then
-    reject("polymorphic resumption")
-  let r = Request { op = op, types = append(args, replicate(extra, TUnit)) }
   if not(length(ns) == length(op.inputs)) then
     reject("invalid operation clause arity")
+  let (params, locals) = split_at(op.arity, op.variables)
+  if any(\(id) -> not(elem(id, op.rows)), locals) && resumes then
+    reject("polymorphic resumption")
+  let declared = map(\(x) -> bind_parameters(params, args, x), op.inputs)
+  let seen = used_rows(ns, declared, t)
+  let r = Request {
+    op = op,
+    types = append(args, map(\(id) -> local_argument(op, seen, id), locals))
+  }
   ArmPlan { request = r, names = ns, resumption = resumption, term = t }
 
 fn clause_plan(
@@ -189,16 +250,67 @@ fn clause_plan(
     HVal(_, _) => reject("install-time value clause")
     _ => []
 
--- | The return clause of a state handler can produce a pure closure even
--- when resuming it from the other clauses performs effects. Keep the
--- common signature on the lambda through subsequent beta reduction.
+-- | A clause can answer with a closure that performs less than the answer
+-- the clauses share. Keep the shared signature on the lambda through
+-- subsequent beta reduction. A closure that performs more is left as it
+-- stands, for the handler to widen its answer to.
 pub fn widen_answer(want : CoreType, c : Comp) : Comp =
   match (want, c.node) of
     (TThunk(f), Return(Thunk(lam))) =>
       match lam.node of
-        Lam(_, _, _) => comp(want, Return(Thunk({ lam | result = f })))
+        Lam(_, _, _) if joined_answer(want, c.result) == want =>
+          comp(want, Return(Thunk({ lam | result = f })))
         _ => c
     _ => c
+
+-- The answer two clauses share when both return a closure of one shape:
+-- its latent row is the union of theirs.
+fn joined_answer(a : CoreType, b : CoreType) : CoreType =
+  match (a, b) of
+    (TThunk(TFunction(ids, ps, r, x)), TThunk(TFunction(js, qs, q, y))) if ids == js && ps == qs && r == q =>
+      TThunk(TFunction(ids, ps, r, merge_rows(x, y)))
+    _ => a
+
+-- What a handler settles on once its clauses agree.
+type Settled = Settled {
+  answer: CoreType,
+  row: List(CoreEffect),
+  arms: List(ClauseBody)
+}
+
+-- A clause that applies its resumption performs the handler's row and the
+-- latent row of the answer, and both can grow from what the clauses do. The
+-- rows only widen over the labels in scope, so the clauses are rebuilt until
+-- neither moves.
+fn settle_clauses(
+  start : Settled,
+  plans : List(ArmPlan),
+  lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal},
+  rounds : Int
+) : Settled ! {Fresh, Refusal} =
+  let arms =
+    map(\(p) -> build_clause(start.answer, start.row, lower_term, p), plans)
+  let row = foldl(
+      \(ls, arm : ClauseBody) -> merge_rows(ls, effects_of(arm.body)),
+      start.row,
+      arms,
+    )
+  let answer = foldl(
+      \(t, arm : ClauseBody) -> joined_answer(t, arm.body.result),
+      start.answer,
+      arms,
+    )
+  if row == start.row && answer == start.answer then
+    { start | arms = arms }
+  elif rounds == 0 then
+    reject("handler clauses do not settle on an answer")
+  else
+    settle_clauses(
+        Settled { answer = answer, row = row, arms = [] },
+        plans,
+        lower_term,
+        rounds - 1,
+      )
 
 fn build_clause(
   result : CoreType,
@@ -226,29 +338,48 @@ fn build_clause(
       _ => widen_answer(result, term)
   ClauseBody { request = r, params = params, resume = k, body = body }
 
+-- The operation at the arguments of the handled label that owns it.
+fn left_request(labels : List(CoreEffect), op : Operation) : List(Request) =
+  match filter(\(l) -> owns(l, op), labels) of
+    NamedEffect(_, ts) :: _ =>
+      let locals = drop(op.arity, op.variables)
+      [
+          Request {
+            op = op,
+            types = append(ts, map(\(id) -> local_argument(op, [], id), locals))
+          },
+        ]
+    _ => []
+
+-- The labels the clauses name, and the operations of those effects that
+-- no clause handles.
 fn handled_labels(
   ops : List(Operation),
   plans : List(ArmPlan)
-) : List(CoreEffect) ! {Refusal} =
+) : (List(CoreEffect), List(Request)) =
   let labels =
     foldl(\(ls, p) -> merge_rows(ls, [request_label(p.request)]), [], plans)
-  let missing = filter(
-      \(op) -> any(\(l) -> owns(l, op), labels) && not(any(\(p) -> p.request.op.name == op.name, plans)),
-      ops,
-    )
-  if not(is_nil(missing)) then
-    reject("partial effect handler")
-  labels
+  let missing =
+    filter(\(op) -> not(any(\(p) -> p.request.op.name == op.name, plans)), ops)
+  (labels, concat_map(\(op) -> left_request(labels, op), missing))
+
+-- | How a handler treats the effects its clauses name. A forwarding handler
+-- leaves an effect it handles only in part to an outer handler.
+pub type Installed = Exhaustive | Forwarding deriving (Eq)
+
+-- Each round adds a label to the row or to the answer, and a handler sees
+-- few of them.
+let settle_rounds = 8
 
 -- | Wrap the body in its operation clauses and exit handlers.
 pub fn install(
   ops : List(Operation),
   action : Comp,
-  answer : (Bool, CoreType),
+  answer : (Installed, CoreType),
   clauses : (List(HandlerArm), List(Term)),
   lower_term : (List((String, Local)), Term) -> Comp ! {Fresh, Refusal}
 ) : Comp ! {Fresh, Refusal} =
-  let (cell, expected) = answer
+  let (kind, expected) = answer
   let (arms, terms) = clauses
   if not(length(arms) == length(terms)) then
     reject("missing handler terms")
@@ -264,15 +395,12 @@ pub fn install(
       [] => comp(action.result, Return(use_local(x)))
       [(name, t)] => lower_term([(name, x)], t)
       _ => reject("duplicate return clause")
-  let rest = residual(action_row, handled_labels(ops, plans))
-  -- Applying a private state transformer resumes the computation under
-  -- the surrounding handlers, including any enclosing cells.
-  let ty =
-    match expected of
-      TThunk(TFunction(ids, params, answer, latent)) if cell =>
-        TThunk(TFunction(ids, params, answer, merge_rows(latent, rest)))
-      _ => expected
-  let ret = widen_answer(ty, raw_ret)
+  let (named, left) = handled_labels(ops, plans)
+  if not(kind == Forwarding) && not(is_nil(left)) then
+    reject("partial effect handler")
+  let whole =
+    filter(\(l) -> not(any(\(r) -> request_label(r) == l, left)), named)
+  let rest = residual(action_row, whole)
   let cleanup =
     match (concat_map(
           \(p) -> match fst(p) of { HFinally(_) => [snd(p)], _ => [] },
@@ -282,16 +410,44 @@ pub fn install(
       [t] => Some(lower_term([], t))
       _ => reject("duplicate cleanup clause")
   let outside = merge_rows(
-      effects_of(ret),
+      effects_of(raw_ret),
       match cleanup of { None => [], Some(c) => effects_of(c) },
     )
-  let base = merge_rows(rest, outside)
-  let clauses = map(\(p) -> build_clause(ty, base, lower_term, p), plans)
-  let row =
-    foldl(\(ls, arm) -> merge_rows(ls, effects_of(arm.body)), base, clauses)
-  let final_arms =
-    if row == base then
-      clauses
-    else
-      map(\(p) -> build_clause(ty, row, lower_term, p), plans)
-  comp(ty, Handle(action, x, ret, cleanup, final_arms, row))
+  let start = Settled {
+    answer = joined_answer(expected, raw_ret.result),
+    row = merge_rows(rest, outside),
+    arms = []
+  }
+  let done = settle_clauses(start, plans, lower_term, settle_rounds)
+  comp(
+      done.answer,
+      Handle(
+          action,
+          x,
+          widen_answer(done.answer, raw_ret),
+          cleanup,
+          done.arms,
+          left,
+          done.row,
+        ),
+    )
+
+-- | Run the action, ending it with Unit when it performs the operation.
+pub fn catch_exit(op : Operation, action : Comp) : Comp ! {Fresh} =
+  let unit = pure_unit
+  let r = Request { op = op, types = [TUnit] }
+  let row = residual(effects_of(action), [request_label(r)])
+  let k = local("resume", TThunk(TFunction([], [TUnit], TUnit, row)))
+  let clause = ClauseBody { request = r, params = [], resume = k, body = unit }
+  comp(
+      TUnit,
+      Handle(
+          action,
+          local("returned", action.result),
+          unit,
+          None,
+          [clause],
+          [],
+          row,
+        ),
+    )

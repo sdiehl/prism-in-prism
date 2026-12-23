@@ -35,7 +35,9 @@
 -- Bool
 -- ```
 
-import Control.Solve (Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union)
+import Control.Solve (
+  Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union
+)
 import Control.Fresh (Fresh)
 import Data.String (str_join)
 import Data.Char (is_lower)
@@ -79,6 +81,15 @@ pub type VTy
   | VVar(Name(TyVarSpace))
   | VMeta(Int)
   deriving (Eq, Show, Traverse)
+
+-- | The signed 64-bit integer type.
+pub let long_vty : VTy = VCon("I64", [])
+
+-- | The unsigned 64-bit integer type.
+pub let word_vty : VTy = VCon("U64", [])
+
+-- | The Unicode scalar type.
+pub let char_vty : VTy = VCon("Char", [])
 
 -- | A computation type: a value returned against an effect row, or a
 -- function from value types into a further computation.
@@ -270,7 +281,6 @@ fn zonk_labels(ls : List(Label)) : List(Label) ! {Solve(Sol)} =
 
 -- | A rigid substitution: finite maps from rigid type and row identities to
 -- the types and rows they stand for.
--- lint: allow(L0203)
 pub type Subst = Subst {
   tys: Map(Name(TyVarSpace), VTy),
   rows: Map(Name(RowVarSpace), Row)
@@ -765,7 +775,8 @@ fn handled_name(handled : List(String), name : String) : Bool =
 -- Top-level declaration inference uses this before `generalize` to default
 -- unwritten residual rows. Local generalization may instead quantify a row
 -- class explicitly. The kind-separated collectors keep that operation safe.
-pub fn close_rows_v(ty : VTy) : VTy ! {Solve(Sol)} = close_tails_v(zonk_v(ty))
+pub fn close_rows_v(ty : VTy) : VTy ! {Solve(Sol)} =
+  close_tails_except_v([], zonk_v(ty))
 
 -- | Zonk `ty` and close every surviving row metavariable except the listed
 -- classes. The keep set is normalized to current solver roots, so callers may
@@ -776,35 +787,6 @@ pub fn close_rows_v(ty : VTy) : VTy ! {Solve(Sol)} = close_tails_v(zonk_v(ty))
 -- `close_rows_v`, so unwritten top-level tails keep their existing default.
 pub fn close_rows_v_except(keep : List(Int), ty : VTy) : VTy ! {Solve(Sol)} =
   close_tails_except_v(root_ids(keep), zonk_v(ty))
-
--- | Zonk a row and read a surviving metavariable tail as closed, so an
--- inferred row can be read off as the definite set of effects performed.
-pub fn close_rows_row(r : Row) : Row ! {Solve(Sol)} = close_tails_row(zonk_row(r))
-
-fn close_tails_v(ty : VTy) : VTy =
-  match ty of
-    VApp(h, args) => VApp(close_tails_v(h), map(close_tails_v, args))
-    VCon(name, args) => VCon(name, map(close_tails_v, args))
-    VUsage(body, facts) => VUsage(close_tails_v(body), facts)
-    VForall(b, body) => VForall(b, close_tails_v(body))
-    VTuple(items) => VTuple(map(close_tails_v, items))
-    VRow(r) => VRow(close_tails_row(r))
-    VThunk(c) => VThunk(close_tails_c(c))
-    other => other
-
-fn close_tails_c(c : CTy) : CTy =
-  match c of
-    CRet(v, r) => CRet(close_tails_v(v), close_tails_row(r))
-    CFun(params, body) => CFun(map(close_tails_v, params), close_tails_c(body))
-
-fn close_tails_row(r : Row) : Row =
-  let labels = map(close_tails_label, r.labels)
-  match r.tail of
-    TailMeta(_a) => Row { labels = labels, tail = TailClosed }
-    _ => Row { labels = labels, tail = r.tail }
-
-fn close_tails_label(l : Label) : Label =
-  Label { name = l.name, args = map(close_tails_v, l.args) }
 
 fn close_tails_except_v(keep : List(Int), ty : VTy) : VTy =
   match ty of
@@ -881,11 +863,6 @@ pub fn generalize_with(
       let rows =
         filter(\(m) -> not(elem_int(held_row_roots, m)), seen_ids(free.rows))
       gen_rows(rows, [], tys, z)
-
--- | Generalize one closed declaration without assigning its binders to
--- sibling declarations. Only roots still unsolved after zonking are touched.
-pub fn generalize_member(ty : VTy) : Scheme ! {Solve(Sol), Fresh} =
-  fst(generalize_with_nodes(ty, []))
 
 -- | Quantify only roots visible in the signature. Reify uses while those
 -- same rigid variables are installed, before restoring the recursive group.

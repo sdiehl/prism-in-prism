@@ -1,4 +1,3 @@
--- lint: allow-file(L0203)
 -- Inference covers bodies. Imports and declaration headers have separate
 -- diagnostics so that a module with no functions cannot hide a failure.
 import Data.List (..)
@@ -23,8 +22,21 @@ pub type ReportMode
   | CheckCoverage
   | ShowSchemes
   | EmitCore
+  | EmitTrace
+  | EmitOptimized
+  | EmitNative
+  | EmitGeneral
   | CoreCoverage
   deriving (Eq)
+
+-- | Whether a run links the program and elaborates it to Core.
+pub fn elaborates(mode : ReportMode) : Bool =
+  not(
+      mode == ParseOnly
+        || mode == ShowTypes
+        || mode == CheckCoverage
+        || mode == ShowSchemes,
+    )
 
 -- | Coverage and module errors for a single source file.
 pub type Audit = Audit {

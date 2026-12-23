@@ -7,7 +7,10 @@ import Data.List (..)
 import Data.Name (Binder, bound_name)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (want_t1_binding, want_t1_operation, want_unapplied_operation, InstanceInfo, EnvEntry, lookup_scheme, operation_get, frame_get, string_member, type_scope)
+import Infer.Environment (
+  want_t1_binding, want_t1_operation, want_unapplied_operation, InstanceInfo,
+  EnvEntry, lookup_scheme, operation_get, frame_get, string_member, type_scope
+)
 import Infer.Annotation (nominal_name)
 import Infer.Eligibility (qual_value, field_writes)
 
@@ -16,7 +19,6 @@ import Infer.Eligibility (qual_value, field_writes)
 -- An open row prevents partial discharge of any label.
 type OpSet = OKnown(List(String)) | OAll
 
--- lint: allow(L0203)
 type OpUses = OpUses { known: List((String, OpSet)), open_row: Bool }
 
 let uses_none : OpUses = OpUses { known = [], open_row = false }
@@ -28,11 +30,6 @@ fn uses_op(effect_name : String, op : String) : OpUses =
 
 fn uses_all(effect_name : String) : OpUses =
   OpUses { known = [(effect_name, OAll)], open_row = false }
-
-fn op_name_in(name : String, names : List(String)) : Bool =
-  match names of
-    [] => false
-    n :: rest => n == name || op_name_in(name, rest)
 
 fn opset_get(
   effect_name : String,
@@ -57,7 +54,7 @@ fn op_names_union(xs : List(String), ys : List(String)) : List(String) =
   match ys of
     [] => xs
     y :: rest =>
-      if op_name_in(y, xs) then
+      if string_member(y, xs) then
         op_names_union(xs, rest)
       else
         op_names_union(append(xs, [y]), rest)
@@ -102,7 +99,7 @@ fn known_minus(
   match known of
     [] => []
     (name, ops) :: rest =>
-      if op_name_in(name, discharged) then
+      if string_member(name, discharged) then
         known_minus(rest, discharged)
       else
         Cons((name, ops), known_minus(rest, discharged))
@@ -165,8 +162,10 @@ pub fn body_op_uses(
     EPipe(value, callee) => call_op_uses(callee, [value], env)
     EMatch(scrutinee, arms) =>
       uses_merge(body_op_uses(scrutinee, env), arms_op_uses(arms, env))
-    ETuple(items) | EList(items) => exprs_op_uses(items, env)
-    ERecord(_name, fields) => fields_op_uses(fields, env)
+    ETuple(items) | EList(items) | EUnboxedTuple(items) =>
+      exprs_op_uses(items, env)
+    ERecord(_, fields) | EUnboxedRecord(fields) => fields_op_uses(fields, env)
+    EUnboxedField(value, _) => body_op_uses(value, env)
     ERecordUpdate(base, _, fields) =>
       uses_merge(body_op_uses(base, env), fields_op_uses(fields, env))
     EPathUpdate(base, updates) =>
@@ -329,7 +328,7 @@ fn covered_discharged(
 fn ops_subset(used : List(String), covered : List(String)) : Bool =
   match used of
     [] => true
-    op :: rest => op_name_in(op, covered) && ops_subset(rest, covered)
+    op :: rest => string_member(op, covered) && ops_subset(rest, covered)
 
 -- | Check whether the handler passes an effect outward.
 pub fn forwards_effect(
@@ -360,13 +359,14 @@ fn arm_op(arm : HandlerArm) : Option(String) =
     HNever(op, _params, _body) => Some(op)
     HFinally(_body) => None
 
-fn arm_ops(arms : List(HandlerArm)) : List(String) =
+-- | The operations a handler's clauses answer, in clause order.
+pub fn handler_ops(arms : List(HandlerArm)) : List(String) =
   match arms of
     [] => []
     arm :: rest =>
       match arm_op(arm) of
-        Some(op) => Cons(op, arm_ops(rest))
-        None => arm_ops(rest)
+        Some(op) => Cons(op, handler_ops(rest))
+        None => handler_ops(rest)
 
 -- | Build the environment shared by a handler’s clauses.
 pub fn handler_frame(
@@ -400,7 +400,7 @@ pub fn named_instance_info(
   arms : List(HandlerArm),
   env : List(EnvEntry)
 ) : InstanceInfo ! {Solve(Sol), TcFail, Fresh} =
-  let op_names = arm_ops(arms)
+  let op_names = handler_ops(arms)
   match op_names of
     [] =>
       tc_fail(Mismatch(want_t1_operation, "named handler without operations"))

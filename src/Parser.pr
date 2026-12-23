@@ -4,9 +4,9 @@ import Syntax.Parse (parse_program_tokens)
 import Syntax.Source (..)
 import Syntax.Codec (..)
 import Syntax.Ast (Item)
+import Desugar (expand_items)
 
--- | Parse a source file into top-level items.
-pub fn parse_source_items(text : String) : Result(List(Item), String) =
+fn parse_written(text : String) : Result(List(Item), String) =
   match tokenize(text) of
     Err(message) => Err(message)
     Ok(tokens) =>
@@ -14,9 +14,15 @@ pub fn parse_source_items(text : String) : Result(List(Item), String) =
         Err(e) => Err("{e.code} at bytes {e.span.lo}..{e.span.hi}")
         Ok(items) => Ok(items)
 
+-- | Parse a source file into the top-level items the checker reads.
+pub fn parse_source_items(text : String) : Result(List(Item), String) =
+  match parse_written(text) of
+    Err(message) => Err(message)
+    Ok(items) => Ok(expand_items(items))
+
 -- | Encode a parsed source file as a surface document.
 pub fn surface(text : String) : Result(String, String) =
-  match parse_source_items(text) of
+  match parse_written(text) of
     Err(message) => Err(message)
     Ok(items) =>
       let source = SourceFile { text = text, digest = blake3(text) }

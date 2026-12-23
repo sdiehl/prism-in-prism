@@ -1,0 +1,249 @@
+-- | A step holds either the result or a suspended operation. The resume
+-- queue is persistent. Only the obligation to clean up a discarded
+-- continuation needs a mutable flag.
+import Lower.Drive (deliver, push, driver_entry, drive)
+import Lower.Terms (
+  node, term, ref, number, flag, unit, ret, tuple, bound, invoke, closure, call,
+  cond, binary, unpack, entry, select, alternative
+)
+import Json (Json, JStr, JInt, JArr)
+
+let sequence_name = "$lower.sequence"
+
+let resume_name = "$lower.resume"
+
+let append_name = "$lower.append"
+
+-- prism_taq_uncons returns either an empty queue view or a head and tail.
+let more_name = "$lower.queue_cons"
+
+let queue_fields = 2
+
+-- | Nonempty view of the runtime continuation queue.
+pub let queue_layout = (more_name, JArr([JInt(1), JInt(queue_fields)]))
+
+let cleanup_name = "$lower.ensure"
+
+let guard_name = "$lower.guard"
+
+let slots = ["ok", "value", "op", "args", "skip", "resume", "abort"]
+
+-- | A completed step carries its answer in the second slot.
+pub fn done(v : Json) =
+  deliver(tuple([flag(true), v, unit, unit, unit, unit, unit]))
+
+fn pending(op, args, skip, resume, abort) =
+  deliver(tuple([flag(false), unit, op, args, skip, resume, abort]))
+
+-- | Suspend with an identity resumption and no cleanup debt.
+pub fn perform(id : Int, vs : List(Json), cleanup : Bool) =
+  pending(
+      number(id),
+      tuple(unit :: vs),
+      number(0),
+      unit,
+      if cleanup then closure([], done(unit)) else unit,
+    )
+
+-- | Sequence computations without forcing through a suspension.
+pub fn chain(a : Json, x : String, b : Json) =
+  push(a, closure(["step"], call(sequence_name, [
+      ref("step"),
+      closure([x], b),
+    ])))
+
+-- | Attach a finalizer outside the handler boundary.
+pub fn ensure(a : Json, finalizer : Json) =
+  push(a, closure(["step"], call(cleanup_name, [ref("step"), finalizer])))
+
+fn queue_op(name, args) = term("StrBuiltin", [JStr(name), JArr(args)])
+
+fn resume_with(answer) = call(resume_name, [answer, ref("resume")])
+
+fn resumed() = resume_with(ref("answer"))
+
+-- Handler boundaries wrap the captured segment as a single arrow. Only
+-- adjacent binds are joined, so frames cannot move across a prompt.
+fn wrap(skip, k, abort) =
+  bound(
+      queue_op("TaqSnoc", [unit, closure(["answer"], k)]),
+      "wrapped",
+      pending(ref("op"), ref("args"), skip, ref("wrapped"), abort),
+    )
+
+fn propagate(k, abort) = wrap(ref("skip"), k, abort)
+
+fn extend(op, next) =
+  bound(
+      queue_op(op, [ref("resume"), next]),
+      "combined",
+      pending(
+          ref("op"),
+          ref("args"),
+          ref("skip"),
+          ref("combined"),
+          ref("abort"),
+        ),
+    )
+
+fn sequence_body() =
+  let k = ref("next")
+  unpack(
+      ref("step"),
+      slots,
+      cond(ref("ok"), invoke(k, [ref("value")]), extend("TaqSnoc", k)),
+    )
+
+-- Consume one arrow. If it suspends, splice the untouched suffix onto
+-- its new queue in constant time instead of replaying every pending bind.
+fn resume_body() =
+  let more =
+    term("Ctor", [JStr(more_name), JArr([JStr("arrow"), JStr("rest")])])
+  let action = push(invoke(ref("arrow"), [ref("answer")]), closure(["step"], call(append_name, [
+      ref("step"),
+      ref("rest"),
+    ])))
+  bound(queue_op("TaqUncons", [ref("queue")]), "view", select(ref("view"), [
+      alternative(more, action),
+      alternative(JStr("Wild"), done(ref("answer"))),
+    ]))
+
+fn append_body() =
+  let rest = ref("remaining")
+  unpack(
+      ref("step"),
+      slots,
+      cond(
+          ref("ok"),
+          call(resume_name, [ref("value"), rest]),
+          extend("TaqConcat", rest),
+        ),
+    )
+
+fn guarded(a, armed, fin) =
+  push(a, closure(["step"], call(guard_name, [ref("step"), armed, fin])))
+
+fn cleanup_body(guard : Bool) =
+  let fin = ref("finish")
+  let normal = chain(invoke(fin, []), "ignored", done(ref("value")))
+  let abandoned = closure([], ensure(invoke(ref("abort"), []), fin))
+  let later =
+    if guard then
+      guarded(resumed(), ref("armed"), fin)
+    else
+      ensure(resumed(), fin)
+  let run = unpack(
+      ref("step"),
+      slots,
+      cond(ref("ok"), normal, propagate(later, abandoned)),
+    )
+  -- Once resumed, this clause can never owe abandonment again. Test at
+  -- every suspension, including after a forwarded request comes back.
+  -- User finalizers are unconditional and never take this shortcut.
+  if guard then
+    bound(
+        node("RefGet", ref("armed")),
+        "owed",
+        cond(ref("owed"), run, deliver(ref("step"))),
+      )
+  else
+    run
+
+-- | Shared sequencing and unwinding code for the whole module.
+pub fn helpers(cleanup : Bool) =
+  let base = [
+      driver_entry(),
+      entry(resume_name, ["answer", "queue"], resume_body()),
+      entry(append_name, ["step", "remaining"], append_body()),
+      entry(sequence_name, ["step", "next"], sequence_body()),
+      entry(cleanup_name, ["step", "finish"], cleanup_body(false)),
+    ]
+  if cleanup then
+    entry(guard_name, ["step", "armed", "finish"], cleanup_body(true)) :: base
+  else
+    base
+
+-- | A handler receives itself as an argument so a resumed continuation
+-- reinstalls this exact handler, without a self-referential heap cell.
+pub fn install(action : Json, complete : Json, dispatch : Json) =
+  let driver = closure(
+      ["driver", "packet"],
+      unpack(ref("packet"), slots, cond(ref("ok"), complete, dispatch)),
+    )
+  push(action, closure(["initial"], bound(ret(driver), "loop", invoke(ref("loop"), [
+      ref("loop"),
+      ref("initial"),
+    ]))))
+
+-- | Invoke the original continuation and reinstall the exact same handler.
+pub fn resume_now(answer : Json) =
+  push(resume_with(answer), closure(["later"], invoke(ref("driver"), [
+      ref("driver"),
+      ref("later"),
+    ])))
+
+fn deep() = resume_now(ref("answer"))
+
+-- | Reinstall this handler on resumption of a forwarded request.
+pub fn forward(skip : Json) = wrap(skip, deep(), ref("abort"))
+
+-- | Test the resolved operation identity.
+pub fn matching(id : Int, yes : Json, no : Json) =
+  bound(
+      binary("Eq", ref("op"), number(id)),
+      "matches",
+      cond(ref("matches"), yes, no),
+    )
+
+-- | State clauses hand a transformer to the caller. Its intermediate
+-- return does not abandon the pending segment. A closed program without
+-- finalizers has no cleanup to perform on any abandonment.
+pub fn caught(params : List(String), k : String, body : Json, guard_abort : Bool) =
+  let enter =
+    if not(guard_abort) then
+      bound(ret(closure(["answer"], deep())), k, body)
+    else
+      let resume = closure(
+          ["answer"],
+          bound(term("RefSet", [ref("armed"), flag(false)]), "ignored", deep()),
+        )
+      let abandon = closure(
+          [],
+          bound(
+              node("RefGet", ref("armed")),
+              "owed",
+              cond(ref("owed"), invoke(ref("abort"), []), done(unit)),
+            ),
+        )
+      bound(
+          node("RefNew", flag(true)),
+          "armed",
+          bound(ret(resume), k, guarded(body, ref("armed"), abandon)),
+        )
+  accept(params, enter)
+
+-- | Apply masks before entering either kind of operation clause.
+pub fn accept(params : List(String), enter : Json) =
+  let pass =
+    bound(binary("Sub", ref("skip"), number(1)), "less", forward(ref("less")))
+  bound(
+      binary("Eq", ref("skip"), number(0)),
+      "here",
+      cond(ref("here"), unpack(ref("args"), "pad" :: params, enter), pass),
+    )
+
+-- | Reject an operation that escapes the entry point.
+pub fn finish(action : Json) =
+  bound(
+      drive(action),
+      "packet",
+      unpack(
+          ref("packet"),
+          slots,
+          cond(
+              ref("ok"),
+              ret(ref("value")),
+              node("Error", node("Str", JStr("unhandled operation"))),
+            ),
+        ),
+    )

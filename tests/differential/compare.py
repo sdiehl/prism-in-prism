@@ -179,6 +179,11 @@ reject_project("import Data.List (map)\nclass Visit(f)\n"
                "    let n = prim_args_count()\n    map(g, xs)", "visitList.visit: Solve.RowMismatch")
 reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mismatch")
 reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
+# A local binding takes two types only as a value that mentions no enclosing local.
+reject_project("fn held(base : Int) : Int =\n  let pick = \\(x) -> if base > 0 then x else x\n"
+               "  if pick(true) then pick(1) else 0", "Solve.Mismatch")
+reject_project("fn same(x) = x\nfn made() : Int =\n  let e = same([])\n  let a = 1 :: e\n"
+               "  let b = true :: e\n  0", "Solve.Mismatch")
 
 check_coverage(run, reference)
 check_frontend()

@@ -1,0 +1,28 @@
+-- | Invoke the frontend from the same stage. The caller pins the worker path.
+import Proc (command, collect, run_proc, Capture, max_capture, check, text)
+
+fn request(path, mode, source, lib) =
+  let base = command(path, [mode, "--lib", lib, source])
+  let outcome = collect({ base | stdout_policy = Capture(max_capture) })
+  match check(outcome) of
+    Ok(data) =>
+      match text(data) of
+        Some(s) => Ok(s)
+        None => Err("invalid frontend response")
+    Err(status) =>
+      match text(outcome.err) of
+        Some(msg) => Err("frontend {show(status)} {msg}")
+        None => Err("frontend {show(status)}")
+
+-- | Obtain the linked Core and lowered tree before emitting machine code.
+pub fn load(general : Bool, source, lib) =
+  let path = getenv("PRISM_FRONTEND")
+  let mode =
+    if general then
+      "native-general"
+    else
+      "native"
+  if path == "" then
+    Err("set PRISM_FRONTEND to the frontend executable")
+  else
+    run_proc(\() -> request(path, mode, source, lib))

@@ -1,0 +1,105 @@
+-- | Give binders independent identities before computing last uses.
+import Lowered (..)
+import Control.Fresh (Fresh, gensym, run_fresh)
+import Refusal (Refusal, reject)
+import Data.List (map, zip, append, concat_map)
+
+fn resolve(env, x) =
+  match assoc_get(env, x) of
+    Some(name) => name
+    None => reject("unbound post-effect local {x}")
+
+fn rename(env, a : Atom) : Atom ! {Refusal} =
+  match a of
+    NamedLocal(x) => NamedLocal(resolve(env, x))
+    Product(tag, xs) => Product(tag, map(\(v) -> rename(env, v), xs))
+    Closure(id, xs) => Closure(id, map(\(v) -> resolve(env, v), xs))
+    _ => a
+
+fn field(slot) =
+  match slot of
+    Some(x) => [x]
+    None => []
+
+-- | Names introduced by an arm, in slot order.
+pub fn bindings(pat) =
+  match pat of
+    DefaultArm => []
+    VariableArm(x) => [x]
+    Nullable(_, slot) => field(slot)
+    Fields(_, slots) => concat_map(field, slots)
+
+fn slot_name(env, slot) =
+  match slot of
+    None => None
+    Some(x) => Some(resolve(env, x))
+
+fn pattern_name(env, pat) =
+  match pat of
+    DefaultArm => DefaultArm
+    VariableArm(x) => VariableArm(resolve(env, x))
+    Nullable(present, slot) => Nullable(present, slot_name(env, slot))
+    Fields(tag, slots) => Fields(tag, map(\(s) -> slot_name(env, s), slots))
+
+fn extend(env, xs) =
+  let names = map(\(_) -> gensym("v"), xs)
+  (append(zip(xs, names), env), names)
+
+fn arm_names(env, arm) =
+  let (pat, body) = arm
+  let (inner, _) = extend(env, bindings(pat))
+  (pattern_name(inner, pat), scope(inner, body))
+
+fn scope(env : List((String, String)), b : Action) : Action ! {Fresh, Refusal} =
+  let args = \(xs) -> map(\(a) -> rename(env, a), xs)
+  match b of
+    Yield(a) => Yield(rename(env, a))
+    Initialize(a, v) => Initialize(rename(env, a), rename(env, v))
+    Direct(f, xs) => Direct(f, args(xs))
+    Primitive(op, xs) =>
+      if op == "Dup" || op == "Drop" then
+        reject("unexpected ownership operation")
+      Primitive(op, args(xs))
+    BuiltinCall(op, xs) => BuiltinCall(op, args(xs))
+    BinaryOp(op, a, z) => BinaryOp(op, rename(env, a), rename(env, z))
+    Bind(Yield(NamedLocal(y)), x, rest) =>
+      scope((x, resolve(env, y)) :: env, rest)
+    Bind(first, x, rest) =>
+      let name = gensym("v")
+      Bind(scope(env, first), name, scope((x, name) :: env, rest))
+    Apply(f, xs) => Apply(scope(env, f), args(xs))
+    Choose(a, y, n) => Choose(rename(env, a), scope(env, y), scope(env, n))
+    Inspect(a, arms) =>
+      let value = rename(env, a)
+      let cases = map(\(arm) -> arm_names(env, arm), arms)
+      match value of
+        NamedLocal(_) => Inspect(value, cases)
+        _ =>
+          let name = gensym("v")
+          Bind(Yield(value), name, Inspect(NamedLocal(name), cases))
+    _ => reject("unexpected reuse operation")
+
+fn entry_names(f : Entry) =
+  let (env, params) = extend([], f.params)
+  Entry { name = f.name, params = params, body = scope(env, f.body) }
+
+fn lifted_names(f : Lifted) =
+  let (outer, names) = extend([], f.captures)
+  let (env, params) = extend(outer, f.params)
+  Lifted {
+    id = f.id,
+    captures = names,
+    params = params,
+    body = scope(env, f.body)
+  }
+
+-- | The closure calling convention uses positions, independent of local spelling.
+pub fn unique(p : Program) =
+  run_fresh() fn
+    Program {
+      layout = p.layout,
+      entries = map(entry_names, p.entries),
+      lambdas = map(lifted_names, p.lambdas),
+      strings = p.strings,
+      applications = p.applications
+    }

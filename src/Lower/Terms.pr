@@ -1,0 +1,70 @@
+-- | Constructors for the post-effect word ABI consumed by LoweredWire.
+import Json (Json, JStr, JInt, JBool, JObj, JArr)
+import Data.List (map)
+
+-- | Wrap one payload in a tagged object.
+pub fn node(kind : String, payload : Json) = JObj([(kind, payload)])
+
+-- | Write a node whose payload is a positional vector.
+pub fn term(kind : String, fields : List(Json)) = node(kind, JArr(fields))
+
+-- | Read an already evaluated local.
+pub fn ref(x : String) = node("Var", JStr(x))
+
+-- | The backend tags this integer at the ABI boundary.
+pub fn number(n : Int) = node("Int", JInt(n))
+
+-- | Boolean operand.
+pub fn flag(b : Bool) = node("Bool", JBool(b))
+
+-- | Unit has no payload.
+pub let unit : Json = JStr("Unit")
+
+-- | Return an operand without evaluating it again.
+pub fn ret(v : Json) = node("Return", v)
+
+-- | Pack a positional product.
+pub fn tuple(xs : List(Json)) = term("Tuple", xs)
+
+-- | Evaluate the first computation once before its continuation.
+pub fn bound(a : Json, x : String, b : Json) =
+  -- Flatten strict sequences so the wire depth tracks expression nesting.
+  match b of
+    JObj([(kind, JArr(rest))]) if kind == "Binds" =>
+      term(kind, a :: JStr(x) :: rest)
+    _ => term("Binds", [a, JStr(x), b])
+
+-- | Apply a closure at its exact arity.
+pub fn invoke(f : Json, xs : List(Json)) = term("App", [node("Force", f), JArr(xs)])
+
+-- | Closure conversion will collect free names from the body.
+pub fn closure(xs : List(String), b : Json) =
+  node("Thunk", term("Lam", [JArr(map(JStr, xs)), b]))
+
+-- | Call a top-level entry.
+pub fn call(f : String, xs : List(Json)) = term("Call", [JStr(f), JArr(xs)])
+
+-- | Evaluate exactly one branch.
+pub fn cond(v : Json, a : Json, b : Json) = term("If", [v, a, b])
+
+-- | Select a primitive binary operation.
+pub fn binary(op : String, x : Json, y : Json) = term("Prim", [JStr(op), x, y])
+
+-- | Dispatch in source arm order.
+pub fn select(v : Json, arms : List(Json)) = term("Case", [v, JArr(arms)])
+
+-- | Pair an ABI pattern with its branch.
+pub fn alternative(p : Json, b : Json) = JArr([p, b])
+
+-- | Destructure a product known to have this layout.
+pub fn unpack(v : Json, xs : List(String), b : Json) =
+  select(v, [alternative(term("Tuple", map(JStr, xs)), b)])
+
+-- | One closed function with explicit word parameters.
+pub fn entry(name : String, params : List(String), body : Json) =
+  JObj([
+      ("name", JStr(name)),
+      ("params", JArr(map(JStr, params))),
+      ("body", body),
+      ("dict_arity", JInt(0)),
+    ])

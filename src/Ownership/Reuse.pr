@@ -1,0 +1,81 @@
+-- | Spend one dropped product on one allocation along a straight-line path.
+import Lowered (..)
+import Data.List (map)
+import Data.Foldable (length)
+
+fn straight_line(b : Action) : Bool =
+  match b of
+    Primitive(op, _) => op == "Drop" || op == "Dup"
+    BinaryOp(_, _, _) => true
+    Yield(_) | Direct(_, _) => true
+    Bind(first, _, rest) => straight_line(first) && straight_line(rest)
+    _ => false
+
+fn extract(
+  tmp : String,
+  capacity : Int,
+  xs : List(Atom)
+) : Option((Atom, List(Atom))) =
+  match xs of
+    [] => None
+    Product(tag, fields) :: rest if length(fields) == capacity =>
+      Some((Product(tag, fields), NamedLocal(tmp) :: rest))
+    x :: rest =>
+      match extract(tmp, capacity, rest) of
+        None => None
+        Some((product, args)) => Some((product, x :: args))
+
+fn spend(token : String, capacity : Int, b : Action) : Option(Action) =
+  match b of
+    Direct(name, xs) =>
+      let tmp = concat("built", token)
+      match extract(tmp, capacity, xs) of
+        None => None
+        Some((product, args)) =>
+          Some(Bind(Rebuild(token, product), tmp, Direct(name, args)))
+    Yield(Product(tag, xs)) if length(xs) == capacity =>
+      Some(Rebuild(token, Product(tag, xs)))
+    Bind(first, x, rest) if straight_line(first) =>
+      match spend(token, capacity, first) of
+        Some(head) => Some(Bind(head, x, rest))
+        None =>
+          match spend(token, capacity, rest) of
+            Some(tail) => Some(Bind(first, x, tail))
+            None => None
+    _ => None
+
+-- | Prefer ownership if a matching allocation can use the input cell.
+pub fn rebuilds(pat, body) =
+  match pat of
+    Fields(_, slots) =>
+      match spend("", length(slots), body) of
+        Some(_) => true
+        None => false
+    _ => false
+
+fn recycle(parent : String, capacity : Int, b : Action) : Action =
+  match b of
+    Bind(Primitive(op, [NamedLocal(x)]), _, rest) if op == "Drop" && parent == x =>
+      let token = concat("shell", x)
+      match spend(token, capacity, rest) of
+        Some(body) => Recycle(token, NamedLocal(x), body)
+        None => b
+    Bind(first, x, rest) if straight_line(first) =>
+      Bind(first, x, recycle(parent, capacity, rest))
+    _ => b
+
+fn reuse_arm(a, arm) =
+  let (pat, body) = arm
+  let b = reuse(body)
+  match (a, pat) of
+    (NamedLocal(x), Fields(_, slots)) => (pat, recycle(x, length(slots), b))
+    _ => (pat, b)
+
+-- | The runtime tests uniqueness and falls back to a fresh cell for shared inputs.
+pub fn reuse(b : Action) : Action =
+  match b of
+    Inspect(a, arms) => Inspect(a, map(\(arm) -> reuse_arm(a, arm), arms))
+    Bind(first, x, rest) => Bind(reuse(first), x, reuse(rest))
+    Apply(f, xs) => Apply(reuse(f), xs)
+    Choose(a, y, n) => Choose(a, reuse(y), reuse(n))
+    _ => b

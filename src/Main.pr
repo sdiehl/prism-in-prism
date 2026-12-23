@@ -3,14 +3,20 @@ import Data.Result (map_err)
 import Parser (surface, parse_source_items)
 import Resolve (read_sources)
 import Infer (infer_sources)
-import Coverage (Report, ReportMode, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes, EmitCore, CoreCoverage)
+import Coverage (
+  Report, ReportMode, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes,
+  EmitCore, CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitGeneral
+)
 import Primitives (primitive_signatures, primitive_names)
-import Data.List (map)
-import Data.Foldable (length)
+import Data.List (map, filter)
+import Data.Foldable (length, any)
 
 fn report_failure(message : String) =
   eprintln(message)
   exit(1)
+
+-- Types the language provides without a declaration in any library file.
+let wired_types : String = "\ntype OrNull(a) = Null | This(a)\n"
 
 fn infer_source(file : String, lib : String, text : String, mode : ReportMode) =
   attempt(\() -> check_source(file, lib, text, mode))
@@ -28,7 +34,7 @@ fn check_source(
   let base = or_reject(
       map_err(
           \(msg) -> "{prelude}: {msg}",
-          parse_source_items(read_file(prelude)),
+          parse_source_items("{read_file(prelude)}{wired_types}"),
         ),
     )
   let deps = or_reject(read_sources(file, lib, items, base))
@@ -65,27 +71,26 @@ fn print_primitives() =
     map(\(p) -> println("value\t{fst(p)}\t{snd(p)}"), primitive_signatures())
   ()
 
-fn is_report(command : String) =
-  command == "parse"
-    || command == "infer"
-    || command == "coverage"
-    || command == "schemes"
-    || command == "core"
-    || command == "core-coverage"
+let reports : List((String, ReportMode)) =
+  [
+      ("parse", ParseOnly),
+      ("infer", ShowTypes),
+      ("coverage", CheckCoverage),
+      ("schemes", ShowSchemes),
+      ("core", EmitCore),
+      ("core-coverage", CoreCoverage),
+      ("trace", EmitTrace),
+      ("optimized", EmitOptimized),
+      ("native", EmitNative),
+      ("native-general", EmitGeneral),
+    ]
+
+fn is_report(command : String) = any(\(p) -> fst(p) == command, reports)
 
 fn report_mode(command : String) =
-  if command == "parse" then
-    ParseOnly
-  elif command == "coverage" then
-    CheckCoverage
-  elif command == "core-coverage" then
-    CoreCoverage
-  elif command == "core" then
-    EmitCore
-  elif command == "schemes" then
-    ShowSchemes
-  else
-    ShowTypes
+  match filter(\(p) -> fst(p) == command, reports) of
+    p :: _ => snd(p)
+    [] => ShowTypes
 
 fn main() =
   match args() of
@@ -97,5 +102,5 @@ fn main() =
       process_file(path, Some(lib), report_mode(command))
     _ =>
       report_failure(
-          "usage: prism-in-prism [parse|infer|coverage|schemes|core|core-coverage [--lib DIR]] FILE.pr",
+          "usage: prism-in-prism [parse|infer|coverage|schemes|core|core-coverage|trace|optimized|native|native-general [--lib DIR]] FILE.pr",
         )

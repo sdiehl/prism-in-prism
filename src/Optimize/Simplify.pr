@@ -1,0 +1,74 @@
+-- | Local contractions over already evaluated operands.
+import Core (..)
+import Data.List (..)
+import Elaborate.Types (max_immediate)
+
+-- | A typed expression with the same answer as its last computation.
+pub fn bind_value(x : Local, v : Value, body : Comp) =
+  let rhs = Comp { result = x.ty, node = Return(v) }
+  Comp { result = body.result, node = Bind(rhs, x, body) }
+
+-- | Beta reduction binds each actual once. A later pass can propagate
+-- constants without copying a closure into every use of a parameter.
+pub fn apply_values(xs : List(Local), vs : List(Value), body : Comp) =
+  foldr(\(p, k) -> bind_value(fst(p), snd(p), k), body, zip(xs, vs))
+
+fn small(n : Int, original : CompNode) =
+  if n > max_immediate || n < 0 - max_immediate then
+    original
+  else
+    Return(IntVal(n))
+
+-- Leave division and remainder to the runtime, including their failure cases.
+fn integer(op : IntOp, x : Int, y : Int, original : CompNode) =
+  match op of
+    IntAdd => small(x + y, original)
+    IntSub => small(x - y, original)
+    IntMul => small(x * y, original)
+    IntEq => Return(BoolVal(x == y))
+    IntNe => Return(BoolVal(not(x == y)))
+    IntLe => Return(BoolVal(x <= y))
+    IntLt => Return(BoolVal(x < y))
+    IntGe => Return(BoolVal(x >= y))
+    IntGt => Return(BoolVal(x > y))
+    IntDiv | IntRem => original
+
+fn field(p : (Option(Local), Value), body : Comp) =
+  match fst(p) of
+    None => body
+    Some(x) => bind_value(x, snd(p), body)
+
+fn select(v : Value, arms : List((Branch, Comp)), fallback : Comp) : Comp =
+  match arms of
+    [] => fallback
+    (pat, body) :: rest =>
+      match (pat, v) of
+        (Otherwise, _) => body
+        (Whole(x), _) => bind_value(x, v, body)
+        (Split(xs), Product(_, vs)) | (Split(xs), Unboxed(_, vs)) =>
+          apply_values(xs, vs, body)
+        (Unpack(want, _, xs), Packed(got, _, vs)) =>
+          if want.parent == got.parent && want.tag == got.tag then
+            foldr(field, body, zip(xs, vs))
+          else
+            select(v, rest, fallback)
+        _ => fallback
+
+-- | Contract one redex. Never float a bind through a handler or mask.
+pub fn contract(c : Comp) : Comp =
+  match c.node of
+    IfThenElse(BoolVal(b), yes, no) =>
+      if b then
+        yes
+      else
+        no
+    Switch(v, arms) => select(v, arms, c)
+    Force(Thunk(body)) => body
+    App(g, vs) =>
+      match g.node of
+        Lam([], xs, body) => apply_values(xs, vs, body)
+        _ => c
+    IntPrim(op, IntVal(x), IntVal(y)) =>
+      { c | node = integer(op, x, y, c.node) }
+    Negate(IntVal(n)) => { c | node = small(0 - n, c.node) }
+    _ => c

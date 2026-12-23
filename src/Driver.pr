@@ -1,0 +1,116 @@
+-- | Compile one linked program using the Prism frontend and LLVM emitter.
+import Worker (load)
+import Json (decode, json_error_message)
+import LoweredWire (lift_program)
+import Runtime.Layout (runtime_layout)
+import Refusal (attempt)
+import Ownership (own)
+import LLVM.Print (render)
+import Backend.Emit (emit_module)
+import Proc (command, collect, check, text, run_proc)
+import Data.Bytes (string_to_bytes, write_bytes)
+
+let newline = 10
+
+fn boundary(s : String, i : Int) : Int =
+  if i == byte_len(s) || byte_at(s, i) == newline then
+    i
+  else
+    boundary(s, i + 1)
+
+fn unpack_report(s : String) =
+  let n = byte_len(s)
+  let i = boundary(s, 0)
+  if i == 0 || i + 1 >= n then
+    Err("invalid frontend report")
+  else
+    let end =
+      if byte_at(s, n - 1) == newline then
+        n - 1
+      else
+        n
+    Ok((str_slice(s, 0, i), str_slice(s, i + 1, end)))
+
+fn emit_native_ir(document) =
+  let parsed =
+    match decode(document) of
+      Ok(tree) => Ok(tree)
+      Err(e) => Err(json_error_message(e))
+  let lowered = parsed?
+  let raw = attempt(\() -> lift_program(runtime_layout(), lowered))?
+  let checked = own("conservative", raw, [])?
+  let llvm = emit_module(checked)?
+  Ok(render(llvm))
+
+fn invoke(cc, paths) =
+  let cmd = command(cc, paths)
+  let output = collect(cmd)
+  match check(output) of
+    Ok(_) => Ok(())
+    Err(status) =>
+      match text(output.err) of
+        Some(msg) => Err("{cc} {show(status)} {msg}")
+        None => Err("{cc} {show(status)}")
+
+fn save(path, s) = write_bytes(path, string_to_bytes(s))
+
+-- Leave each phase of the program beside the output it will link into.
+fn compile(source, lib, out : String) =
+  let report = load(false, source, lib)?
+  let (core, lowered) = unpack_report(report)?
+  save("{out}.core", core)?
+  save("{out}.lowered", lowered)?
+  let ir = emit_native_ir(lowered)?
+  save("{out}.ll", ir)
+
+fn link(runtime : String, out : String, cc, opt) =
+  run_proc() fn
+    invoke(cc, [
+        "-Wno-override-module",
+        opt,
+        "{out}.ll",
+        "{runtime}/libprism_rt.a",
+        "{runtime}/libprism_libm.a",
+        "-lm",
+        "-pthread",
+        "-o",
+        out,
+      ])
+
+fn dump(phase, general, source, lib) =
+  let report = load(general, source, lib)?
+  let (core, lowered) = unpack_report(report)?
+  if phase == "core" then
+    println(core)
+    Ok(())
+  elif phase == "lowered" then
+    println(lowered)
+    Ok(())
+  else
+    let ir = emit_native_ir(lowered)?
+    print(ir)
+    Ok(())
+
+fn is_phase(phase : String) =
+  phase == "core" || phase == "lowered" || phase == "llvm"
+
+fn process(argv) =
+  match argv of
+    [cmd, source, lib, runtime, out, cc, opt] if cmd == "build" && (opt == "-O0" || opt == "-O2") =>
+      compile(source, lib, out)?
+      link(runtime, out, cc, opt)
+    [phase, flag, lib, source] if flag == "--lib" && is_phase(phase) =>
+      dump(phase, false, source, lib)
+    [phase, general, flag, lib, source] if general == "--general" && flag == "--lib" && is_phase(phase) =>
+      dump(phase, true, source, lib)
+    _ =>
+      Err(
+          "usage: compiler build SOURCE LIB RUNTIME OUT CLANG -O0|-O2 | core|lowered|llvm [--general] --lib LIB SOURCE",
+        )
+
+fn main() =
+  match process(args()) of
+    Ok(_) => ()
+    Err(msg) =>
+      eprintln(msg)
+      exit(1)

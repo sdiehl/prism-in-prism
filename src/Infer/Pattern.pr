@@ -5,7 +5,10 @@ import Control.Solve (Solve)
 import Data.List (..)
 import Syntax.Ast (..)
 import Solve (..)
-import Infer.Environment (want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono, local_put, ctor_get, InferScope, with_bindings)
+import Infer.Environment (
+  want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono,
+  local_put, ctor_get, InferScope, with_bindings
+)
 
 -- | Check a pattern and collect the bindings introduced by it.
 pub fn infer_pat(
@@ -23,7 +26,7 @@ pub fn infer_pat(
       unify_v(expected, VFloat)
       scope.env
     PChar(_) =>
-      unify_v(expected, VCon("Char", []))
+      unify_v(expected, char_vty)
       scope.env
     PBool(_) =>
       unify_v(expected, VBool)
@@ -97,7 +100,6 @@ pub fn split_ctor(ty : VTy) : (List(VTy), VTy) ! {Solve(Sol), TcFail} =
 
 -- The inference context is three parallel environments the rules read but
 -- never rebind wholesale. Bundling them would hide which one a rule uses.
--- lint: allow(L0103)
 fn infer_ctor_pat(
   name : String,
   args : List(Sp(Pat)),
@@ -114,7 +116,6 @@ fn infer_ctor_pat(
 
 -- The inference context is three parallel environments the rules read but
 -- never rebind wholesale. Bundling them would hide which one a rule uses.
--- lint: allow(L0103)
 fn infer_record_pat(
   name : String,
   fields : List(PatField),
@@ -140,7 +141,6 @@ fn pat_field_get(name : String, fields : List(PatField)) : Option(Sp(Pat)) =
 
 -- The inference context is three parallel environments the rules read but
 -- never rebind wholesale. Bundling them would hide which one a rule uses.
--- lint: allow(L0103)
 fn infer_record_pat_fields(
   labels : List(String),
   tys : List(VTy),

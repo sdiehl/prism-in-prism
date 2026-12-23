@@ -12,6 +12,7 @@ test fn unit_matches_rust_interchange() =
       variables = [],
       name = "main",
       params = [],
+      row = [],
       body = body
     }
   match function_tokens(f) of
@@ -30,6 +31,7 @@ test fn invalid_core_cannot_be_exported() =
       variables = [],
       name = "main",
       params = [],
+      row = [],
       body = body
     }
   match function_tokens(f) of
