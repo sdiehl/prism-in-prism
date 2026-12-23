@@ -30,7 +30,7 @@ jobs:
       PRISM_VERSION: ${{ needs.pin.outputs.version }}
     name: Test with stable Prism
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -55,6 +55,15 @@ jobs:
           persist-credentials: false
 
       - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
+
+      # Building the project for test peaks near 14 GiB; the runner has 16.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 16G /mnt/ci-swap
+          sudo chmod 600 /mnt/ci-swap
+          sudo mkswap /mnt/ci-swap
+          sudo swapon /mnt/ci-swap
+          free -h
 
       - name: Check source formatting
         working-directory: prism-in-prism
