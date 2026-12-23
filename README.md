@@ -77,3 +77,7 @@ just backend-check --level all
 | `src/Main.pr`   | Frontend: checks a program and reports Core in each form   |
 | `src/Driver.pr` | Native driver: calls the frontend, emits LLVM and links    |
 | `src/Emit.pr`   | Emitter alone, over a capture from the reference compiler  |
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
