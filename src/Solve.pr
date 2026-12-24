@@ -78,18 +78,10 @@ pub type VTy
   | VUsage(VTy, List(String))
   | VThunk(CTy)
   | VForall(Binder(TyVarSpace), VTy)
+  | VRowForall(Binder(RowVarSpace), VTy)
   | VVar(Name(TyVarSpace))
   | VMeta(Int)
   deriving (Eq, Show, Traverse)
-
--- | The signed 64-bit integer type.
-pub let long_vty : VTy = VCon("I64", [])
-
--- | The unsigned 64-bit integer type.
-pub let word_vty : VTy = VCon("U64", [])
-
--- | The Unicode scalar type.
-pub let char_vty : VTy = VCon("Char", [])
 
 -- | A computation type: a value returned against an effect row, or a
 -- function from value types into a further computation.
@@ -133,6 +125,15 @@ pub effect TcFail
 
 -- | Abandon the current check with a structured error.
 pub fn tc_fail(e : TcError) : a ! {TcFail} = tc_abort(e)
+
+-- | The signed 64-bit integer type.
+pub let long_vty : VTy = VCon("I64", [])
+
+-- | The unsigned 64-bit integer type.
+pub let word_vty : VTy = VCon("U64", [])
+
+-- | The Unicode scalar type.
+pub let char_vty : VTy = VCon("Char", [])
 
 -- Constructor conveniences the rules read naturally through.
 
@@ -216,7 +217,7 @@ pub fn zonk_head(ty : VTy) : VTy ! {Solve(Sol)} =
         Some((root, _)) => VMeta(root)
         None => ty
     VApp(h, args) => applied(zonk_head(h), args)
-    VForall(_, _) => zonk_v(ty)
+    VForall(_, _) | VRowForall(_, _) => zonk_v(ty)
     _ => ty
 
 -- | Chase every solved metavariable in a value type to its solution.
@@ -305,6 +306,11 @@ pub fn apply_v(s : Subst, ty : VTy) : VTy =
         Some(t) => t
         None => ty
     VApp(h, args) => applied(apply_v(s, h), map(\(t) -> apply_v(s, t), args))
+    VRowForall(b, body) =>
+      VRowForall(
+          b,
+          apply_v({ s | rows = map_delete(bound_name(b), s.rows) }, body),
+        )
     VForall(b, body) =>
       VForall(b, apply_v({ s | tys = map_delete(bound_name(b), s.tys) }, body))
     VRow(r) => VRow(apply_row(s, r))
@@ -430,7 +436,7 @@ fn fm_v(ty : VTy, acc : FreeMetas) : FreeMetas =
     VApp(h, args) => fm_each(Cons(h, args), acc)
     VCon(_name, args) => fm_each(args, acc)
     VUsage(body, _) => fm_v(body, acc)
-    VForall(_, body) => fm_v(body, acc)
+    VForall(_, body) | VRowForall(_, body) => fm_v(body, acc)
     VTuple(items) => fm_each(items, acc)
     VRow(r) => fm_row(r, acc)
     VThunk(c) => fm_c(c, acc)
@@ -508,7 +514,7 @@ fn occurs_v(a : Int, ty : VTy) : Bool =
     VApp(h, args) => occurs_v(a, h) || occurs_each(a, args)
     VCon(_name, args) => occurs_each(a, args)
     VUsage(body, _) => occurs_v(a, body)
-    VForall(_, body) => occurs_v(a, body)
+    VForall(_, body) | VRowForall(_, body) => occurs_v(a, body)
     VTuple(items) => occurs_each(a, items)
     VRow(r) => occurs_labels(a, r.labels)
     VThunk(c) => occurs_c(a, c)
@@ -529,11 +535,10 @@ fn occurs_labels(a : Int, ls : List(Label)) : Bool =
     [] => false
     l :: rest => occurs_each(a, l.args) || occurs_labels(a, rest)
 
+-- A row class can hide in a label argument as well as in the tail, for
+-- example under a thunk carried by a parametric effect.
 fn row_occurs(a : Int, r : Row) : Bool ! {Solve(Sol)} =
-  let z = zonk_row(r)
-  match z.tail of
-    TailMeta(b) => sv_equiv(a, b)
-    _ => false
+  elem_int(free_row_metas_row(zonk_row(r)), sv_root(a))
 
 -- Unification.
 
@@ -565,6 +570,13 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
     (VBool, VBool) => ()
     (VUnit, VUnit) => ()
     (VString, VString) => ()
+    (VRowForall(x, lhs), VRowForall(y, rhs)) =>
+      let rename = subst_row(
+          subst_empty,
+          bound_name(y),
+          row_open([], TailVar(bound_name(x))),
+        )
+      unify_v(lhs, apply_v(rename, rhs))
     (VForall(x, lhs), VForall(y, rhs)) =>
       let rename = subst_ty(subst_empty, bound_name(y), VVar(bound_name(x)))
       unify_v(lhs, apply_v(rename, rhs))
@@ -731,23 +743,30 @@ pub fn row_absorb(have : Row, used : Row) : Unit ! {Solve(Sol), TcFail} =
     u => absorb_nonempty(have, u)
 
 fn absorb_nonempty(have : Row, u : Row) : Unit ! {Solve(Sol), TcFail} =
-  -- A recursive call may already refer to this ambient tail. Reopening
-  -- that same existential would create a cycle. Fixed prefix labels
-  -- still constrain the arguments of the corresponding operations.
-  match have.tail of
-    TailMeta(m) if elem_int(free_row_metas_row(u), m) => ()
-    _ =>
-      match (split_common(sort_labels(have.labels), sort_labels(u.labels))) of
-        (shared, _, needed) =>
-          unify_label_args(shared)
-          let tail = row_open([], have.tail)
-          match u.tail of
-            TailClosed =>
-              if have.tail == TailClosed then
-                unify_row(tail, row_closed(needed))
-              else
-                unify_row(tail, row_open(needed, fresh_row_meta()))
-            _ => unify_row(tail, row_open(needed, u.tail))
+  match split_common(sort_labels(have.labels), sort_labels(u.labels)) of
+    (shared, _, needed) =>
+      -- Fixed prefix labels constrain the arguments of the corresponding
+      -- operations whether or not the tail is reopened below.
+      unify_label_args(shared)
+      if refers_to(u, have.tail) then
+        -- A recursive call may already refer to this ambient tail. Reopening
+        -- that same existential would create a cycle.
+        ()
+      else
+        let tail = row_open([], have.tail)
+        match u.tail of
+          TailClosed =>
+            if have.tail == TailClosed then
+              unify_row(tail, row_closed(needed))
+            else
+              unify_row(tail, row_open(needed, fresh_row_meta()))
+          _ => unify_row(tail, row_open(needed, u.tail))
+
+-- `u` is zonked, so its row classes are roots. The ambient tail may not be.
+fn refers_to(u : Row, tail : Tail) : Bool ! {Solve(Sol)} =
+  match tail of
+    TailMeta(m) => elem_int(free_row_metas_row(u), sv_root(m))
+    _ => false
 
 -- | The pure part of handling: drop every label whose effect name is in
 -- `handled`, keeping the tail, so an open row stays open to whatever its tail
@@ -798,6 +817,7 @@ fn close_tails_except_v(keep : List(Int), ty : VTy) : VTy =
     VCon(name, args) =>
       VCon(name, map(\(arg) -> close_tails_except_v(keep, arg), args))
     VUsage(body, facts) => VUsage(close_tails_except_v(keep, body), facts)
+    VRowForall(b, body) => VRowForall(b, close_tails_except_v(keep, body))
     VForall(b, body) => VForall(b, close_tails_except_v(keep, body))
     VTuple(items) =>
       VTuple(map(\(item) -> close_tails_except_v(keep, item), items))
@@ -973,6 +993,7 @@ pub fn show_vty(ty : VTy) : String =
     VCon(name, []) => name
     VCon(name, args) => "{name}({join_tys(args)})"
     VUsage(body, facts) => "{show_vty(body)} @ {str_join(", ", facts)}"
+    VRowForall(b, body) => "forall r{name_id(bound_name(b))}. {show_vty(body)}"
     VForall(b, body) => "forall a{name_id(bound_name(b))}. {show_vty(body)}"
     VTuple(items) => "({join_tys(items)})"
     VRow(r) => show_row(r)

@@ -33,8 +33,10 @@ LINKED = {
     "Names": 42, "Instances": 42, "RenderList": '[(1, "a\\n"), (3, "λ")]',
     "Callbacks": 42, "Folds": 42, "Lists": 42, "Layouts": 42, "JsonFields": 42,
     "SyntaxTypes": 42, "EffectMap": "20\n20\n42", "Opened": 42,
+    "Codecs": "null\n[1,2]\nLine(Point { x = 1, y = 2 }, Point { x = 3, y = 4 })",
 }
 CASES = {
+    "ReuseBranches": b"Small(10)Large(20, 10)Large(10, 20)Small(5)Large(7, 7)Small(4)Large(6, 12)",
     "Guard": "1\n2\n42", "NestedVisit": "1\n4\n5\n48", "Rose": 42,
     "Visit": "10\n30\n42", "LeafVisit": 42,
     **EFFECTS, "Interp": "value 42", "ManyTags": 42,
@@ -53,11 +55,15 @@ CASES = {
     "Rungs": ('Order.V1 { id = 7, qty = 3, sym = "ABC" }\n["venue", "tif"]\n'
               'Order { id = 7, qty = 3, sym = "ABC", tif = 0, venue = 7 }\ntrue\na50f56d8b33fd611'),
     "Grid": "1.5\n0\n-1\n1.5\n7",
+    "Hidden": "40\n2\n41\n42\n7\n9", "DefaultScope": "3\n6\n11",
+    "Classes": "13\n15\n20\n42\n6",
 }
+# Programs of several modules, which live beside the modules they import.
+PROJECTS = {"Main", "Classes"}
 
 
 def fixture(name):
-    directory = "coremodules" if name == "Main" else "core"
+    directory = "coremodules" if name in PROJECTS else "core"
     return ROOT / "fixtures" / directory / f"{name}.pr"
 
 
@@ -85,7 +91,9 @@ def written_in(path, name):
     while parts and parts[0][:1].isupper():
         module.append(parts.pop(0))
     if not module:
-        return [path, prelude]
+        # An instance keeps its bare name in whichever module of a program declares it.
+        beside = sorted(path.parent.glob("*.pr")) if path.stem in PROJECTS else [path]
+        return [*beside, prelude]
     relative = Path(*module).with_suffix(".pr")
     local = path.parent / relative
     return [local if local.exists() else RUST / "lib/std" / relative]
@@ -110,7 +118,7 @@ def check_frontend():
     with TemporaryDirectory() as tmp:
         empty = Path(tmp)
         paths = sorted((ROOT / "fixtures/core").glob("*.pr"))
-        paths.append(fixture("Main"))
+        paths.extend(fixture(name) for name in sorted(PROJECTS))
         assert {path.stem for path in paths} == CASES.keys()
         for path in paths:
             result = emit(path, empty)
@@ -214,6 +222,16 @@ def check_frontend():
         path.write_text("import Data.Foldable (length)\nfn main() = println(length(Some(1)))\n")
         result = emit(path, empty)
         assert result.returncode == 0, result.stderr
+        # Imported synonyms expand in signatures without exporting private ones.
+        (empty / "Aliases.pr").write_text("pub alias Pair(a) = (a, a)\nalias Hidden = Int\n")
+        path = empty / "AliasUse.pr"
+        path.write_text("import Aliases (Pair)\nfn first(p : Pair(Int)) = fst(p)\n"
+                        "fn main() = println(first((42, 42)))\n")
+        result = emit(path, empty)
+        assert result.returncode == 0, result.stderr
+        path.write_text("import Aliases (Hidden)\nfn main() = println(42)\n")
+        bad = emit(path, empty)
+        assert bad.returncode and not bad.stdout and b"no public export Aliases.Hidden" in bad.stderr
         # Only the entry file sees what the prelude imports.
         (empty / "Counted.pr").write_text("pub fn count(xs : List(Int)) : Int = length(xs)\n")
         path = empty / "Counts.pr"
@@ -235,6 +253,10 @@ def check_frontend():
             "instance right : Eq(Token)\n  fn eq(x, y) = false\n"
             "fn main() = println(if Token(1) == Token(2) then 42 else 0)",
             "type Opaque = Opaque\nfn main() = println(if [Opaque] == [Opaque] then 1 else 0)",
+            "fn f(x : Int) : Int requires missing(x) = x\nfn main() = println(f(2))",
+            "fn f(x : Int) : Int ensures |r| 42 = x\nfn main() = println(f(2))",
+            "fn f(x : Int) : Int requires x + 1 = x\nfn main() = println(f(2))",
+            "fn main() = println(reflect fn absent)",
             "fn main() = println(missing)",
             "fn main() = println(1 + true)",
             "fn main() = println(show(1) + 2)",

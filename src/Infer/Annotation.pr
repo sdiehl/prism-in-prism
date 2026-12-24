@@ -360,8 +360,13 @@ pub fn annot_ty_of(
           c_ret(annot_ty_of(ret, names, rows), annot_row_of(row, names, rows)),
         )
     TyForall(vars, body) =>
-      let (local, bs) = names_of_params(vars)
-      foldr(VForall, annot_ty_of(body, append(local, names), rows), bs)
+      let tails = rowvars_of(body)
+      let (effects, values) = partition(\(n) -> string_member(n, tails), vars)
+      let (local, bs) = names_of_params(values)
+      let rs = map(\(n) -> fresh_binder(n), effects)
+      let slots = map(\(b) -> (b.hint, TailVar(bound_name(b))), rs)
+      let t = annot_ty_of(body, append(local, names), append(slots, rows))
+      foldr(VRowForall, foldr(VForall, t, bs), rs)
     TyUsage(body, facts) => VUsage(annot_ty_of(body, names, rows), facts)
     TyState(n) => VCon("State", [VCon("{n}", [])])
     TyNat(n) => VNat(n)
@@ -750,13 +755,28 @@ fn decl_label_refusal(labels : List(EffLabel)) : Option((String, String)) =
       else
         first_some(decl_tys_refusal(label.args), decl_label_refusal(rest))
 
+fn constructor_refusal(args) =
+  match args of
+    [] => None
+    TyForall(_, _) :: _ =>
+      Some(("impredicative", "type constructor arguments must be monotypes"))
+    ty :: rest => first_some(decl_ty_refusal(ty), constructor_refusal(rest))
+
 -- | Explain why a written type cannot be checked.
 pub fn decl_ty_refusal(ty : Ty) : Option((String, String)) =
   match ty of
-    TyApp(_, args) => decl_tys_refusal(args)
-    TyCon(_, args) => decl_tys_refusal(args)
+    TyApp(_, args) => constructor_refusal(args)
+    TyCon(_, args) => constructor_refusal(args)
     TyTuple(args) => decl_tys_refusal(args)
-    TyForall(_, body) => decl_ty_refusal(body)
+    TyForall(vars, body) =>
+      -- Only the ambient tail may be instantiated at the empty row.
+      let nested =
+        match body of
+          TyFun(params, row, ret) => TyFun(params, { row | tail = None }, ret)
+          _ => body
+      match filter(\(n) -> string_member(n, vars), rowvars_of(nested)) of
+        [] => decl_ty_refusal(body)
+        _ => Some(("nested-row", "quantified row escapes its ambient tail"))
     TyState(_) =>
       Some(("internal-state-type", "internal state types are not T1"))
     TyShape(_row) => None
@@ -956,6 +976,8 @@ pub fn v_has_name(ty : VTy, wanted : Int) : Bool =
     VCon(_name, args) => any_v_has_name(args, wanted)
     VUsage(body, _) => v_has_name(body, wanted)
     VTuple(items) => any_v_has_name(items, wanted)
+    VRowForall(b, body) =>
+      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
     VForall(b, body) =>
       name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
     VRow(r) => row_has_name(r, wanted)
@@ -976,7 +998,9 @@ fn c_has_name(ty : CTy, wanted : Int) : Bool =
 
 -- | Check the arguments of effect labels for a given binder.
 pub fn row_has_name(row : Solve.Row, wanted : Int) : Bool =
-  any_label_has_name(row.labels, wanted)
+  match row.tail of
+    TailVar(n) if name_id(n) == wanted => true
+    _ => any_label_has_name(row.labels, wanted)
 
 fn any_label_has_name(labels : List(Label), wanted : Int) : Bool =
   match labels of

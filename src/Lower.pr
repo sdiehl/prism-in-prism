@@ -7,10 +7,10 @@ import Lower.Terms (
   node, term, ref, number, flag, unit, ret, tuple, bound, invoke, closure, call,
   cond, binary, select, alternative, entry
 )
-import Lower.Drive (jump)
+import Lower.Drive (jump, done, chain, layouts)
 import Lower.Steps (
-  done, perform, chain, ensure, helpers, install, forward, matching, caught,
-  finish, accept, resume_now, queue_layout
+  perform, ensure, helpers, install, forward, matching, caught, finish, accept,
+  resume_now, queue_layout
 )
 import Json (Json, JArr, JStr, JInt, JObj, JNull)
 import Refusal (Refusal, reject)
@@ -104,7 +104,14 @@ fn sequence(
   if raw || strict(ctx.facts, a.node) then
     bound(emit_body(ctx, a, true), binder(x), body)
   else
-    chain(lower(ctx, a), binder(x), body)
+    -- chain already schedules the action on the driver. A second transfer
+    -- around a single call would allocate a thunk just to invoke a thunk.
+    let action =
+      match a.node of
+        Direct(name, _, _, vs, _) => call(target(name), atoms(ctx, vs))
+        App(g, vs) => application(ctx, g, vs)
+        _ => lower(ctx, a)
+    chain(action, binder(x), body)
 
 fn emit_tail(ctx : Context, tail : Tail) : Json ! {Refusal} =
   match tail of
@@ -234,11 +241,17 @@ fn emit_body(ctx : Context, c : Comp, raw : Bool) : Json ! {Refusal} =
       match c.result of
         TFunction(_, _, _, _) => ret(atom(ctx, v))
         _ => jump(invoke(atom(ctx, v), []))
-    App(g, vs) => jump(term("App", [lower(ctx, g), JArr(atoms(ctx, vs))]))
+    App(g, vs) => jump(application(ctx, g, vs))
     _ => bound(immediate(ctx, c), "result", done(ref("result")))
 
-fn definition(ctx : Context, fs : List(CoreFn), f : CoreFn) : Json ! {Refusal} =
-  match verify_in(fs, f) of
+fn application(ctx, g, vs) = term("App", [lower(ctx, g), JArr(atoms(ctx, vs))])
+
+fn definition(
+  ctx : Context,
+  fs : FunctionIndex,
+  f : CoreFn
+) : Json ! {Refusal} =
+  match verify_indexed(fs, f) of
     Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
     Ok(_) =>
       entry(
@@ -282,10 +295,16 @@ pub fn lower_module(
       [],
       if direct(facts, "main") then invoke_main else finish(invoke_main),
     )
-  let bodies =
-    append(start :: helpers(cleanup), map(\(f) -> definition(ctx, fs, f), fs))
+  let index =
+    match function_index(fs) of
+      Err(problem) => reject(show(problem))
+      Ok(table) => table
+  let bodies = append(
+      start :: helpers(cleanup),
+      map(\(f) -> definition(ctx, index, f), fs),
+    )
   let cs = concat_map(\(d) -> map(layout, d.variants), data)
   JObj([
-      ("constructors", JObj(queue_layout :: cs)),
+      ("constructors", JObj(queue_layout :: append(layouts(), cs))),
       ("core", JObj([("fns", JArr(bodies))])),
     ])

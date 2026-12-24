@@ -166,7 +166,7 @@ fn slot_travels(ty : VTy) : Bool =
 fn travel_slots(ty : VTy) : List(Bool) =
   match ty of
     VUsage(body, _) => travel_slots(body)
-    VForall(_, body) => travel_slots(body)
+    VForall(_, body) | VRowForall(_, body) => travel_slots(body)
     VThunk(CFun(domains, _)) => map(slot_travels, domains)
     _ => []
 

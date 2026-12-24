@@ -132,7 +132,28 @@ def reject_project(root, error, **deps):
 
 
 reject_project("fn f() =\n  let x = x\n  x", "unbound name x")
-reject_project("fn plus(x : Int, y : Int) = x + y", "class method clash plus")
+reject_project("fn plus(x : Int, y : Int) = x + y",
+               "function plus in Entry clashes with method plus of class Num in the prelude")
+# Classes, effects and operations are each known by one symbol, and methods,
+# instance names and the entry's functions share one namespace.
+WEIGH = "pub class Weigh(a)\n  weigh : (a) -> Int"
+reject_project("class Weigh(a)\n  weigh : (a) -> Int\nclass Weigh(a)\n  heft : (a) -> Int",
+               "class Weigh in Entry clashes with class Weigh in Entry")
+reject_project("class Show(a)\n  render : (a) -> String",
+               "class Show in Entry clashes with class Show in the prelude")
+reject_project("import A\nimport B\nfn f() = 0",
+               "method weigh of class Heft in B clashes with method weigh of class Weigh in A",
+               A=WEIGH, B="pub class Heft(a)\n  weigh : (a) -> Int")
+reject_project("import A (Weigh)\nimport B\ninstance intWeigh : Weigh(Int)\n  fn weigh(n) = n",
+               "instance intWeigh in Entry clashes with instance intWeigh in B", A=WEIGH,
+               B="import A (Weigh)\ninstance intWeigh : Weigh(Int)\n  fn weigh(n) = n + 1")
+reject_project(WEIGH + "\ninstance one : Weigh(Int)\n  fn weigh(n) = n\nfn one() = 1",
+               "function one in Entry clashes with instance one in Entry")
+reject_project("import A (Weigh, weigh)\nfn f() = 0", "no public export A.weigh", A=WEIGH)
+reject_project("effect Tick\n  tick() : Unit\neffect Tick\n  tock() : Unit",
+               "effect Tick in Entry clashes with effect Tick in Entry")
+reject_project("effect Mine\n  fail() : Unit",
+               "operation fail of effect Mine in Entry clashes with operation fail of effect Fail in the compiler")
 reject_project("fn f(x, x) = x", "duplicate binder x")
 reject_project("import Absent\nfn f() = 0", "missing module Absent")
 reject_project("import A (hidden)\nfn f() = 0", "no public export A.hidden",

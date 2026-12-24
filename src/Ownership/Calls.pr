@@ -1,0 +1,55 @@
+-- | Ownership only trusts behavior visible in the lowered program.
+import Lowered (..)
+import Data.List (map, filter, foldl)
+import Data.Set (set_member, set_insert, set_empty, set_from_list)
+import Data.MultiMap (multi_empty, multi_insert, multi_lookup)
+import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
+
+-- | A candidate has only local value operations and known direct calls.
+pub type Summary = Summary { local: Bool, calls: List(String) }
+
+fn visit(s : Summary, b : Action) : Summary =
+  match b of
+    Yield(_) | BinaryOp(_, _, _) => s
+    Direct(name, _) => { s | calls = name :: s.calls }
+    Bind(a, _, z) | Choose(_, a, z) => visit(visit(s, a), z)
+    Inspect(_, arms) => foldl(\(acc, pair) -> visit(acc, snd(pair)), s, arms)
+    Apply(f, _) => visit({ s | local = false }, f)
+    Primitive(
+      _,
+      _
+    ) | BuiltinCall(_, _) | Initialize(_, _) | Recycle(_, _, _) | Rebuild(_, _) =>
+      { s | local = false }
+
+-- | Keep every direct edge, even in a caller ineligible for borrowing.
+pub fn summary(body) = visit(Summary { local = true, calls = [] }, body)
+
+fn invalidate(users, bad, queue : Worklist(String)) =
+  match work_pop(queue) of
+    None => bad
+    Some((name, rest)) =>
+      if set_member(name, bad) then
+        invalidate(users, bad, rest)
+      else
+        let more = work_extend(rest, multi_lookup(name, users))
+        invalidate(users, set_insert(name, bad), more)
+
+fn link(known, state, pair : (String, Summary)) =
+  let (name, s) = pair
+  let (users, bad) = state
+  let edges =
+    foldl(\(m, callee) -> multi_insert(callee, name, m), users, s.calls)
+  let missing = filter(\(callee) -> not(set_member(callee, known)), s.calls)
+  let queue = work_extend(bad, missing)
+  (edges, if s.local then queue else work_extend(queue, [name]))
+
+-- | Unknown calls, mutable cells, opaque applications and external operations
+-- exclude the whole transitive caller chain, including recursive groups.
+pub fn eligible(p : Program) =
+  let rows = map(\(f : Entry) -> (f.name, summary(f.body)), p.entries)
+  let names = map(fst, rows)
+  let known = set_from_list(names)
+  let (users, seeds) =
+    foldl(\(a, row) -> link(known, a, row), (multi_empty, work_empty()), rows)
+  let bad = invalidate(users, set_empty, seeds)
+  filter(\(name) -> not(set_member(name, bad)), names)

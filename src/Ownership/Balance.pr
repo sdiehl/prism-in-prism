@@ -4,8 +4,24 @@ import Lowered (..)
 import Ownership.Borrow (Loans, arguments)
 import Ownership.Names (bindings)
 import Data.List (append, filter)
+import Data.Map (map_lookup)
+import Data.Foldable (length)
 import Data.Set (set_member)
 import Refusal (Refusal, reject)
+
+-- Field counts come from the dominating match. A token carries that
+-- bound even when its consumers are in mutually exclusive branches.
+type Context = Context {
+  calls: Loans,
+  shells: List((String, Int)),
+  tokens: List((String, Int))
+}
+
+fn matched(info : Context, a, pat) =
+  match (a, pat) of
+    (NamedLocal(x), Fields(_, slots)) =>
+      { info | shells = (x, length(slots)) :: info.shells }
+    _ => info
 
 fn contains(s : List(String), x : String) : Bool =
   match s of
@@ -110,7 +126,7 @@ fn check_arm(info, loans, s, a, arm) =
     leave(loans, out, names)
   else
     let (start, body) = promote(names, s, b)
-    let out = check(info, loans, start, body)
+    let out = check(matched(info, a, pat), loans, start, body)
     no_fields(out, names)
 
 fn no_fields(s, names) =
@@ -126,7 +142,7 @@ fn branches(info, loans, s, a, arms) =
       same(check_arm(info, loans, s, a, arm), branches(info, loans, s, a, rest))
 
 fn check(
-  info : Loans,
+  info : Context,
   loans : List(String),
   s : List(String),
   b : Action
@@ -143,20 +159,35 @@ fn check(
       closed(check(info, loans, next, rest), x)
     Primitive(_, xs) | BuiltinCall(_, xs) => consume_all(loans, s, xs)
     BinaryOp(_, a, z) | Initialize(a, z) => consume_all(loans, s, [a, z])
-    Direct(name, xs) => direct(loans, s, arguments(info, name, xs))
+    Direct(name, xs) =>
+      match map_lookup(name, info.calls.formals) of
+        Some(params) if not(length(xs) == length(params)) =>
+          reject("wrong arity for {name}")
+        _ => direct(loans, s, arguments(info.calls, name, xs))
     Apply(f, xs) => consume_all(loans, check(info, loans, s, f), xs)
     Inspect(a, arms) => branches(info, loans, read(s, a), a, arms)
     Choose(a, y, n) =>
       let start = read(s, a)
       same(check(info, loans, start, y), check(info, loans, start, n))
-    Recycle(token, a, rest) =>
-      let next = token :: consume(loans, s, a)
-      closed(check(info, loans, next, rest), token)
-    Rebuild(token, a) => consume(loans, spend(loans, s, token), a)
+    Recycle(token, NamedLocal(x), rest) =>
+      match assoc_get(info.shells, x) of
+        Some(n) if not(contains(s, token)) =>
+          let inner = { info | tokens = (token, n) :: info.tokens }
+          let next = token :: spend(loans, s, x)
+          closed(check(inner, loans, next, rest), token)
+        _ => reject("invalid reuse source {x}")
+    Recycle(_, _, _) => reject("expected a matched local")
+    Rebuild(token, Product(_, fields)) =>
+      match assoc_get(info.tokens, token) of
+        Some(n) if length(fields) <= n =>
+          consume_all(loans, spend(loans, s, token), fields)
+        _ => reject("missing or undersized reuse token {token}")
+    Rebuild(_, _) => reject("expected a product for reuse")
 
 -- | Require the return path to preserve exactly the caller's loans.
 pub fn balanced(info : Loans, params, captures, body) =
   let loans =
     append(captures, filter(\(x) -> set_member(x, info.borrowed), params))
-  agree(check(info, loans, append(params, captures), body), loans)
+  let ctx = Context { calls = info, shells = [], tokens = [] }
+  agree(check(ctx, loans, append(params, captures), body), loans)
   body

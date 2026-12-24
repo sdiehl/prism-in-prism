@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT.parent / "prism"
 FRONTEND = ROOT / "target/prism-in-prism"
 TABLE = Path(__file__).with_name("rejection.tsv")
+# Resource certificates are checked after inference in the reference.
+# Track only check-only differences. An executable leak can never be listed.
+CLAIMS = TABLE.with_name("library-claims.tsv")
 DEADLINE_SECONDS = 120
 WORKERS = 4
 COLUMNS = ["entry", "kind", "detail"]
@@ -46,13 +49,21 @@ def run(command, env):
         done = subprocess.run(command, cwd=RUST, env=env, capture_output=True, text=True,
                               errors="replace", timeout=DEADLINE_SECONDS)
     except subprocess.TimeoutExpired:
-        return 1, "deadline"
+        raise RuntimeError(f"{command} timed out")
+    if done.returncode not in (0, 1) or "Internal Error" in done.stderr:
+        raise RuntimeError(f"{command} exited {done.returncode}: {done.stderr[-400:]}")
     return done.returncode, ANSI.sub("", done.stdout + done.stderr)
 
 
 def verdict(compiler, entry):
     rejected, said = run([compiler, "check", entry], dict(os.environ))
     refused, reason = run([FRONTEND, "core", "--lib", "lib", entry], {"PATH": str(RUST)})
+    if refused and reason.strip() == f"{entry}: Core requires a main() without parameters":
+        refused, reason = run([FRONTEND, "check", "--lib", "lib", entry], {"PATH": str(RUST)})
+        if not refused:
+            if not rejected:
+                return entry, "library", ""
+            return entry, "claim", ",".join(sorted(set(CODE.findall(said))))
     if rejected and not refused:
         return entry, LEAK, ",".join(sorted(set(CODE.findall(said))))
     if refused and not rejected:
@@ -67,25 +78,41 @@ def main():
                      for folder in FOLDERS for path in (RUST / folder).glob("*.pr"))
     with ThreadPoolExecutor(WORKERS) as pool:
         rows = list(pool.map(lambda entry: verdict(compiler, entry), entries))
-    found = {entry: (kind, detail) for entry, kind, detail in rows if kind}
-    if write:
+    if not entries:
+        sys.exit("empty rejection corpus")
+    print(f"{sum(kind == 'library' for _, kind, _ in rows)} checked without an entry point")
+    claims = {entry: code for entry, kind, code in rows if kind == "claim"}
+    expected = {}
+    for line in CLAIMS.read_text().splitlines()[1:]:
+        entry, code = line.split("\t")
+        if entry in expected or not re.fullmatch(r"E60[0-9]{2}", code):
+            sys.exit(f"invalid library claim: {line}")
+        expected[entry] = code
+    print(f"{len(claims)} library certificate disagreements")
+    for entry in sorted(expected.keys() | claims.keys()):
+        if expected.get(entry) != claims.get(entry):
+            print(f"{entry}: listed {expected.get(entry)}, measured {claims.get(entry)}")
+    found = {entry: (kind, detail) for entry, kind, detail in rows if kind in (LEAK, REFUSAL)}
+    if write and not any(kind == LEAK for kind, _ in found.values()):
         lines = ["\t".join(COLUMNS)]
         lines += [f"{entry}\t{kind}\t{detail}" for entry, (kind, detail) in sorted(found.items())]
         TABLE.write_text("\n".join(lines) + "\n")
     listed = {}
     for line in TABLE.read_text().splitlines()[1:]:
-        entry, kind, _ = line.split("\t")
-        listed[entry] = kind
+        entry, kind, detail = line.split("\t")
+        if entry in listed or kind != REFUSAL:
+            sys.exit(f"invalid rejection exception: {entry}")
+        listed[entry] = (kind, detail)
     actual = {entry: kind for entry, (kind, _) in found.items()}
     leaks = sum(1 for kind in actual.values() if kind == LEAK)
     print(f"{len(entries)} files, {leaks} leaks, {len(actual) - leaks} refusals")
-    unlisted = sorted(entry for entry in actual if listed.get(entry) != actual[entry])
+    unlisted = sorted(entry for entry in actual if listed.get(entry) != found[entry])
     stale = sorted(entry for entry in listed if entry not in actual)
     for entry in unlisted:
         print(f"unlisted {actual[entry]}: {entry} ({found[entry][1]})")
     for entry in stale:
         print(f"no longer a {listed[entry]}, delete its row: {entry}")
-    if unlisted or stale:
+    if leaks or unlisted or stale or claims != expected:
         sys.exit(1)
 
 

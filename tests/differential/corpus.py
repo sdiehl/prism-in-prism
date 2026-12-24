@@ -1,7 +1,7 @@
 """Measure how much of the Rust checkout's library and programs the frontend accepts.
 
 Without `--write` the measure is a check: every entry must keep the status and
-the reasons the table records for it, and nothing may differ, crash or time out.
+the reasons the table records for it, and nothing may differ, fail to check or elaborate, crash or time out.
 """
 
 from collections import Counter
@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT.parent / "prism"
@@ -29,7 +30,7 @@ COLUMNS = ["entry", "sets", "status", "checked", "rejected", "skipped", "errors"
 STATUSES = ["matched", "elaborated", "differs", "refused", "unchecked", "deadline", "crashed",
             "excluded"]
 # No table can excuse these.
-FAILURES = {"differs", "deadline", "crashed"}
+FAILURES = {"differs", "deadline", "crashed", "unchecked", "refused"}
 # Reasons that differ only in the name, type or offset they mention count as one.
 CLASSES = [
     "unbound name", "missing binding", "missing module", "unknown type or effect",
@@ -41,6 +42,7 @@ MODAL = re.compile(r"@ (noescape|once|portable)")
 INVALID = "invalid Core in "
 CALL = "unsupported Core call to "
 TYPE = "unsupported Core type "
+MANIFEST = "prism.toml"
 
 
 def labels(manifest):
@@ -50,6 +52,23 @@ def labels(manifest):
 
 def sources(folder):
     return sorted(str(path.relative_to(RUST)) for path in (RUST / folder).rglob("*.pr"))
+
+
+def roots(path):
+    """Name the packages an entry depends on, which the reference finds by itself."""
+    packages = [folder for folder in path.parents
+                if RUST in folder.parents and (folder / MANIFEST).is_file()][:1]
+    for package in packages:
+        wanted = tomllib.loads((package / MANIFEST).read_text()).get("dependencies", {})
+        for spec in wanted.values():
+            found = (package / spec["path"]).resolve() if isinstance(spec, dict) and "path" in spec else None
+            if found and found not in packages:
+                packages.append(found)
+    return [arg for package in packages[1:] for arg in ("--root", package / "src")]
+
+
+def frontend(command, path):
+    return [FRONTEND, command, "--lib", RUST / "lib", *roots(path), path]
 
 
 def classify(reason):
@@ -80,26 +99,46 @@ def run(command, folder, env=None, stdin=None):
                               text=True, errors="replace", timeout=DEADLINE_SECONDS)
     except subprocess.TimeoutExpired:
         return "deadline", "", ""
-    return ("crashed" if done.returncode < 0 else done.returncode), done.stdout, done.stderr
+    crashed = done.returncode < 0 or "Internal Error[" in done.stderr
+    return ("crashed" if crashed else done.returncode), done.stdout, done.stderr
 
 
 def compare(path, tools, folder):
     """Build the entry through both compilers and compare what the programs print."""
     compiler, bridge = tools
     folder.mkdir()
-    code, module, err = run([FRONTEND, "core", "--lib", RUST / "lib", path], folder)
+    code, module, err = run(frontend("core", path), folder)
     if code != 0:
         return code if isinstance(code, str) else "refused", classify(last_line(err))
     code, _, err = run([bridge, folder / "native"], folder, os.environ, module)
+    if isinstance(code, str):
+        return code, last_line(err)
     if code != 0:
         return "refused", "backend rejects the module: " + re.sub(r"\d+", "N", last_line(err))
-    if run([compiler, path, "-o", folder / "reference"], folder, os.environ)[0] != 0:
+    code, _, err = run([compiler, path, "-o", folder / "reference"], folder, os.environ)
+    if isinstance(code, str):
+        return code, last_line(err)
+    if code != 0:
         return "elaborated", "no reference build"
-    expected = run([folder / "reference"], folder, stdin="")[:2]
-    if expected[0] == "deadline":
-        return "elaborated", "reference run exceeds the deadline"
-    same = run([folder / "native"], folder, stdin="")[:2] == expected
-    return ("matched", None) if same else ("differs", "output differs from the reference")
+    # The process examples exercise real pipelines. An empty PATH causes
+    # races between missing children and broken pipes instead.
+    process_fixture = path.parent == RUST / "examples/fixtures/proc"
+    env = {"HOME": str(folder), "LC_ALL": "C", "TZ": "UTC",
+           "PATH": os.defpath if process_fixture else str(folder)}
+    expected = run([folder / "reference"], folder, env, stdin="")[:2]
+    observed = run([folder / "native"], folder, env, stdin="")[:2]
+    for side, result in (("reference", expected), ("native", observed)):
+        if isinstance(result[0], str):
+            return result[0], side
+    if observed == expected:
+        return "matched", None
+    if expected[0] != observed[0]:
+        return "differs", f"reference exit {expected[0]}, candidate exit {observed[0]}"
+    left, right = expected[1], observed[1]
+    offset = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                  min(len(left), len(right)))
+    return "differs", (f"stdout at {offset}: reference {left[offset:offset+80]!r}, "
+                       f"candidate {right[offset:offset+80]!r}")
 
 
 def last_line(text):
@@ -112,9 +151,12 @@ def measure(entry, tools, folder):
     row = dict.fromkeys(COLUMNS[3:9], 0)
     reasons = Counter()
     names = Counter()
-    if run([compiler, "check", path], folder)[0] != 0:
+    checked = run([compiler, "check", path], folder)[0]
+    if isinstance(checked, str):
+        return {**row, "status": checked, "reasons": reasons, "names": names}
+    if checked != 0:
         return {**row, "status": "excluded", "reasons": reasons, "names": names}
-    code, out, err = run([FRONTEND, "coverage", "--lib", RUST / "lib", path], folder)
+    code, out, err = run(frontend("coverage", path), folder)
     status = code if isinstance(code, str) else "elaborated"
     details = out.split("\n\n")[0].splitlines()[1:]
     for verdict, reason in (line.split("\t")[3:] for line in details):
@@ -134,9 +176,9 @@ def measure(entry, tools, folder):
         if not reasons:
             reasons[classify(last_line(err))] += 1
     if status == "elaborated":
-        code, out, err = run([FRONTEND, "core-coverage", "--lib", RUST / "lib", path], folder)
+        code, out, err = run(frontend("core-coverage", path), folder)
         program = False
-        for name, verdict, *reason in (line.split("\t") for line in out.splitlines()):
+        for name, verdict, *reason in (line.split("\t") for line in out.splitlines() if line):
             row[verdict] += 1
             program = program or name.endswith(".main")
             if reason:
@@ -187,14 +229,8 @@ def main():
     sets = {"lib": sources("lib"), "examples": sources("examples"),
             "sentinel": labels("sentinel_corpus.txt"), "corpus": labels("cost_manifest.txt")}
     entries = sorted({entry for members in sets.values() for entry in members})
-    with TemporaryDirectory() as temp, ThreadPoolExecutor(max((os.cpu_count() or 2) // 2, 1)) as pool:
+    with TemporaryDirectory() as temp, ThreadPoolExecutor(min(4, max((os.cpu_count() or 2) // 2, 1))) as pool:
         rows = dict(zip(entries, pool.map(lambda e: measure(e, tools, Path(temp)), entries)))
-        # A program that prints what its host scheduled can differ under the
-        # pool's load. A difference counts once it survives a run on its own.
-        alone = Path(temp) / "alone"
-        alone.mkdir()
-        for entry in [e for e, row in rows.items() if row["status"] == "differs"]:
-            rows[entry] = measure(entry, tools, alone)
     blocked = Counter(reason for row in rows.values() for reason in row["reasons"])
     lines = ["\t".join(COLUMNS)]
     for entry, row in rows.items():
@@ -203,7 +239,7 @@ def main():
         row["reasons"] = "; ".join(f"{reason} x{count}"
                                    for reason, count in sorted(row["reasons"].items()))
         lines.append("\t".join(str(row[column]) for column in COLUMNS))
-    if write:
+    if write and not any(row["status"] in FAILURES for row in rows.values()):
         TABLE.write_text("\n".join(lines) + "\n")
 
     print("set\tentries\t" + "\t".join(STATUSES))

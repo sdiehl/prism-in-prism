@@ -1,0 +1,36 @@
+-- | Host utilities are always invoked with literal argv, never a shell command.
+import Proc (Command, command, run_proc, collect, text, check)
+import Data.String (trim, starts_with)
+
+-- | Read an optional toolchain override.
+pub fn setting(name, fallback) =
+  let value = getenv(name)
+  if value == "" then
+    fallback
+  else
+    value
+
+-- | Run a child and retain diagnostics on failure.
+pub fn run(cmd : Command) =
+  let output = run_proc(\() -> collect(cmd))
+  match check(output) of
+    Ok(buf) =>
+      match text(buf) of
+        Some(s) => Ok(s)
+        None => Err("invalid output from {cmd.program}")
+    Err(status) =>
+      match text(output.err) of
+        Some(s) => Err("{cmd.program} {show(status)} {s}")
+        None => Err("{cmd.program} {show(status)}")
+
+-- | Invoke a host tool by absolute path.
+pub fn utility(program, arguments) = run(command(program, arguments))
+
+-- | Create a private working directory below the current directory.
+pub fn fresh(prefix : String) =
+  let made = utility("/usr/bin/mktemp", ["-d", "./{prefix}.XXXXXXXX"])?
+  let dir = trim(made)
+  if starts_with("./{prefix}.", dir) then
+    Ok(dir)
+  else
+    Err("invalid temporary directory")

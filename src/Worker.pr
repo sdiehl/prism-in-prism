@@ -1,8 +1,19 @@
 -- | Invoke the frontend from the same stage. The caller pins the worker path.
 import Proc (command, collect, run_proc, Capture, max_capture, check, text)
+import Data.List (concat_map, flatten)
 
-fn request(path, mode, source, lib) =
-  let base = command(path, [mode, "--lib", lib, source])
+-- | Collect one artifact from the matching frontend.
+pub fn artifact(path, mode, source, lib) =
+  artifact_within(path, mode, source, lib, [])
+
+-- | Collect one artifact, also searching the package directories in `roots`.
+pub fn artifact_within(path, mode, source, lib, roots) =
+  let searched = concat_map(\(dir) -> ["--root", dir], roots)
+  run_proc() fn
+    request(path, mode, flatten([["--lib", lib], searched, [source]]))
+
+fn request(path, mode, rest) =
+  let base = command(path, Cons(mode, rest))
   let outcome = collect({ base | stdout_policy = Capture(max_capture) })
   match check(outcome) of
     Ok(data) =>
@@ -25,4 +36,4 @@ pub fn load(general : Bool, source, lib) =
   if path == "" then
     Err("set PRISM_FRONTEND to the frontend executable")
   else
-    run_proc(\() -> request(path, mode, source, lib))
+    artifact(path, mode, source, lib)

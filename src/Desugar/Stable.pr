@@ -410,7 +410,7 @@ fn ladder_arm(f : Flight, ver : String) : Sp(Expr) =
   let lift = lifted(f, drop_until(ver, flight_vers(f)), minted_var("_v"))
   let whole = minted_call("Wire.wire_is_empty", [minted_var("_rest")])
   let checked = minted(EIf(whole, lift, minted_call("fail", [])))
-  minted(EMatch(minted_call("decode", [minted_var("_body")]), [
+  minted(EMatch(minted_call("Wire.decode", [minted_var("_body")]), [
       stable_tuple_arm("_v", "_rest", checked),
     ]))
 

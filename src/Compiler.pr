@@ -1,0 +1,179 @@
+-- | Installed compiler. Only explicit dumps expose intermediate artifacts.
+import Cli (
+  Command, Group, SubCmd, Parsed, ShowHelp, BadUsage, run_argv, arg_str,
+  arg_str_default, opt_str, opt_int, switch, build2, build3, build4, map_p
+)
+import Tool.Host (setting)
+import Tool.Tests (run_tests)
+import Tool.Bootstrap (bootstrap, bootstrap_tools)
+import Backend.Capture (capture)
+import Worker (artifact_within)
+import Tool.Package (on_disk, target)
+import Backend.Pipeline (emit_native_ir, link_ir)
+import Data.String (ends_with, starts_with)
+import Stage0 (compiler_version)
+
+type Request
+  = Build(String, String, String, Bool)
+  | TestFiles(String, Int)
+  | Bootstrap(Bool)
+  | Check(String)
+  | Dump(String, String, Bool)
+
+let default_timeout_ms = 10000
+
+fn build_request(s) = \(o) -> \(l) -> \(k) -> Build(s, o, l, k)
+
+fn options() =
+  let file = arg_str_default(
+      "FILE",
+      "Prism entry file or package directory (default the package here, else src/Main.pr)",
+      "",
+    )
+  let out = opt_str("output", "o", "PATH", "Executable path", "a.out")
+  let level =
+    opt_str("opt", "O", "LEVEL", "Clang optimization level (0 or 2)", "2")
+  let phase = arg_str("PHASE", "core, lowered or llvm")
+  let general = switch("general", "", "Use the general effect convention")
+  let save = switch("save-temps", "", "Retain Core, lowered and LLVM artifacts")
+  let build = build4(build_request, file, out, level, save)
+  let root = arg_str_default(
+      "PATH",
+      "Test file or directory (default src and tests)",
+      "",
+    )
+  let limit =
+    opt_int("timeout-ms", "", "MS", "Per-test deadline", default_timeout_ms)
+  let tests = build2(\(p) -> \(t) -> TestFiles(p, t), root, limit)
+  let smoke = switch("smoke", "", "Repeat only the multishot fixture")
+  let dump = build3(\(p) -> \(s) -> \(g) -> Dump(p, s, g), phase, file, general)
+  Command {
+    name = "prism",
+    about = "Compile Prism programs",
+    body = Group([
+        SubCmd { key = "test", about = "Run native tests", sub = tests },
+        SubCmd {
+          key = "bootstrap",
+          about = "Rebuild both tools and check the fixed point",
+          sub = map_p(\(s) -> Bootstrap(s), smoke)
+        },
+        SubCmd {
+          key = "build",
+          about = "Build a native executable",
+          sub = build
+        },
+        SubCmd {
+          key = "check",
+          about = "Check a module and its imports",
+          sub = map_p(\(s) -> Check(s), file)
+        },
+        SubCmd {
+          key = "dump",
+          about = "Print a compiler artifact",
+          sub = dump
+        },
+      ])
+  }
+
+fn frontend(source, mode) =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  if source /= "" && not(file_exists(source)) then
+    Err("{source}: file not found")
+  elif home == "" && getenv("PRISM_LIB") == "" then
+    Err("missing installation root, set PRISM_HOME or PRISM_LIB")
+  else
+    let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+    if not(file_exists(worker)) then
+      Err("missing frontend {worker}")
+    else
+      let aim = on_disk(worker, lib, \() -> target(source))?
+      if not(file_exists(aim.entry)) then
+        Err("{aim.entry}: file not found")
+      else
+        artifact_within(worker, mode, aim.entry, lib, aim.roots)
+
+fn dump(phase, source, general) =
+  if phase == "core" && not(general) then
+    frontend(source, "core")
+  elif phase == "lowered" || phase == "llvm" then
+    let document = frontend(source, if general then "lowered-general" else "lowered")?
+    if phase == "lowered" then
+      Ok(document)
+    else
+      emit_native_ir("reuse", document)
+  else
+    Err("expected core, lowered or llvm (--general applies after Core)")
+
+fn save_native(report, runtime, out, cc, level : String) =
+  capture("reuse", report, out)?
+  link_ir(runtime, out, cc, "-O{level}", None)
+
+-- Resolve the two sibling files once per stage. The workers stay separate,
+-- and the next stage reads its own manifest, lock and dependency bundles.
+fn build_tools() =
+  let home = getenv("PRISM_HOME")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let cc = setting("PRISM_CC", "clang")
+  let aim = on_disk(worker, lib, \() -> target("src/Main.pr"))?
+  let first = artifact_within(worker, "native", aim.entry, lib, aim.roots)?
+  save_native(first, runtime, "frontend", cc, "0")?
+  let second = artifact_within(worker, "native", "src/Compiler.pr", lib, aim.roots)?
+  save_native(second, runtime, "compiler", cc, "0")
+
+fn build(source, out, level, save) =
+  let home = getenv("PRISM_HOME")
+  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  let cc = setting("PRISM_CC", "clang")
+  if level /= "0" && level /= "2" then
+    Err("expected -O 0 or -O 2")
+  elif (out == "" || out == source || ends_with(".pr", out) || starts_with("-", out)) then
+    Err("invalid executable path {out}")
+  elif (not(
+        file_exists("{runtime}/libprism_rt.a")
+          && file_exists("{runtime}/libprism_libm.a"),
+      )) then
+    Err("missing runtime archives in {runtime}")
+  elif save then
+    let report = frontend(source, "native")?
+    save_native(report, runtime, out, cc, level)
+  else
+    let ir = dump("llvm", source, false)?
+    link_ir(runtime, out, cc, "-O{level}", Some(ir))
+
+fn execute(request) =
+  match request of
+    Check(source) =>
+      let _report = frontend(source, "check")?
+      Ok(())
+    Dump(phase, source, general) =>
+      let output = dump(phase, source, general)?
+      print(output)
+      Ok(())
+    Build(source, out, level, save) => build(source, out, level, save)
+    TestFiles(path, limit) => run_tests(path, limit)
+    Bootstrap(smoke) => bootstrap(smoke)
+
+let usage_error = 2
+
+fn cli_failure(message, code) =
+  eprintln(message)
+  exit(code)
+
+fn main() =
+  match args() of
+    [flag] if flag == "--version" => println("prism {compiler_version}")
+    [flag] if flag == bootstrap_tools =>
+      match build_tools() of
+        Ok(_) => ()
+        Err(msg) => cli_failure(msg, 1)
+    argv =>
+      match run_argv(options(), argv) of
+        ShowHelp(help) => println(help)
+        BadUsage(msg) => cli_failure(msg, usage_error)
+        Parsed(request) =>
+          match execute(request) of
+            Ok(_) => ()
+            Err(msg) => cli_failure(msg, 1)

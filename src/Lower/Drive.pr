@@ -1,58 +1,158 @@
--- | Explicit control stack for computations that can suspend. A work
--- request evaluates one thunk, optionally saving a packet consumer.
--- A delivery hands one packet to the most recent consumer. Only the
--- driver loops, always by a same-arity tail call.
-import Json (Json)
+-- | A suspended or completed step is itself a machine instruction.
+-- Save data frames for sequencing and queue suffixes. Only a user
+-- handler needs an arbitrary packet consumer.
+import Json (Json, JInt, JStr, JArr)
+import Data.List (map)
 import Lower.Terms (
-  ref, unit, flag, tuple, ret, closure, call, bound, unpack, cond, invoke, entry
+  ref, ret, closure, call, bound, invoke, entry, term, select, alternative
 )
 
 let loop_name = "$lower.drive"
 
--- | Deliver a completed or suspended packet.
-pub fn deliver(packet : Json) = ret(tuple([flag(true), packet, flag(false), unit]))
+type CommandLayout = CommandLayout(String, Int, Int)
+
+let pair_fields = 2
+
+let apply_fields = 3
+
+let suspension_fields = 5
+
+let returned = CommandLayout("$lower.returned", 0, 1)
+
+let suspended = CommandLayout("$lower.suspended", 1, suspension_fields)
+
+let transfer_tag = 2
+
+let transfer = CommandLayout("$lower.transfer", transfer_tag, 1)
+
+let install_tag = 3
+
+let install = CommandLayout("$lower.install", install_tag, pair_fields)
+
+let sequence_tag = 4
+
+let sequence = CommandLayout("$lower.bind", sequence_tag, pair_fields)
+
+let apply_arrow_tag = 5
+
+let apply_arrow = CommandLayout("$lower.apply", apply_arrow_tag, apply_fields)
+
+let handler_frame_tag = 6
+
+let handler_frame =
+  CommandLayout("$lower.handler", handler_frame_tag, pair_fields)
+
+let next_frame_tag = 7
+
+let next_frame = CommandLayout("$lower.next", next_frame_tag, pair_fields)
+
+let suffix_tag = 8
+
+let suffix = CommandLayout("$lower.suffix", suffix_tag, pair_fields)
+
+let stop_tag = 9
+
+let stop = CommandLayout("$lower.stop", stop_tag, 0)
+
+fn layout(l) =
+  let CommandLayout(name, tag, arity) = l
+  (name, JArr([JInt(tag), JInt(arity)]))
+
+-- | Layouts checked by the post-effect reader.
+pub fn layouts() =
+  map(layout, [
+      returned,
+      suspended,
+      transfer,
+      install,
+      sequence,
+      apply_arrow,
+      handler_frame,
+      next_frame,
+      suffix,
+      stop,
+    ])
+
+fn make(l, fields) =
+  let CommandLayout(name, tag, _) = l
+  term("Ctor", [JStr(name), JInt(tag), JArr(fields)])
+
+fn arm(l, names, body) =
+  let CommandLayout(name, _, _) = l
+  alternative(term("Ctor", [JStr(name), JArr(map(JStr, names))]), body)
+
+-- | Complete without allocating a suspension payload.
+pub fn done(v : Json) = ret(make(returned, [v]))
+
+-- | Suspend with an immutable queue and the existing cleanup obligation.
+pub fn pending(op, args, skip, resume, abort) =
+  ret(make(suspended, [op, args, skip, resume, abort]))
+
+-- | Eliminate a delivered packet at a prompt.
+pub fn packet(v, complete, dispatch) =
+  select(v, [
+      arm(returned, ["value"], complete),
+      arm(suspended, ["op", "args", "skip", "resume", "abort"], dispatch),
+    ])
 
 -- | A tail transfer leaves the current continuation unchanged.
-pub fn jump(action : Json) =
-  ret(tuple([flag(false), closure([], action), flag(false), unit]))
+pub fn jump(action : Json) = ret(make(transfer, [closure([], action)]))
 
--- | Evaluate the action before running the consumer on its packet.
+-- | Install a packet consumer before evaluating the action.
 pub fn push(action : Json, consumer : Json) =
-  ret(tuple([flag(false), closure([], action), flag(true), consumer]))
+  ret(make(install, [closure([], action), consumer]))
+
+-- | Save the continuation itself, without a second closure to call it.
+pub fn chain(action : Json, x : String, body : Json) =
+  ret(make(sequence, [closure([], action), closure([x], body)]))
+
+-- | Pass the answer directly to a queued arrow and remember the suffix.
+pub fn arrow() = ret(make(apply_arrow, [ref("arrow"), ref("answer"), ref("rest")]))
 
 fn again(action, stack) =
   bound(action, "command", call(loop_name, [ref("command"), stack]))
 
-fn pop() =
-  unpack(
-      ref("stack"),
-      ["present", "consumer", "rest"],
-      cond(
-          ref("present"),
-          again(invoke(ref("consumer"), [ref("payload")]), ref("rest")),
-          ret(ref("payload")),
+fn pop(sequence_name, append_name) =
+  let step = ref("instruction")
+  let rest = ref("rest")
+  select(ref("stack"), [
+      arm(
+          next_frame,
+          ["next", "rest"],
+          again(call(sequence_name, [step, ref("next")]), rest),
         ),
-    )
-
-fn advance() =
-  let saved = tuple([flag(true), ref("frame"), ref("stack")])
-  bound(
-      cond(ref("save"), ret(saved), ret(ref("stack"))),
-      "pending",
-      again(invoke(ref("payload"), []), ref("pending")),
-    )
-
--- | Every action returns to this loop before the next action runs.
-pub fn driver_entry() =
-  entry(
-      loop_name,
-      ["instruction", "stack"],
-      unpack(
-          ref("instruction"),
-          ["ready", "payload", "save", "frame"],
-          cond(ref("ready"), pop(), advance()),
+      arm(
+          suffix,
+          ["remaining", "rest"],
+          again(call(append_name, [step, ref("remaining")]), rest),
         ),
-    )
+      arm(
+          handler_frame,
+          ["consumer", "rest"],
+          again(invoke(ref("consumer"), [step]), rest),
+        ),
+      arm(stop, [], ret(step)),
+    ])
 
--- | Run a closed computation to its final packet.
-pub fn drive(action : Json) = again(action, tuple([flag(false), unit, unit]))
+-- Materialize the saved frame before applying the action. Its two fields
+-- fit the consumed instruction, so reuse need not cross an opaque call.
+fn save_frame(l, action) =
+  let saved = make(l, [ref("frame"), ref("stack")])
+  bound(ret(saved), "pending", again(action, ref("pending")))
+
+-- | Each transition returns to the same tail loop, including queue replay.
+pub fn driver_entry(sequence_name, append_name) =
+  let stack = ref("stack")
+  let action = invoke(ref("action"), [])
+  entry(loop_name, ["instruction", "stack"], select(ref("instruction"), [
+      arm(sequence, ["action", "frame"], save_frame(next_frame, action)),
+      arm(transfer, ["action"], again(action, stack)),
+      arm(apply_arrow, ["arrow", "answer", "frame"], save_frame(suffix, invoke(ref("arrow"), [
+          ref("answer"),
+        ]))),
+      arm(install, ["action", "frame"], save_frame(handler_frame, action)),
+      alternative(JStr("Wild"), pop(sequence_name, append_name)),
+    ]))
+
+-- | Run until no pending consumer remains.
+pub fn drive(action : Json) = again(action, make(stop, []))

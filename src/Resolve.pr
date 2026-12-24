@@ -4,13 +4,13 @@ import Data.Name (Binder, fresh_binder, render_binder)
 import Data.String (str_join)
 import Data.List (..)
 import Data.Map (map_empty, map_from_list, map_lookup, map_insert)
-import Data.Maybe (is_none)
+import Data.Maybe (is_none, is_some, unwrap_or)
 import Data.Set (set_from_list, set_member)
 import Data.Foldable (elem, length, all, any)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children, expr_rebuild)
 import Parser (parse_source_items)
-import Path (path, parent, path_str, stem)
+import Path (path, parent, path_str, stem, components)
 
 -- | A parsed dependency and its module identity.
 pub type ModuleSource = ModuleSource { path: String, items: List(Item) }
@@ -50,7 +50,25 @@ fn import_path(i : Item) : List(List(String)) =
     IImport { path = parts, .. } => [parts]
     _ => []
 
-type Roots = Roots { project: String, library: String }
+-- | Where modules are found besides the entry's own directory: the library
+-- root, and the source directories of the packages the entry depends on.
+pub type Search = Search {
+  library: String,
+  packages: List(String)
+} deriving (Eq, Show)
+
+type Roots = Roots { project: String, library: String, packages: List(String) }
+
+-- The first package directory that holds a module.
+fn packaged(dirs : List(String), rel : String) : Option(String) ! {FileSystem} =
+  match dirs of
+    [] => None
+    dir :: rest =>
+      let file = "{dir}/{rel}.pr"
+      if file_exists(file) then
+        Some(file)
+      else
+        packaged(rest, rel)
 
 fn loaded(key : String, modules : List(ModuleSource)) =
   match modules of
@@ -82,13 +100,23 @@ fn load(
   else
     let rel = str_join("/", parts)
     let local = "{roots.project}/{rel}.pr"
+    let bundled = "{roots.library}/packages/{rel}.pr"
+    -- A distribution can carry source packages alongside the standard
+    -- library. Project modules take precedence, then the packages the project
+    -- depends on. Standard imports stay closed.
+    let project =
+      not(standard) && file_exists(local) && not(names_itself(local, parts))
+    let dependency =
+      packaged(if standard || project then [] else roots.packages, rel)
     let builtin =
-      standard || not(file_exists(local)) || names_itself(local, parts)
+      standard || not(project || is_some(dependency) || file_exists(bundled))
     let file =
       if builtin then
         "{roots.library}/std/{rel}.pr"
-      else
+      elif project then
         local
+      else
+        unwrap_or(bundled, dependency)
     if not(file_exists(file)) then
       reject("missing module {key}")
     else
@@ -109,7 +137,7 @@ fn load(
 -- | Load the transitive imports of a parsed entry file.
 pub fn read_sources(
   file : String,
-  lib : String,
+  search : Search,
   items : List(Item),
   implicit : List(Item)
 ) : Result(Sources, String) ! {FileSystem} =
@@ -122,19 +150,33 @@ pub fn read_sources(
           None => "."
       let key =
         match stem(p) of
-          Some(name) => name
+          Some(name) =>
+            -- A nested library entry can import another module with its stem.
+            match path("{search.library}/std") of
+              Ok(base) =>
+                let prefix = components(base)
+                let dirs = reverse(drop(1, reverse(components(p))))
+                if take(length(prefix), dirs) == prefix then
+                  str_join(".", append(drop(length(prefix), dirs), [name]))
+                else
+                  name
+              Err(_) => name
           None => file
       let empty = Sources { entry = key, modules = [], library = [] }
-      attempt(\() -> load_roots(root, lib, implicit, items, empty))
+      attempt(\() -> load_roots(root, search, implicit, items, empty))
 
 fn load_roots(
   root : String,
-  lib : String,
+  search : Search,
   implicit : List(Item),
   items : List(Item),
   empty : Sources
 ) : Sources ! {FileSystem, Refusal} =
-  let roots = Roots { project = root, library = lib }
+  let roots = Roots {
+    project = root,
+    library = search.library,
+    packages = search.packages
+  }
   let base = foldl(
       \(acc, child) -> load(child, roots, [], acc, true),
       empty,
@@ -246,21 +288,29 @@ fn add_opened(
       map_insert(name, None, index)
     _ => index
 
--- | Assemble the global names visible in a module. An implicit import
--- yields to every explicit one, so only names within one group can clash.
+-- | Assemble the global names visible in a module. The imports come in
+-- tiers and a name yields to every earlier tier, so only the names of one
+-- tier can clash.
 pub fn module_scope(
   own : List((String, String)),
-  opened : List((String, String)),
-  implicit : List((String, String)),
+  tiers : List(List((String, String))),
   available : List(String)
 ) : Names =
-  let explicit = foldl(add_opened, map_empty, opened)
-  let fallback = filter(\(p) -> is_none(map_lookup(fst(p), explicit)), implicit)
   Names {
     own = map_from_list(reverse(own)),
-    opened = foldl(add_opened, explicit, fallback),
+    opened = foldl(add_tier, map_empty, tiers),
     available = set_from_list(available)
   }
+
+fn add_tier(
+  index : Map(String, Option(String)),
+  tier : List((String, String))
+) : Map(String, Option(String)) =
+  foldl(
+      add_opened,
+      index,
+      filter(\(p) -> is_none(map_lookup(fst(p), index)), tier),
+    )
 
 type Scope = Scope { locals: List(Binder(Local)), globals: Names }
 
@@ -483,5 +533,32 @@ fn resolve_decl(
   s : Scope
 ) : (Decl, Bool) ! {Refusal, Fresh} =
   let (d, k) = pair
-  let (ps, body) = params(d.params, d.body, s)
-  (Decl { ..d, name = reference(d.name, s), params = ps, body = body }, k)
+  let bs = bindings(map(\(p) -> p.name, d.params))
+  let inner = extend(s, bs)
+  let ps = map(rename_param, zip(d.params, bs))
+  let body = resolve_expr(d.body, inner)
+  let pre = map(\(e) -> resolve_expr(e, inner), d.reqs)
+  let post = map(\(c) -> resolve_post(c, inner), d.enss)
+  let measure =
+    match d.measure of
+      None => None
+      Some(e) => Some(resolve_expr(e, inner))
+  (
+      Decl {
+        ..d,
+        name = reference(d.name, s),
+        params = ps,
+        body = body,
+        reqs = pre,
+        enss = post,
+        measure = measure
+      },
+      k,
+    )
+
+fn resolve_post(c : Ensure, s : Scope) =
+  let binder = fresh_local(c.binder)
+  Ensure {
+    binder = render_binder(binder),
+    expr = resolve_expr(c.expr, extend(s, [binder]))
+  }

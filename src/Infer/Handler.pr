@@ -19,17 +19,29 @@ import Infer.Eligibility (qual_value, field_writes)
 -- An open row prevents partial discharge of any label.
 type OpSet = OKnown(List(String)) | OAll
 
-type OpUses = OpUses { known: List((String, OpSet)), open_row: Bool }
+-- Each mask bypasses one enclosing handler for its own effect. Remember
+-- these uses independently of ordinary calls in the same expression.
+type Bypass = Bypass { name: String, ops: OpSet, depth: Int }
 
-let uses_none : OpUses = OpUses { known = [], open_row = false }
+type OpUses = OpUses {
+  skipped: List(Bypass),
+  known: List((String, OpSet)),
+  open_row: Bool
+}
 
-let uses_open : OpUses = OpUses { known = [], open_row = true }
+let uses_none : OpUses = OpUses { skipped = [], known = [], open_row = false }
+
+let uses_open : OpUses = OpUses { skipped = [], known = [], open_row = true }
 
 fn uses_op(effect_name : String, op : String) : OpUses =
-  OpUses { known = [(effect_name, OKnown([op]))], open_row = false }
+  OpUses {
+    skipped = [],
+    known = [(effect_name, OKnown([op]))],
+    open_row = false
+  }
 
 fn uses_all(effect_name : String) : OpUses =
-  OpUses { known = [(effect_name, OAll)], open_row = false }
+  OpUses { skipped = [], known = [(effect_name, OAll)], open_row = false }
 
 fn opset_get(
   effect_name : String,
@@ -82,6 +94,7 @@ fn known_merge(
 
 fn uses_merge(a : OpUses, b : OpUses) : OpUses =
   OpUses {
+    skipped = append(a.skipped, b.skipped),
     known = known_merge(a.known, b.known),
     open_row = a.open_row || b.open_row
   }
@@ -90,7 +103,7 @@ fn uses_merge(a : OpUses, b : OpUses) : OpUses =
 -- handler's dynamic extent, so its effects leave the evidence. Openness stays:
 -- an unclassifiable call is unclassifiable at every depth.
 fn uses_minus(u : OpUses, discharged : List(String)) : OpUses =
-  OpUses { known = known_minus(u.known, discharged), open_row = u.open_row }
+  { u | known = known_minus(u.known, discharged) }
 
 fn known_minus(
   known : List((String, OpSet)),
@@ -145,9 +158,19 @@ pub fn body_op_uses(
     EMask(written, value) =>
       let effect_name = nominal_name(written, type_scope(env))
       let uses = body_op_uses(value, env)
-      match opset_get(effect_name, uses.known) of
-        Some(_) => uses
-        None => uses_merge(uses, uses_all(effect_name))
+      let moved = map(
+          \(b : Bypass) -> if b.name == effect_name then { b | depth = b.depth + 1 } else b,
+          uses.skipped,
+        )
+      let bypass =
+        match opset_get(effect_name, uses.known) of
+          Some(ops) => ops
+          None => OAll
+      OpUses {
+        known = known_minus(uses.known, [effect_name]),
+        skipped = Cons(Bypass { name = effect_name, ops = bypass, depth = 1 }, moved),
+        open_row = uses.open_row
+      }
     EIf(cond, yes, no) =>
       uses_merge(
           body_op_uses(cond, env),
@@ -212,12 +235,38 @@ fn handled_op_uses(
   env : List(EnvEntry)
 ) : OpUses ! {Solve(Sol), TcFail} =
   let inner = body_op_uses(body, env)
-  let discharged =
+  let remaining =
     if partial then
-      partial_discharged(arms, inner, env)
+      let covered = covered_by_effect(arms, env)
+      let residual = map(\(p) -> subtract_ops(p, covered), inner.known)
+      { inner | known = residual }
     else
-      handled_effects(arms, env)
-  uses_merge(uses_minus(inner, discharged), handler_arms_op_uses(arms, env))
+      uses_minus(inner, handled_effects(arms, env))
+  let handled = handled_effects(arms, env)
+  let escaped = foldl(
+      \(acc, b) -> restore_mask(acc, b, handled),
+      { remaining | skipped = [] },
+      inner.skipped,
+    )
+  uses_merge(escaped, handler_arms_op_uses(arms, env))
+
+fn restore_mask(acc : OpUses, b : Bypass, handled) =
+  if not(string_member(b.name, handled)) then
+    { acc | skipped = Cons(b, acc.skipped) }
+  elif b.depth > 1 then
+    { acc | skipped = Cons({ b | depth = b.depth - 1 }, acc.skipped) }
+  else
+    { acc | known = opset_put(b.name, b.ops, acc.known) }
+
+fn subtract_ops(
+  pair : (String, OpSet),
+  covered : List((String, List(String)))
+) =
+  let (name, ops) = pair
+  match (ops, filter(\(p) -> fst(p) == name, covered)) of
+    (OKnown(used), [(_, handled)]) =>
+      (name, OKnown(filter(\(op) -> not(string_member(op, handled)), used)))
+    _ => pair
 
 fn exprs_op_uses(
   xs : List(Sp(Expr)),
@@ -262,6 +311,8 @@ fn handler_arms_op_uses(
       let own =
         match arm of
           HReturn(_name, body) => body_op_uses(body, env)
+          HOp(_, _, k, Sp { node = ECall(Sp { node = EVar(f), .. }, args), .. }) if k == f =>
+            exprs_op_uses(args, env)
           HOp(_op, _params, _resume, body) => body_op_uses(body, env)
           HOnce(_op, _params, body) => body_op_uses(body, env)
           HVal(_op, init) => body_op_uses(init, env)

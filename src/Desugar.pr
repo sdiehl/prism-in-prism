@@ -7,7 +7,9 @@ import Desugar.Paths (clear_paths)
 import Desugar.Views (clear_views)
 import Desugar.Synonyms (clear_synonyms)
 import Desugar.Stable (clear_stable)
-import Data.List (reverse, foldl, foldr, map, filter, append, concat_map, drop)
+import Data.List (
+  reverse, foldl, foldr, map, filter, append, concat_map, drop, take, zip
+)
 import Data.Foldable (any, length, elem)
 
 fn lower_expr(e : Sp(Expr)) : Sp(Expr) =
@@ -399,16 +401,57 @@ fn completed(tree : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
 -- Fill the arguments a call leaves to the defaults of its callee, and put
 -- the ones it names in the order the callee declares.
 fn supplied(e : Sp(Expr), known : List((String, List(Param)))) : Sp(Expr) =
-  let inner =
-    match e.node of
-      ELet(name, value, rest) =>
-        [supplied(value, known), supplied(rest, shadowed(name, known))]
-      ELam(params, _) =>
-        let visible =
-          foldr(\(p : Param, ks) -> shadowed(p.name, ks), known, params)
-        map(\(child) -> supplied(child, visible), expr_children(e))
-      _ => map(\(child) -> supplied(child, known), expr_children(e))
+  let inner = map(
+      \(pair) -> supplied(fst(pair), foldr(shadowed, known, snd(pair))),
+      zip(expr_children(e), bound(e)),
+    )
   completed(expr_rebuild(e, inner), known)
+
+fn pat_binders(p : Sp(Pat)) : List(String) =
+  match p.node of
+    PVar(n) => [n]
+    PCtor(_, ps) | PTuple(ps) | POr(ps) => concat_map(pat_binders, ps)
+    PRecord(_, fs, _) => concat_map(\(f : PatField) -> pat_binders(f.pat), fs)
+    _ => []
+
+fn arm_bound(a : Arm) : List(List(String)) =
+  let names = pat_binders(a.pat)
+  match a.guard of
+    Some(_) => [names, names]
+    None => [names]
+
+fn handler_bound(a : HandlerArm) : List(String) =
+  match a of
+    HReturn(n, _) => [n]
+    HOp(_, ns, k, _) => Cons(k, ns)
+    HOnce(_, ns, _) | HNever(_, ns, _) => ns
+    HVal(_, _) | HFinally(_) => []
+
+-- The names in scope for each qualifier, and for whatever follows the last.
+fn qual_bound(qs : List(Qual), seen : List(String)) : List(List(String)) =
+  match qs of
+    [] => [seen]
+    QGuard(_) :: rest => Cons(seen, qual_bound(rest, seen))
+    QBind(n, _) :: rest => Cons(seen, qual_bound(rest, Cons(n, seen)))
+
+-- The names an expression binds over each of its children, in the order
+-- expr_children lists them. A name bound here hides a function of the same
+-- name for that child.
+fn bound(e : Sp(Expr)) : List(List(String)) =
+  match e.node of
+    ELet(n, _, _) | EVarDecl(n, _, _) => [[], [n]]
+    ELam(ps, _) =>
+      let names = map(\(p : Param) -> p.name, ps)
+      map(\(_) -> names, expr_children(e))
+    EMatch(_, arms) => Cons([], concat_map(arm_bound, arms))
+    EHandle(_, arms, _) => Cons([], map(handler_bound, arms))
+    ENamedHandle(n, _, arms) => Cons([n], map(handler_bound, arms))
+    ETryCatch(_, arms) => Cons([], map(\(a : CatchArm) -> a.binders, arms))
+    EFor(n, _, qs, _) => Cons([], qual_bound(qs, [n]))
+    EComp(_, n, _, qs) =>
+      let scopes = qual_bound(qs, [n])
+      append(drop(length(qs), scopes), Cons([], take(length(qs), scopes)))
+    _ => map(\(_) -> [], expr_children(e))
 
 fn expand_expr(e : Sp(Expr), cells : List(String)) : Sp(Expr) =
   let inner =

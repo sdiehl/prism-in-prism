@@ -3,46 +3,69 @@ import Lowered (..)
 import Ownership.Names (unique)
 import Ownership.Balance (balanced)
 import Ownership.Borrow (infer)
+import Ownership.Calls (eligible)
 import Ownership.Insert (own_entry, own_lambda)
 import Ownership.Reuse (reuse)
 import Data.List (map)
+import Data.Set (set_size, set_from_list)
+import Data.Foldable (length)
 import Refusal (attempt, reject)
 
-fn optimize(mode, b) =
-  if mode == "reuse" then
-    reuse(b)
-  else
-    b
+-- | Each direct symbol must have exactly one calling convention.
+pub fn prepare(raw : Program) =
+  let names = map(\(f : Entry) -> f.name, raw.entries)
+  if not(set_size(set_from_list(names)) == length(names)) then
+    reject("duplicate direct entry")
+  unique(raw)
 
-fn entry(info, mode, f : Entry) =
-  let b = optimize(mode, own_entry(info, f))
-  Entry {
-    name = f.name,
-    params = f.params,
-    body = balanced(info, f.params, [], b)
-  }
+-- | Insert explicit transfers using the same convention at calls and definitions.
+pub fn insert_program(info, p : Program) =
+  let entries =
+    map(\(f : Entry) -> { f | body = own_entry(info, f) }, p.entries)
+  let lifted =
+    map(\(f : Lifted) -> { f | body = own_lambda(info, f) }, p.lambdas)
+  { p | entries = entries, lambdas = lifted }
 
-fn lifted(info, mode, f : Lifted) =
-  let b = optimize(mode, own_lambda(info, f))
-  Lifted {
-    id = f.id,
-    captures = f.captures,
-    params = f.params,
-    body = balanced(info, f.params, f.captures, b)
-  }
+-- | Recycle compatible shells after the last use of their previous contents.
+pub fn reuse_program(p : Program) =
+  let entries = map(\(f : Entry) -> { f | body = reuse(f.body) }, p.entries)
+  let lifted = map(\(f : Lifted) -> { f | body = reuse(f.body) }, p.lambdas)
+  { p | entries = entries, lambdas = lifted }
 
-fn transform(mode, raw, pure) =
+fn check_entry(info, f : Entry) =
+  balanced(info, f.params, [], f.body)
+  f
+
+fn check_lambda(info, f : Lifted) =
+  balanced(info, f.params, f.captures, f.body)
+  f
+
+-- | Check the finished program independently of insertion and reuse.
+pub fn verify_program(info, p : Program) =
+  let entries = map(\(f) -> check_entry(info, f), p.entries)
+  let lifted = map(\(f) -> check_lambda(info, f), p.lambdas)
+  { p | entries = entries, lambdas = lifted }
+
+fn transform(mode, raw, evidence) =
   if (not(mode == "reuse" || mode == "borrow" || mode == "conservative")) then
     reject("unknown ownership mode {mode}")
-  let p = unique(raw)
-  let info = infer(p, if mode == "conservative" then [] else pure)
-  Program {
-    layout = p.layout,
-    entries = map(\(f) -> entry(info, mode, f), p.entries),
-    lambdas = map(\(f) -> lifted(info, mode, f), p.lambdas),
-    strings = p.strings,
-    applications = p.applications
-  }
+  let p = prepare(raw)
+  let candidates =
+    match evidence of
+      _ if mode == "conservative" => []
+      Some(names) => names
+      None => eligible(p)
+  let info = infer(p, candidates)
+  let owned = insert_program(info, p)
+  let result =
+    if mode == "reuse" then
+      reuse_program(owned)
+    else
+      owned
+  verify_program(info, result)
 
--- | Apply a single consistent calling convention across the closed program.
-pub fn own(mode, raw, pure) = attempt(\() -> transform(mode, raw, pure))
+-- | Use the trusted facts bundled with a reference capture.
+pub fn own(mode, raw, pure) = attempt(\() -> transform(mode, raw, Some(pure)))
+
+-- | Derive eligibility from the actual operations after lowering.
+pub fn own_native(mode, raw) = attempt(\() -> transform(mode, raw, None))

@@ -5,6 +5,7 @@ import Syntax.Source (..)
 import Syntax.Codec (..)
 import Syntax.Ast (Item)
 import Desugar (expand_items)
+import Desugar.Reflect (splice_quotes)
 
 fn parse_written(text : String) : Result(List(Item), String) =
   match tokenize(text) of
@@ -18,7 +19,7 @@ fn parse_written(text : String) : Result(List(Item), String) =
 pub fn parse_source_items(text : String) : Result(List(Item), String) =
   match parse_written(text) of
     Err(message) => Err(message)
-    Ok(items) => Ok(expand_items(items))
+    Ok(items) => Ok(expand_items(splice_quotes(text, items)))
 
 -- | Encode a parsed source file as a surface document.
 pub fn surface(text : String) : Result(String, String) =

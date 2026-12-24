@@ -34,6 +34,11 @@ let derived_encode : Int = 1000
 
 let derived_decode : Int = 1500
 
+-- | Keep implicit printers in their own block of synthetic positions.
+pub fn display_span(index : Int) : Span =
+  let pos = derived_origin + derived_item_stride - 1 - index
+  Span { lo = pos, hi = pos + 1 }
+
 -- Number a generated body from the start of one block of a declaration.
 fn derived_placed(item : Int, block : Int, body : Sp(Expr)) : Sp(Expr) =
   let first =
@@ -99,10 +104,12 @@ fn type_variables(t : Ty) : List(String) =
     TyForall(_, body) => type_variables(body)
     _ => []
 
--- The fields in declaration order, each through its own instance.
+-- The fields in declaration order, each through its own instance. Derived
+-- code names a method by its class's module, since the deriving module may
+-- import a function of the same name.
 fn encoded_fields(n : Int) : Sp(Expr) =
   foldr(
-      \(i, rest) -> minted_call("Wire.wire_cat", [minted_call("encode", [minted_var("_f{i}")]), rest]),
+      \(i, rest) -> minted_call("Wire.wire_cat", [minted_call("Wire.encode", [minted_var("_f{i}")]), rest]),
       minted_var("Wire.wire_empty"),
       derive_indices(n),
     )
@@ -135,7 +142,7 @@ fn decoded_ctor(c : Ctor, start : String) : Sp(Expr) =
   foldr(\(i, body) -> decoded_field(start, i, body), result, derive_indices(n))
 
 fn decoded_field(start : String, i : Int, body : Sp(Expr)) : Sp(Expr) =
-  let read = minted_call("decode", [minted_var(remaining(start, i))])
+  let read = minted_call("Wire.decode", [minted_var(remaining(start, i))])
   let pair = PTuple([minted_pat(PVar("_a{i}")), minted_pat(PVar("_r{i + 1}"))])
   minted(EMatch(read, [minted_arm(pair, body)]))
 
@@ -206,7 +213,7 @@ fn json_member(key : String, value : Sp(Expr)) : Sp(Expr) =
   minted(ETuple([minted(EStr(key)), value]))
 
 fn json_written(p : (Int, String)) : Sp(Expr) =
-  json_member(snd(p), minted_call("to_json", [minted_var("_f{fst(p)}")]))
+  json_member(snd(p), minted_call("Json.to_json", [minted_var("_f{fst(p)}")]))
 
 -- One constructor is one object. A sum also names the variant it holds.
 fn to_json_arm(tagged : Bool, c : Ctor) : Arm =
@@ -239,7 +246,7 @@ fn json_read(c : Ctor) : Sp(Expr) =
   minted_ctor(
       c,
       map(
-          \(key) -> minted_call("from_json", [json_member_read(key)]),
+          \(key) -> minted_call("Json.from_json", [json_member_read(key)]),
           json_keys(c),
         ),
     )

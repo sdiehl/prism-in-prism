@@ -15,7 +15,9 @@ import Infer.Environment (
   want_t1_binding, want_instance, Global, Bound, Mutable, EnvEntry, BValue,
   BPending, BGlobals, BOperation, BInstance, string_member, Goal
 )
-import Infer.Annotation (tyname_get, ty_of, binder_index, tyvars_of)
+import Infer.Annotation (
+  tyname_get, nominal_name, ty_of, binder_index, tyvars_of
+)
 
 -- | Facts recorded while checking an expression.
 pub type Evidence
@@ -115,7 +117,7 @@ pub type Inferred = Inferred {
 
 -- | Turn a constraint into a class goal.
 pub fn goal_of(c : Constraint, names : List((String, VTy))) : Goal ! {Fresh} =
-  Goal { cls = c.cls, arg = ty_of(c.ty, names) }
+  Goal { cls = nominal_name(c.cls, names), arg = ty_of(c.ty, names) }
 
 -- | Declaration variables are numbered by first use in the written types.
 -- Keep parameter order for dispatch even though the comparison sorts the set.

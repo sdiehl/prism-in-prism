@@ -73,7 +73,8 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       tag(name)
       vector(source_type, args)
     TThunk(result) => source_type(result)
-    TFunction(_, params, result, row) =>
+    TFunction(ids, params, result, row) =>
+      write_items(source_binder(open_tails(t)), ids)
       tag("Fun")
       vector(source_type, params)
       write_row(row)
@@ -85,6 +86,9 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       write_items(\(_) -> tag("App"), args)
       source_type(head)
       write_items(source_type, args)
+
+fn source_binder(tails : List(Int)) =
+  \(id) -> if elem(id, tails) then let _ = tag("RowForall") in tag("r{id}") else let _ = tag("Forall") in type_name(id)
 
 fn named_type(field : (String, CoreType)) : Unit ! {Writer(Json)} =
   tag(fst(field))
@@ -493,7 +497,8 @@ pub fn document(
 ) : String ! {Refusal} =
   let data = filter(\(d) -> not(d.name == wired_nullable), declared)
   let functions = map(fst, entries)
-  let streams = map(\(f) -> linked_tokens(functions, f), functions)
+  let index = checked_index(functions)
+  let streams = map(\(f) -> linked_tokens(index, f), functions)
   let owners = set_from_list(map(\(op) -> op.owner, ops))
   let named = foldl(
       \(found, tokens) -> foldl(\(acc, t) -> note_owner(owners, acc, t), found, tokens),
@@ -522,7 +527,23 @@ pub fn document(
         [("schema", JStr("prism.typed-core/2")), ("declarations", JArr(tokens))]
   encode_document(JObj(Cons(("functions", JArr(records)), fields)))
 
-fn linked_tokens(fs : List(CoreFn), f : CoreFn) : List(Json) ! {Refusal} =
-  match verify_in(fs, f) of
+fn checked_index(functions) =
+  match function_index(functions) of
+    Err(problem) => reject(show(problem))
+    Ok(table) => table
+
+-- | Apply the same verification as a wire export without building the tokens.
+pub fn verify_linked(entries : List((CoreFn, Span))) : Unit ! {Refusal} =
+  let functions = map(fst, entries)
+  let index = checked_index(functions)
+  let _checked = map(\(f) -> require_valid(index, f), functions)
+  ()
+
+fn require_valid(fs : FunctionIndex, f : CoreFn) : Unit ! {Refusal} =
+  match verify_indexed(fs, f) of
     Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
-    Ok(_) => exec_writer(\() -> write_function(f))
+    Ok(_) => ()
+
+fn linked_tokens(fs : FunctionIndex, f : CoreFn) : List(Json) ! {Refusal} =
+  require_valid(fs, f)
+  exec_writer(\() -> write_function(f))

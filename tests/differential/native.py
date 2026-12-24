@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
-from shutil import which
+from shutil import copyfile, copytree, ignore_patterns, which
 import subprocess
 from time import monotonic
 
@@ -26,6 +26,29 @@ class Case:
     path: Path
     expected: bytes | None = None
     generated: bool = False
+    bridge_refusal: str | None = None
+
+
+def language_cases(folder):
+    # The stable bridge cannot validate a forall binder inside a data field.
+    # Demand its precise diagnostic AND execute both independent LLVM paths.
+    for name in ("list", "option", "rankn_church", "rankn_data_field", "rankn_rank3",
+                 "rankn_relay", "rankn_return", "forall_multi", "rowforall", "rowcapture",
+                 "rankn_effect_poly", "run/reflect"):
+        refusal = None
+        if name in ("rankn_church", "rankn_data_field"):
+            refusal = "Core backend exited 1 codegen: invalid typed Core data declaration"
+        yield Case("language/" + name, RUST / "tests/cases" / (name + ".pr"),
+                   bridge_refusal=refusal)
+    # The deck is a package entry. Both compilers need the same source roots.
+    deck = folder / "deck"
+    for package in ("spectra", "typst"):
+        copytree(RUST / "packages" / package / "src", deck, dirs_exist_ok=True,
+                 ignore=ignore_patterns("Main.pr"))
+    copyfile(RUST / "examples/spectra-deck/src/Main.pr", deck / "Main.pr")
+    yield Case("language/deck", deck / "Main.pr")
+    yield Case("language/imported", ROOT / "fixtures/project/Imported.pr")
+    yield Case("language/variance", RUST / "tests/fixtures/language/soundness/variance_callbacks.pr")
 
 
 def order_cases(folder):
@@ -93,7 +116,7 @@ def fingerprint(compiler):
     digest.update(version)
     digest.update(platform.platform().encode())
     digest.update(json.dumps(sorted(BUILD_ENV.items())).encode())
-    files = [compiler, Path(__file__), ROOT / "src/Refusal.pr", ROOT / "prism.toml"]
+    files = [compiler, Path(__file__), ROOT / "src/Refusal.pr", ROOT / "prism.pr"]
     for root in (ROOT / "fixtures", RUST / "lib", RUST / "runtime"):
         files.extend(sorted(p for p in root.rglob("*") if p.is_file()))
     for path in files:
@@ -119,7 +142,7 @@ def invoke(stage, command, cwd, data=b"", env=BUILD_ENV, program=False):
 
 
 def compare(case, tools, folder, stamp, witness, hits):
-    compiler, frontend, bridge = tools
+    compiler, frontend, bridge, installed = tools
     folder.mkdir()
     empty = folder / "empty"
     empty.mkdir()
@@ -151,10 +174,30 @@ def compare(case, tools, folder, stamp, witness, hits):
     module = invoke("frontend", [frontend, "core", "--lib", RUST / "lib", case.path],
                     empty, env=clean)
     candidate = folder / "candidate"
-    invoke("Core backend", [bridge, candidate], folder, module)
-    actual = execute("candidate", candidate)
-    if actual != expected:
-        raise RuntimeError(f"reference {expected!r}\n  candidate {actual!r}")
+    try:
+        invoke("Core backend", [bridge, candidate], folder, module)
+    except RuntimeError as exc:
+        if not installed or str(exc) != case.bridge_refusal:
+            raise
+    else:
+        if case.bridge_refusal:
+            raise RuntimeError("stale bridge exception")
+        actual = execute("candidate", candidate)
+        if actual != expected:
+            raise RuntimeError(f"reference {expected!r}\n  candidate {actual!r}")
+    if installed:
+        cc = os.environ.get("PRISM_CC", "clang")
+        runtime = installed / "runtime"
+        for route, flags in (("optimized", []), ("general", ["--general"])):
+            ir = invoke(route, [installed / "bin/prism", "dump", "llvm", case.path, *flags],
+                        empty, env=clean)
+            binary = folder / route
+            invoke("link " + route, [cc, "-Wno-override-module", "-O0", "-x", "ir", "-",
+                   "-x", "none", runtime / "libprism_rt.a", runtime / "libprism_libm.a",
+                   "-lm", "-pthread", "-o", binary], folder, ir)
+            observed = execute(route, binary)
+            if observed != expected:
+                raise RuntimeError(f"reference {expected!r}, {route} {observed!r}")
     if case.expected is not None and not case.generated:
         witness(case.name, json.loads(module), bridge, folder / "invalid")
 
@@ -162,6 +205,7 @@ def compare(case, tools, folder, stamp, witness, hits):
 def run(compiler, bridge, frontend, fixtures, groups, witness, folder, args):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-j", "--jobs", type=int, default=WORKERS)
+    parser.add_argument("--installed", type=Path, help="also check both installed LLVM routes")
     parser.add_argument("--cold", action="store_true", help="bypass reference cache")
     parser.add_argument("cases", nargs="*", help="fixture name, .pr path, or group")
     opts = parser.parse_args(args)
@@ -171,12 +215,17 @@ def run(compiler, bridge, frontend, fixtures, groups, witness, folder, args):
     for tool in tools:
         if not tool.is_file():
             parser.error(f"missing {tool}. Run just build core-backend first")
+    tools = (*tools, opts.installed.resolve() if opts.installed else None)
     start = monotonic()
-    cases = {n: Case(n, path, f"{value}\n".encode()) for n, (path, value) in fixtures.items()}
+    cases = {n: Case(n, path, value if isinstance(value, bytes) else f"{value}\n".encode()) for n, (path, value) in fixtures.items()}
     groups["fixtures"] = list(cases)
     generated = list(order_cases(folder))
     groups["order"] = [c.name for c in generated]
     cases.update({c.name: c for c in generated})
+    if opts.installed:
+        language = list(language_cases(folder))
+        groups["language"] = [c.name for c in language]
+        cases.update({c.name: c for c in language})
     groups["all"] = list(cases)
     selected = {}
     for key in opts.cases or ["all"]:

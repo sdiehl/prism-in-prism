@@ -24,7 +24,7 @@ export PATH="$work/bin:$PATH" PRISM_CC="$cc"
 for stage in 1 2; do
     tree="$work/build$stage"
     mkdir -p "$tree/home" "$tree/tmp"
-    cp -R src prism.toml "$tree/"
+    cp -R src prism.pr "$tree/"
     cp -R "$checkout/lib" "$tree/lib"
     (
         cd "$tree"

@@ -1,0 +1,33 @@
+-- | Insertion-ordered buckets for compilers without Data.MultiMap.
+import Data.Map (map_empty, map_lookup, map_insert, map_keys)
+import Data.List (reverse)
+
+-- | Values are stored in reverse order inside each bucket.
+opaque type MultiMap(k, v) = Buckets(Map(k, List(v)))
+
+-- | Empty reverse index.
+pub let multi_empty : MultiMap(k, v) = Buckets(map_empty)
+
+fn bucket(key : k, m : Map(k, List(v))) : List(v) given Ord(k) =
+  match map_lookup(key, m) of
+    None => []
+    Some(xs) => xs
+
+-- | Append an association.
+pub fn multi_insert(
+  k : k,
+  v : v,
+  m : MultiMap(k, v)
+) : MultiMap(k, v) given Ord(k) =
+  match m of
+    Buckets(b) => Buckets(map_insert(k, v :: bucket(k, b), b))
+
+-- | Values in insertion order.
+pub fn multi_lookup(k : k, borrow m : MultiMap(k, v)) : List(v) given Ord(k) =
+  match m of
+    Buckets(b) => reverse(bucket(k, b))
+
+-- | Keys in ascending order.
+pub fn multi_keys(borrow m) =
+  match m of
+    Buckets(b) => map_keys(b)

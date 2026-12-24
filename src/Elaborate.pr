@@ -9,9 +9,12 @@ import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
 import Data.Name (bound_name, name_id)
 import CoreWire (document)
 import Coverage (
-  ReportMode, CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitGeneral
+  ReportMode, CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitGeneral,
+  LowerOnly, GeneralOnly, EmitConfig
 )
-import Native (native_module)
+import Configure (config_steps, projection)
+import Native (native_module, lower_verified)
+import Json (encode)
 import Optimize.Trace (trace_documents, optimized_document)
 import Data.List (..)
 import Data.Foldable (length, any, elem)
@@ -302,7 +305,9 @@ fn packed(
   inputs : List(Comp)
 ) : Comp ! {Fresh, Refusal} =
   let TData(_, types) = ty else reject("unsaturated constructor {v.name}")
-  operands(zip_with(widen_closure, field_types(v, types), inputs)) fn(vs)
+  let fields = field_types(v, types)
+  let checked = zip_with(generalized, fields, inputs)
+  operands(zip_with(widen_closure, fields, checked)) fn(vs)
     construct(v, ty, vs)
 
 -- An operation of these effects that reaches the entry point unhandled
@@ -351,6 +356,8 @@ fn reference_value(
   match local_in(ctx.locals, key) of
     Some(x) =>
       match x.ty of
+        TThunk(TFunction(_ :: _, _, _, _)) if same_type(x.ty, ty) =>
+          comp(x.ty, Return(use_local(x)))
         TThunk(TFunction(ids, args, result, row)) =>
           let template = TThunk(TFunction([], args, result, row))
           let types = instantiation(ids, template, ty)
@@ -503,8 +510,22 @@ fn computed(
   inputs : List(Comp)
 ) : Comp ! {Fresh, Refusal} =
   let first = opened_callee(ctx, head, map(\(c : Comp) -> c.result, inputs))
+  let TThunk(TFunction(ids, params, result, row)) = first.result
+  else
+    reject("expected closure")
+  let checked = zip_with(generalized, params, inputs)
   let x = local("callee", first.result)
-  operands(inputs, \(vs) -> bind_result(first, x, apply_closure(x, vs)))
+  if is_nil(ids) then
+    operands(checked, \(vs) -> bind_result(first, x, apply_closure(x, vs)))
+  else
+    let held = map(\(c : Comp) -> c.result, checked)
+    let types = map(\(id) -> opened_at(id, zip(params, held)), ids)
+    let ty =
+      bind_parameters(ids, types, TThunk(TFunction([], params, result, row)))
+    let y = local("instance", ty)
+    let value = comp(ty, Return(Var(bound_name(x.binder), ty, types)))
+    operands(checked) fn(vs)
+      bind_result(first, x, bind_result(value, y, apply_closure(y, vs)))
 
 -- A closure that quantifies variables of its own is opened where it is
 -- called, at the types its operands give those variables. A variable no
@@ -821,6 +842,74 @@ fn partial_call(
         bind_result(first, x, closure(apply_closure(x, map(use_local, all))))
   foldr(\(p, k) -> bind_result(fst(p), snd(p), k), made, zip(inputs, held))
 
+-- The functions the compiler answers itself rather than calls.
+type Intrinsic
+  = Scalar
+  | Shown(Bool)
+  | Halved
+  | Faulted
+  | Negated
+  deriving (Eq)
+
+let intrinsics : Map(String, Intrinsic) =
+  map_from_list([
+      ("chr", Scalar),
+      ("ord", Scalar),
+      ("println", Shown(true)),
+      ("prim_println", Shown(true)),
+      ("print", Shown(false)),
+      ("prim_print", Shown(false)),
+      ("fst", Halved),
+      ("snd", Halved),
+      ("error", Faulted),
+      ("not", Negated),
+    ])
+
+-- A declaration or a local of the same spelling hides an intrinsic, as it
+-- hides a class method.
+fn intrinsic(ctx : Context, key : String) : Option(Intrinsic) =
+  if hidden(ctx, key) then
+    None
+  else
+    map_lookup(key, intrinsics)
+
+fn intrinsic_call(
+  ctx : Context,
+  named : (String, Intrinsic),
+  head : Term,
+  first : Comp,
+  ty : CoreType
+) : Comp ! {Fresh, Refusal} =
+  let (key, known) = named
+  match known of
+    Scalar =>
+      let x = local("scalar", first.result)
+      bind_result(
+          first,
+          x,
+          comp(
+              ty,
+              Return(
+                  if key == "chr" then AsChar(use_local(x)) else AsInt(use_local(x)),
+                ),
+            ),
+        )
+    Shown(line) => print_value(ctx, head, first, line)
+    Halved => pair_projection(key, first, ty)
+    Faulted =>
+      let x = local("fault", first.result)
+      bind_result(first, x, comp(ty, Trap(use_local(x))))
+    Negated =>
+      let b = local("flag", TBool)
+      bind_result(
+          first,
+          b,
+          comp(
+              TBool,
+              IfThenElse(use_local(b), pure_bool(false), pure_bool(true)),
+            ),
+        )
+
 fn applied(
   ctx : Context,
   head : Term,
@@ -843,37 +932,9 @@ fn applied(
         bind_result(first, x, invoke(ctx.evidence, Need(Render, first.result), [
             use_local(x),
           ]))
-    (EVar(key), [first]) if key == "chr" || key == "ord" =>
-      let x = local("scalar", first.result)
-      bind_result(
-          first,
-          x,
-          comp(
-              ty,
-              Return(
-                  if key == "chr" then AsChar(use_local(x)) else AsInt(use_local(x)),
-                ),
-            ),
-        )
-    (EVar(key), [first]) if key == "println" || key == "prim_println" =>
-      print_value(ctx, head, first, true)
-    (EVar(key), [first]) if key == "print" || key == "prim_print" =>
-      print_value(ctx, head, first, false)
-    (EVar(key), [first]) if key == "fst" || key == "snd" =>
-      pair_projection(key, first, ty)
-    (EVar(key), [first]) if key == "error" && not(hidden(ctx, key)) =>
-      let x = local("fault", first.result)
-      bind_result(first, x, comp(ty, Trap(use_local(x))))
-    (EVar(key), [first]) if key == "not" =>
-      let b = local("flag", TBool)
-      bind_result(
-          first,
-          b,
-          comp(
-              TBool,
-              IfThenElse(use_local(b), pure_bool(false), pure_bool(true)),
-            ),
-        )
+    (EVar(key), [first]) if not(intrinsic(ctx, key) == None) =>
+      let Some(known) = intrinsic(ctx, key) else reject("unknown intrinsic")
+      intrinsic_call(ctx, (key, known), head, first, ty)
     (EVar(key), _) if is_method(ctx, key) =>
       let Some(method) = named_method(ctx.evidence.rules, key)
       else
@@ -992,7 +1053,7 @@ fn fixed_binary(
   op : IntOp,
   lane : CoreType,
   vs : List(Value)
-) : Comp ! {Fresh, Refusal} =
+) : Comp ! {Fresh} =
   let width =
     if lane == word_type then
       "U64"
@@ -1164,7 +1225,7 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
     (EUnit, []) => pure_unit
     (EVar(key), []) => reference_value(ctx, key, ty)
     (EStr(s), []) => pure_text(s)
-    (EAnn(_, _), [inner]) => lower(ctx, inner)
+    (EAnn(_, _), [inner]) => generalized(ty, lower(ctx, inner))
     (ENeg(_), [child]) => negation(ctx, child, ty)
     (ETuple(_), items) =>
       let TTuple(ts) = ty else reject("expected tuple")
@@ -1298,8 +1359,9 @@ fn function_body(
       lets = h.lets,
       locals = params
     }
-  let answer = widen_closure(h.result, lower(ctx, h.body))
-  if not(answer.result == h.result) then
+  let answer =
+    widen_closure(h.result, generalized(h.result, lower(ctx, h.body)))
+  if not(same_type(answer.result, h.result)) then
     reject("Core result mismatch in {h.name}")
   -- The value of the entry point is not observable, so it is dropped
   -- and the entry point returns Unit.
@@ -1345,10 +1407,9 @@ fn check_item(i : Item) : Unit ! {Refusal} =
     } | IClass { .. } | IInstance { .. } | ISynonym { .. } | ICanonical { .. } =>
       ()
     IDecl { decl = d, declkind = kind, .. } if kind == "fn" || kind == "const" =>
-      -- A resource or totality claim is a static promise about the body
-      -- and leaves its meaning alone. A contract carries its own checks.
-      if not(is_nil(d.reqs)) || not(is_nil(d.enss)) then
-        reject("unsupported declaration {d.name}")
+      -- The checker has validated contract expressions separately from the
+      -- executable body. Compilation makes no claim that they hold.
+      ()
     _ => reject("unsupported Core item")
 
 fn available_layouts(
@@ -1401,6 +1462,11 @@ fn body_lines(
           Ok(_) => "{h.key}\telaborated"
       body_lines(scope, rest, Cons(line, lines))
 
+-- A local family replaces the prelude layout as a whole, including tags.
+fn unshadowed(input : ModuleInput) =
+  let owners = set_from_list(map(\(c) -> c.parent, input.owned))
+  filter(\(c) -> not(set_member(c.parent, owners)), input.wired)
+
 -- | Lower the checked declarations of one module to Core.
 pub fn elaborate_module(
   input : ModuleInput,
@@ -1414,7 +1480,7 @@ pub fn elaborate_module(
 
 fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
   let ops = input.ops
-  let wired = input.wired
+  let wired = unshadowed(input)
   let items = input.items
   let owned = input.owned
   let methods = input.implementations
@@ -1422,11 +1488,11 @@ fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
     let cs = append(owned, wired)
     let names = unique_strings(map(\(c) -> c.parent, cs))
     let data = available_layouts(names, cs)
-    let derives = available_derives(items, data, map(\(c) -> c.parent, owned))
+    let derives = available_derives(items, data)
     let found = append(
         map(
             fst,
-            providers(
+            plannable(
                 seed_rules(append(methods, input.methods)),
                 append(methods, input.methods),
               ),
@@ -1458,27 +1524,27 @@ fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
       }
     str_join("\n", reverse(body_lines(scope, fs, errors)))
   else
-    let _checked = map(check_item, items)
+    let _checked = map(\(site) -> check_item(snd(site)), items)
     emit_module(input, mode)
 
 fn method_header(seed : List(Rule), m : Implementation) : Header ! {Refusal} =
   header(seed, checked_body(m.input, m.info))
 
 -- An instance context names a class whose methods are known from the
--- instances that need no context. Those are planned first.
+-- instances that need no context. Those are planned first, and an instance
+-- that asks for more than the empty seed waits for the full pass.
 fn seed_rules(ms : List(Implementation)) : List(Rule) =
-  map(fst, providers([], ms))
+  map(fst, plannable([], ms))
 
 fn available_derives(
-  items : List(Item),
-  data : List(DataDef),
-  owners : List(String)
+  items : List((String, Item)),
+  data : List(DataDef)
 ) : List(Derived) =
   match items of
     [] => []
     i :: rest =>
-      let tail = available_derives(rest, data, owners)
-      match attempt(\() -> derive_specs([i], data, owners)) of
+      let tail = available_derives(rest, data)
+      match attempt(\() -> derive_specs([i], data)) of
         Ok(specs) => append(specs, tail)
         Err(_) => tail
 
@@ -1759,14 +1825,30 @@ fn opened(param : String, declared : Ty, t : CoreType) : CoreType =
 
 type Provider = Handwritten(Header) | Generated(Spec)
 
+-- Every instance of a program is planned against the full seed, and one
+-- that cannot be refuses the program by name.
 fn providers(
+  seed : List(Rule),
+  ms : List(Implementation)
+) : List((Rule, Provider)) ! {Refusal} =
+  match ms of
+    [] => []
+    m :: rest =>
+      let tail = providers(seed, rest)
+      match attempt(\() -> provider(seed, m)) of
+        Ok(p) => Cons(p, tail)
+        Err(why) => reject("instance {m.owner}: {why}")
+
+-- The instances `seed` is enough to plan. Seeding and the coverage report
+-- ask which instances are available, so one that is not is left out.
+fn plannable(
   seed : List(Rule),
   ms : List(Implementation)
 ) : List((Rule, Provider)) =
   match ms of
     [] => []
     m :: rest =>
-      let tail = providers(seed, rest)
+      let tail = plannable(seed, rest)
       match attempt(\() -> provider(seed, m)) of
         Ok(p) => Cons(p, tail)
         Err(_) => tail
@@ -1803,7 +1885,7 @@ fn emit_module(
   let items = input.items
   let checked = input.checked
   let owned = input.owned
-  let wired = input.wired
+  let wired = unshadowed(input)
   let methods = input.implementations
   let data = layouts(
       owned,
@@ -1813,7 +1895,7 @@ fn emit_module(
   let seed = seed_rules(append(methods, input.methods))
   let implementations = map(\(m) -> method_header(seed, m), methods)
   let manual = zip_with(instance_rule, methods, implementations)
-  let derives = derive_specs(items, data, map(\(c) -> c.parent, owned))
+  let derives = derive_specs(items, data)
   let visitors = visitors_of(derives)
   let specs = methods_of(derives)
   let extra =
@@ -1832,6 +1914,7 @@ fn emit_module(
   let imports = map(\(d) -> header(rules, known(d)), hir.library)
   match filter(\(f) -> f.name == "main", fs) of
     [f] if is_nil(f.params) => ()
+    _ if mode == EmitConfig => ()
     _ => reject("Core requires a main() without parameters")
   let derived = map(\(s) -> derive_body(s, rules), specs)
   let scope =
@@ -1873,11 +1956,29 @@ fn emit_module(
     match endless of
       [] => looped
       s :: _ => Cons((never_worker(), s), looped)
+  output_module(input, mode, data, program)
+
+fn output_module(input : ModuleInput, mode, data, program) =
+  let ops = input.ops
   match mode of
     EmitTrace => trace_documents(ops, data, program)
     EmitOptimized => optimized_document(ops, data, program)
+    LowerOnly | GeneralOnly =>
+      encode(
+          lower_verified(
+              mode == LowerOnly,
+              cell_names(input),
+              ops,
+              data,
+              program,
+            ),
+        )
     EmitNative => native_module(true, cell_names(input), ops, data, program)
     EmitGeneral => native_module(false, cell_names(input), ops, data, program)
+    EmitConfig =>
+      match projection(map(fst, program), config_steps()) of
+        Ok(json) => json
+        Err(message) => reject(message)
     _ => document(ops, data, program)
 
 fn cell_names(input : ModuleInput) : List(String) =

@@ -2,6 +2,7 @@
 -- Suspensions and callable closures are distinct even at arity zero.
 import Data.Name (Binder, Name, bound_name, fresh_binder)
 import Control.Fresh (Fresh)
+import Data.Map (map_lookup, map_empty, map_insert, map_member)
 import Data.List (..)
 import Data.Foldable (length, elem)
 import Unboxed (unboxed_product)
@@ -32,12 +33,6 @@ pub type CoreType
   | TNat(Int)
   deriving (Eq, Show)
 
--- | The field types of an unboxed product, in written order.
-pub fn unboxed_parts(t : CoreType) : Option(List(CoreType)) =
-  match t of
-    TData(name, ts) if unboxed_product(name) => Some(ts)
-    _ => None
-
 -- | Constructor tag and field order within a nominal type.
 pub type Variant = Variant {
   symbol: String,
@@ -57,6 +52,149 @@ pub type DataDef = DataDef {
   rows: List(Int),
   variants: List(Variant)
 }
+
+-- | A fresh binder paired with the type of its value.
+pub type Local = Local { binder: Binder(LocalSpace), ty: CoreType }
+
+-- | An operand that requires no computation before use.
+pub type Value
+  = UnitVal
+  | IntVal(Int)
+  | WordVal(Int)
+  | LongVal(Int)
+  | AsChar(Value)
+  | AsInt(Value)
+  | TextVal(String)
+  | Product(List(CoreType), List(Value))
+  | Unboxed(CoreType, List(Value))
+  | BoolVal(Bool)
+  | Var(Name(LocalSpace), CoreType, List(CoreType))
+  | Thunk(Comp)
+  | Packed(Variant, List(CoreType), List(Value))
+
+-- | A computation paired with its result type.
+pub type Comp = Comp { result: CoreType, node: CompNode }
+
+-- | Arithmetic and comparisons. The node that carries one selects the
+-- Int or the Float lane.
+pub type IntOp
+  = IntAdd
+  | IntSub
+  | IntMul
+  | IntEq
+  | IntLt
+  | IntDiv
+  | IntRem
+  | IntNe
+  | IntLe
+  | IntGe
+  | IntGt
+
+-- | How the backend invokes a runtime primitive: a pure call, a call
+-- that performs IO, a stream or random source operation, or an inline
+-- unary float operation.
+pub type Convention
+  = Call
+  | Effect
+  | Port
+  | Unary
+  deriving (Eq)
+
+-- | A runtime primitive named by its backend operation. The type
+-- arguments instantiate a polymorphic primitive.
+pub type BuiltinOp = BuiltinOp {
+  name: String,
+  convention: Convention,
+  types: List(CoreType),
+  params: List(CoreType),
+  result: CoreType
+} deriving (Eq)
+
+-- | A case alternative with its pattern bindings.
+pub type Branch
+  = Otherwise
+  | Whole(Local)
+  | Split(List(Local))
+  | Unpack(Variant, List(CoreType), List(Option(Local)))
+
+-- | The signature of an effect operation.
+pub type Operation = Operation {
+  name: String,
+  local_name: String,
+  owner: String,
+  variables: List(Int),
+  rows: List(Int),
+  arity: Int,
+  inputs: List(CoreType),
+  answer: CoreType,
+  grade: Option(String)
+}
+
+-- | A use of an operation at particular type arguments.
+pub type Request = Request { op: Operation, types: List(CoreType) }
+
+-- | The implementation of a handler clause.
+pub type ClauseBody = ClauseBody {
+  request: Request,
+  params: List(Local),
+  resume: Local,
+  body: Comp
+}
+
+-- | The computation underlying a typed Core expression. A handler lists,
+-- after its clauses, the operations of a handled effect it leaves to an
+-- outer handler.
+pub type CompNode
+  = Return(Value)
+  | Perform(Request, List(Value))
+  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List(Request), List(CoreEffect))
+  | Bind(Comp, Local, Comp)
+  | Mask(List(String), Comp)
+  | Force(Value)
+  | Lam(List(Int), List(Local), Comp)
+  | App(Comp, List(Value))
+  | IfThenElse(Value, Comp, Comp)
+  | IntPrim(IntOp, Value, Value)
+  | FloatPrim(IntOp, Value, Value)
+  | Negate(Value)
+  | Direct(String, List(CoreType), List(List(CoreEffect)), List(Value), List(CoreEffect))
+  | Switch(Value, List((Branch, Comp)))
+  | PrintInt(Value)
+  | PrintText(Value)
+  | BuiltinCall(BuiltinOp, List(Value))
+  | Trap(Value)
+  | Newline
+
+-- | A function with its binders, signature and checked body. The row is
+-- the one its callers see, and the body may perform less.
+pub type CoreFn = CoreFn {
+  rows: List(Int),
+  name: String,
+  variables: List(Int),
+  params: List(Local),
+  row: List(CoreEffect),
+  body: Comp
+}
+
+-- | A violation of the Core typing rules.
+pub type CoreError
+  = Unbound(Name(LocalSpace))
+  | ReusedBinder(Name(LocalSpace))
+  | WrongType(CoreType, CoreType)
+  | ExpectedThunk(CoreType)
+  | ExpectedFunction(CoreType)
+  | UnknownFunction(String)
+  | DuplicateFunction(String)
+  | InvalidRow(List(CoreEffect))
+  | WrongRow(List(CoreEffect), List(CoreEffect))
+  | WrongArity
+  deriving (Eq, Show)
+
+-- | The field types of an unboxed product, in written order.
+pub fn unboxed_parts(t : CoreType) : Option(List(CoreType)) =
+  match t of
+    TData(name, ts) if unboxed_product(name) => Some(ts)
+    _ => None
 
 -- | Substitute type arguments while leaving row parameters open.
 pub fn replace_types(env : List((Int, CoreType)), t : CoreType) : CoreType =
@@ -176,49 +314,12 @@ pub fn request_rows(r : Request) : List(CoreEffect) =
 pub fn field_types(v : Variant, args : List(CoreType)) : List(CoreType) =
   map(\(field) -> bind_parameters(v.params, args, field), v.fields)
 
--- | A fresh binder paired with the type of its value.
-pub type Local = Local { binder: Binder(LocalSpace), ty: CoreType }
-
 -- | Allocate a distinct local even when the display name is reused.
 pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
   Local { binder = fresh_binder(hint), ty = ty }
 
--- | An operand that requires no computation before use.
-pub type Value
-  = UnitVal
-  | IntVal(Int)
-  | WordVal(Int)
-  | LongVal(Int)
-  | AsChar(Value)
-  | AsInt(Value)
-  | TextVal(String)
-  | Product(List(CoreType), List(Value))
-  | Unboxed(CoreType, List(Value))
-  | BoolVal(Bool)
-  | Var(Name(LocalSpace), CoreType, List(CoreType))
-  | Thunk(Comp)
-  | Packed(Variant, List(CoreType), List(Value))
-
 -- | Reference a local by its lexical identity.
 pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
-
--- | A computation paired with its result type.
-pub type Comp = Comp { result: CoreType, node: CompNode }
-
--- | Arithmetic and comparisons. The node that carries one selects the
--- Int or the Float lane.
-pub type IntOp
-  = IntAdd
-  | IntSub
-  | IntMul
-  | IntEq
-  | IntLt
-  | IntDiv
-  | IntRem
-  | IntNe
-  | IntLe
-  | IntGe
-  | IntGt
 
 -- | Whether an operator answers with a truth value.
 pub fn is_comparison(op : IntOp) : Bool =
@@ -232,26 +333,6 @@ pub fn op_result(op : IntOp) : CoreType =
     TBool
   else
     TInt
-
--- | How the backend invokes a runtime primitive: a pure call, a call
--- that performs IO, a stream or random source operation, or an inline
--- unary float operation.
-pub type Convention
-  = Call
-  | Effect
-  | Port
-  | Unary
-  deriving (Eq)
-
--- | A runtime primitive named by its backend operation. The type
--- arguments instantiate a polymorphic primitive.
-pub type BuiltinOp = BuiltinOp {
-  name: String,
-  convention: Convention,
-  types: List(CoreType),
-  params: List(CoreType),
-  result: CoreType
-} deriving (Eq)
 
 -- | A pure monomorphic runtime call.
 pub fn runtime(name : String, params : List(CoreType), result : CoreType) =
@@ -283,37 +364,6 @@ pub let word_type : CoreType = TData("U64", [])
 
 -- | The character type.
 pub let char_type : CoreType = TData("Char", [])
-
--- | A case alternative with its pattern bindings.
-pub type Branch
-  = Otherwise
-  | Whole(Local)
-  | Split(List(Local))
-  | Unpack(Variant, List(CoreType), List(Option(Local)))
-
--- | The signature of an effect operation.
-pub type Operation = Operation {
-  name: String,
-  local_name: String,
-  owner: String,
-  variables: List(Int),
-  rows: List(Int),
-  arity: Int,
-  inputs: List(CoreType),
-  answer: CoreType,
-  grade: Option(String)
-}
-
--- | A use of an operation at particular type arguments.
-pub type Request = Request { op: Operation, types: List(CoreType) }
-
--- | The implementation of a handler clause.
-pub type ClauseBody = ClauseBody {
-  request: Request,
-  params: List(Local),
-  resume: Local,
-  body: Comp
-}
 
 fn row_value(id : Int, rows : List((Int, List(CoreEffect)))) =
   match rows of
@@ -455,54 +505,6 @@ pub fn effects_of(c : Comp) : List(CoreEffect) =
     Trap(_) => [NamedEffect("Exn", [])]
     _ => []
 
--- | The computation underlying a typed Core expression. A handler lists,
--- after its clauses, the operations of a handled effect it leaves to an
--- outer handler.
-pub type CompNode
-  = Return(Value)
-  | Perform(Request, List(Value))
-  | Handle(Comp, Local, Comp, Option(Comp), List(ClauseBody), List(Request), List(CoreEffect))
-  | Bind(Comp, Local, Comp)
-  | Mask(List(String), Comp)
-  | Force(Value)
-  | Lam(List(Int), List(Local), Comp)
-  | App(Comp, List(Value))
-  | IfThenElse(Value, Comp, Comp)
-  | IntPrim(IntOp, Value, Value)
-  | FloatPrim(IntOp, Value, Value)
-  | Negate(Value)
-  | Direct(String, List(CoreType), List(List(CoreEffect)), List(Value), List(CoreEffect))
-  | Switch(Value, List((Branch, Comp)))
-  | PrintInt(Value)
-  | PrintText(Value)
-  | BuiltinCall(BuiltinOp, List(Value))
-  | Trap(Value)
-  | Newline
-
--- | A function with its binders, signature and checked body. The row is
--- the one its callers see, and the body may perform less.
-pub type CoreFn = CoreFn {
-  rows: List(Int),
-  name: String,
-  variables: List(Int),
-  params: List(Local),
-  row: List(CoreEffect),
-  body: Comp
-}
-
--- | A violation of the Core typing rules.
-pub type CoreError
-  = Unbound(Name(LocalSpace))
-  | ReusedBinder(Name(LocalSpace))
-  | WrongType(CoreType, CoreType)
-  | ExpectedThunk(CoreType)
-  | ExpectedFunction(CoreType)
-  | UnknownFunction(String)
-  | InvalidRow(List(CoreEffect))
-  | WrongRow(List(CoreEffect), List(CoreEffect))
-  | WrongArity
-  deriving (Eq, Show)
-
 effect InvalidCore
   never reject_core(CoreError) : a
 
@@ -518,7 +520,7 @@ fn lookup(scope : List(Local), key : Name(LocalSpace)) : Option(CoreType) =
 type Scope = Scope {
   rows: List(Int),
   locals: List(Local),
-  functions: List(CoreFn)
+  functions: FunctionIndex
 }
 
 -- A wire row ends in at most one bound variable. Reject incompatible
@@ -848,20 +850,44 @@ fn check_field(pair : (CoreType, Option(Local))) : List(Local) ! {InvalidCore} =
       expect_type(fst(pair), x.ty)
       [x]
 
-fn find_function(fs : List(CoreFn), name : String) : CoreFn ! {InvalidCore} =
+-- | Sibling signatures validated for unique names, in lookup order only.
+opaque type FunctionIndex = FunctionIndex(Map(String, CoreFn))
+
+fn find_function(fs : FunctionIndex, name : String) : CoreFn ! {InvalidCore} =
+  let FunctionIndex(table) = fs
+  match map_lookup(name, table) of
+    None => reject_core(UnknownFunction(name))
+    Some(f) => f
+
+fn add_signatures(
+  fs : List(CoreFn),
+  table : Map(String, CoreFn)
+) : Result(FunctionIndex, CoreError) =
   match fs of
-    [] => reject_core(UnknownFunction(name))
+    [] => Ok(FunctionIndex(table))
     f :: rest =>
-      if f.name == name then
-        f
+      if map_member(f.name, table) then
+        Err(DuplicateFunction(f.name))
       else
-        find_function(rest, name)
+        add_signatures(rest, map_insert(f.name, f, table))
+
+-- | Check duplicate names once, retaining the program list for emission.
+pub fn function_index(fs : List(CoreFn)) : Result(FunctionIndex, CoreError) =
+  add_signatures(fs, map_empty)
 
 -- | Recheck every nested result annotation, including suspended bodies.
 pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f], f)
 
 -- | Check a function body against its parameters and sibling signatures.
 pub fn verify_in(fs : List(CoreFn), f : CoreFn) : Result(CoreType, CoreError) =
+  let index = function_index(fs)?
+  verify_indexed(index, f)
+
+-- | Reuse the module index across all sibling calls.
+pub fn verify_indexed(
+  fs : FunctionIndex,
+  f : CoreFn
+) : Result(CoreType, CoreError) =
   let scope = Scope { rows = f.rows, locals = [], functions = fs }
   let performed = effects_of(f.body)
   handle check_comp(parameters(scope, f.params), f.body) with

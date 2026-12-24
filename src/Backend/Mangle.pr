@@ -1,38 +1,37 @@
 -- | Encode UTF-8 bytes using the native linker's disjoint symbol families.
-import Data.String (str_slice)
-
-fn hex(i) = str_slice("0123456789abcdef", i, i + 1)
-
 let radix = 16
 
-fn escaped(s, i) =
-  let b = byte_at(s, i)
-  match b of
-    x if x == byte_at("Z", 0) => "ZZ"
-    x if x == byte_at(".", 0) => "Zd"
-    x if x == byte_at("@", 0) => "Za"
-    x if x == byte_at("$", 0) => "Zs"
-    x if x == byte_at("%", 0) => "Zp"
-    x if x == byte_at("#", 0) => "Zh"
-    _ => other_byte(s, i, b)
+fn hex(i) = byte_at("0123456789abcdef", i)
 
-fn other_byte(s, i, b) =
+fn escaped(out, b) =
+  match b of
+    x if x == byte_at("Z", 0) => buf_append_str(out, "ZZ")
+    x if x == byte_at(".", 0) => buf_append_str(out, "Zd")
+    x if x == byte_at("@", 0) => buf_append_str(out, "Za")
+    x if x == byte_at("$", 0) => buf_append_str(out, "Zs")
+    x if x == byte_at("%", 0) => buf_append_str(out, "Zp")
+    x if x == byte_at("#", 0) => buf_append_str(out, "Zh")
+    _ => other_byte(out, b)
+
+fn other_byte(out, b) =
   if (b >= byte_at("A", 0) && b <= byte_at("Z", 0)
       || b >= byte_at("a", 0) && b <= byte_at("z", 0)
       || b >= byte_at("0", 0) && b <= byte_at("9", 0)
       || b == byte_at("_", 0)) then
-    str_slice(s, i, i + 1)
+    buf_push(out, b)
   else
-    "Zx{hex(b / radix)}{hex(b % radix)}"
+    let prefix = buf_append_str(out, "Zx")
+    buf_push(buf_push(prefix, hex(b / radix)), hex(b % radix))
+
+fn encode_name(s : String, i : Int, out : Buf) : String =
+  if i == byte_len(s) then
+    string_of_buf(out)
+  else
+    encode_name(s, i + 1, escaped(out, byte_at(s, i)))
 
 -- | Encode a source function for the native linker.
 pub fn native_symbol(s : String) : String =
-  var name := "prismfn_"
-  var i := 0
-  while i < byte_len(s) do
-    name := concat(name, escaped(s, i))
-    i := i + 1
-  name
+  encode_name(s, 0, buf_of_string("prismfn_"))
 
 -- | Private entry for a lifted closure.
 pub fn lambda_symbol(id : Int) = "prismlam_{id}"

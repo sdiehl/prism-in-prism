@@ -1,12 +1,16 @@
 import Refusal (Refusal, attempt, or_reject, reject)
 import Data.Result (map_err)
+import Tool.Suite (suite)
+import Data.String (str_join, starts_with)
 import Parser (surface, parse_source_items)
-import Resolve (read_sources)
+import Resolve (Search, read_sources)
 import Infer (infer_sources)
 import Coverage (
-  Report, ReportMode, ParseOnly, ShowTypes, CheckCoverage, ShowSchemes,
-  EmitCore, CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitGeneral
+  Report, ReportMode, CheckOnly, ParseOnly, ShowTypes, CheckCoverage,
+  ShowSchemes, EmitCore, CoreCoverage, EmitTrace, EmitOptimized, EmitNative,
+  EmitGeneral, LowerOnly, GeneralOnly, EmitConfig
 )
+import Configure (entry_declared, with_codec)
 import Primitives (primitive_signatures, primitive_names)
 import Data.List (map, filter)
 import Data.Foldable (length, any)
@@ -18,19 +22,27 @@ fn report_failure(message : String) =
 -- Types the language provides without a declaration in any library file.
 let wired_types : String = "\ntype OrNull(a) = Null | This(a)\n"
 
-fn infer_source(file : String, lib : String, text : String, mode : ReportMode) =
+fn infer_source(file : String, lib : Search, text : String, mode : ReportMode) =
   attempt(\() -> check_source(file, lib, text, mode))
 
 fn check_source(
   file : String,
-  lib : String,
+  lib : Search,
   text : String,
   mode : ReportMode
 ) : Report ! {FileSystem, Refusal} =
-  let prelude = "{lib}/prelude.pr"
+  let items = or_reject(parse_source_items(text))
+  if mode == EmitConfig then
+    or_reject(entry_declared(items))
+    let encoding = or_reject(parse_source_items(with_codec(text)))
+    check_items(file, lib, encoding, mode)
+  else
+    check_items(file, lib, items, mode)
+
+fn check_items(file, lib : Search, items, mode) =
+  let prelude = "{lib.library}/prelude.pr"
   if not(file_exists(prelude)) then
     reject("missing {prelude}, specify --lib DIR")
-  let items = or_reject(parse_source_items(text))
   let base = or_reject(
       map_err(
           \(msg) -> "{prelude}: {msg}",
@@ -45,7 +57,7 @@ fn check_source(
   else
     or_reject(infer_sources(items, deps, base, mode))
 
-fn process_file(path : String, lib : Option(String), mode : ReportMode) =
+fn process_file(path : String, lib : Option(Search), mode : ReportMode) =
   if file_exists(path) then
     let text = read_file(path)
     match lib of
@@ -82,7 +94,11 @@ let reports : List((String, ReportMode)) =
       ("trace", EmitTrace),
       ("optimized", EmitOptimized),
       ("native", EmitNative),
+      ("lowered", LowerOnly),
+      ("lowered-general", GeneralOnly),
+      ("check", CheckOnly),
       ("native-general", EmitGeneral),
+      ("config", EmitConfig),
     ]
 
 fn is_report(command : String) = any(\(p) -> fst(p) == command, reports)
@@ -92,15 +108,56 @@ fn report_mode(command : String) =
     p :: _ => snd(p)
     [] => ShowTypes
 
+fn test_module(file, lib, roots : List(String)) =
+  let items = parse_source_items(read_file(file))?
+  let (names, program) = suite(items)?
+  match names of
+    [] => Ok("")
+    _ =>
+      let entry =
+        if starts_with("src/", file) || starts_with("tests/", file) then
+          "src/TestEntry.pr"
+        else
+          file
+      let report = attempt(\() -> check_items(entry, Search(lib, roots), program, LowerOnly))?
+      if report.complete then
+        let header = str_join(",", names)
+        Ok("{header}\n{report.text}")
+      else
+        Err(report.text)
+
+let usage : String =
+  "usage: prism-in-prism [parse|check|infer|coverage|schemes|core|core-coverage|trace|optimized|lowered|lowered-general|native|native-general|config [--lib DIR [--root DIR]...]] FILE.pr"
+
+-- The package directories named before the entry file, in search order.
+fn package_roots(rest : List(String)) : Option((List(String), String)) =
+  match rest of
+    [path] => Some(([], path))
+    flag :: dir :: more if flag == "--root" =>
+      match package_roots(more) of
+        Some((dirs, path)) => Some((Cons(dir, dirs), path))
+        None => None
+    _ => None
+
+fn test_suite(lib : String, rest : List(String)) =
+  match package_roots(rest) of
+    None => report_failure(usage)
+    Some((dirs, file)) =>
+      match test_module(file, lib, dirs) of
+        Ok(output) => print(output)
+        Err(message) => report_failure("{file}: {message}")
+
 fn main() =
   match args() of
+    cmd :: flag :: lib :: rest if cmd == "test-suite" && flag == "--lib" =>
+      test_suite(lib, rest)
     [flag] if flag == "--primitives" => print_primitives()
     [path] => process_file(path, None, ShowTypes)
     [command, path] if is_report(command) =>
-      process_file(path, Some("../prism/lib"), report_mode(command))
-    [command, flag, lib, path] if is_report(command) && flag == "--lib" =>
-      process_file(path, Some(lib), report_mode(command))
-    _ =>
-      report_failure(
-          "usage: prism-in-prism [parse|infer|coverage|schemes|core|core-coverage|trace|optimized|native|native-general [--lib DIR]] FILE.pr",
-        )
+      process_file(path, Some(Search("../prism/lib", [])), report_mode(command))
+    command :: flag :: lib :: rest if is_report(command) && flag == "--lib" =>
+      match package_roots(rest) of
+        Some((dirs, path)) =>
+          process_file(path, Some(Search(lib, dirs)), report_mode(command))
+        None => report_failure(usage)
+    _ => report_failure(usage)

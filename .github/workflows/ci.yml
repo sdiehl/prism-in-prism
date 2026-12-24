@@ -84,12 +84,10 @@ jobs:
   native:
     name: Native bootstrap on ${{ matrix.runner }}
     needs: pin
-    # Manual only: the bootstrap is not yet verified on Linux runners.
-    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
@@ -111,15 +109,28 @@ jobs:
 
       - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
 
-      - name: Build the reference compiler
+      - name: Install LLVM on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@22
+          prefix="$(brew --prefix llvm@22)"
+          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "PRISM_CC=$prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM on Linux
+        if: runner.os == 'Linux'
         working-directory: prism
         run: |
           bash .github/actions/setup-llvm/apt.sh
           sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
           echo "$LLVM_SYS_221_PREFIX/bin" >> "$GITHUB_PATH"
-          cargo build --release --locked --features native --bin prism
 
-      - name: Compare two independent native fixed points
+      - name: Build the reference compiler
+        working-directory: prism
+        run: cargo build --release --locked --features native --bin prism --example core-native
+
+      - name: Assemble the installed compiler
         working-directory: prism-in-prism
         env:
           CANDIDATE: ${{ inputs.prism_ref }}
@@ -128,5 +139,43 @@ jobs:
             PRISM_VERSION=$("$PRISM" --version | cut -d' ' -f2)
             export PRISM_VERSION
           fi
-          just stage0
-          python3 scripts/native_bootstrap.py --build --repeat
+          just standalone
+          cp target/standalone/bin/frontend target/prism-in-prism
+
+      - name: Check the pinned reference corpus and rejection boundary
+        if: matrix.runner == 'ubuntu-24.04'
+        working-directory: prism-in-prism
+        run: |
+          python3 tests/differential/rejection.py "$PRISM"
+          python3 tests/differential/corpus.py "$PRISM" ../prism/target/release/examples/core-native
+
+      - name: Compare the bridge and both native lowering routes
+        working-directory: prism-in-prism
+        run: |
+          python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone
+
+      - name: Relocate and exercise the installed compiler
+        working-directory: prism-in-prism
+        run: python3 tests/standalone.py target/standalone
+
+      - name: Run the compiler's tests and reproduce both executables
+        working-directory: prism-in-prism
+        env:
+          CANDIDATE: ${{ inputs.prism_ref }}
+        run: |
+          export PATH="$PWD/target/standalone/bin:$PATH"
+          if [[ -n "$CANDIDATE" ]]; then
+            scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
+            tar -xzf "$RUNNER_TEMP/compiler.tar.gz" -C "$RUNNER_TEMP"
+            cd "$RUNNER_TEMP/prism-in-prism"
+          fi
+          unset PRISM PRISM_CC
+          mkdir -p target
+          prism build -O 0 -o target/frontend
+          prism test
+          prism bootstrap
+
+      - name: Repeat the independent Python comparison on request
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: prism-in-prism
+        run: python3 scripts/native_bootstrap.py --build --repeat

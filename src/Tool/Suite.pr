@@ -1,0 +1,29 @@
+-- | A test entry point is assembled from parsed declarations. Keep private
+-- helpers in scope and replace an existing entry point only in the test build.
+import Syntax.Ast (Item, IDecl)
+import Data.List (concat_map, filter, append, map)
+import Data.String (str_join)
+import Parser (parse_source_items)
+
+fn test_name(item : Item) =
+  match item of
+    IDecl { decl = d, .. } if d.is_test => [d.name]
+    _ => []
+
+fn keep(item : Item) =
+  match item of
+    IDecl { decl = d, .. } => d.name /= "main"
+    _ => true
+
+fn arm(name : String) = "    [which] if which == \"{name}\" => {name}()"
+
+-- | Return the case names and a dispatching main for this module.
+pub fn suite(items) =
+  let names = concat_map(test_name, items)
+  match names of
+    [] => Ok((names, []))
+    _ =>
+      let cases = str_join("\n", map(arm, names))
+      let body = "fn main() =\n  match args() of\n{cases}\n    _ => exit(1)\n  println(\"prism-test-complete\")\n"
+      let entry = parse_source_items(body)?
+      Ok((names, append(filter(keep, items), entry)))

@@ -128,3 +128,11 @@ test fn call_cannot_invent_an_effect() =
       Err(WrongRow([NamedEffect("IO", [])], [])),
       verify_in([target], caller),
     )
+
+test fn duplicate_and_unknown_signatures() =
+  let f = entry(literal(1))
+  expect_equal(Err(DuplicateFunction("main")), verify_in([f, f], f))
+  expect_equal(
+      Err(UnknownFunction("missing")),
+      verify_in([f], entry(int_result(Direct("missing", [], [], [], [])))),
+    )

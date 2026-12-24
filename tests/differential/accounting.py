@@ -2,7 +2,7 @@
 
 from collections import Counter
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree
 from tempfile import TemporaryDirectory
 
 
@@ -157,6 +157,9 @@ def check_coverage(run, reference):
                 dest = folder / source.name / path.relative_to(source)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 copyfile(path, dest)
+        # rglob does not follow the optional directory of formatter sources.
+        if Path("src/Syntax").is_symlink():
+            copytree("src/Syntax", folder / "src/Syntax")
         lib = folder / "lib"
         for entry in [folder / "src/Main.pr", folder / "src/CoreWire.pr"]:
             report = check_report(run, reference, entry, lib)

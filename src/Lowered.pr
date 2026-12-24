@@ -11,12 +11,6 @@ pub type Atom
   | Product(Int, List(Atom))
   | Closure(Int, List(String))
 
--- | Booleans share the immediate integer representation.
-pub let true_word = 3
-
--- | Encode an immediate integer.
-pub fn tagged(n : Int) = n + n + 1
-
 -- | Fields without a binder retain their slot.
 pub type Pattern
   = DefaultArm
@@ -81,6 +75,12 @@ pub type Program = Program {
   applications: List(Int),
   strings: List((String, Int))
 }
+
+-- | Booleans share the immediate integer representation.
+pub let true_word = 3
+
+-- | Encode an immediate integer.
+pub fn tagged(n : Int) = n + n + 1
 
 fn names(a : Atom, s : Map(String, Unit)) : Map(String, Unit) =
   match a of

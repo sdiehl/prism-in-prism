@@ -1,13 +1,16 @@
 -- | Solve read-only parameter conventions together with their call sites.
 import Lowered (..)
+import Ownership.Calls (summary)
+import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
+import Data.MultiMap (multi_keys, multi_empty, multi_insert, multi_lookup)
 import Ownership.Fold (reduce)
 import Data.Foldable (length)
 import Ownership.Reuse (rebuilds)
 import Ownership.Names (bindings)
-import Data.List (map, zip, filter, concat_map, replicate)
+import Data.List (map, zip, filter, concat_map, replicate, append, range)
 import Data.Set (
   set_insert, set_empty, set_member, set_size, set_from_list, set_difference,
-  set_union
+  set_union, set_to_list, set_delete
 )
 import Data.Map (map_lookup, map_from_list)
 
@@ -114,14 +117,18 @@ fn solve(p : Program, info : Loans) : Loans =
     solve(p, Loans { formals = info.formals, borrowed = keep })
 
 -- | Start with pure entries. Each iteration can only remove loans.
-pub fn infer(p : Program, pure) =
+fn initial(p : Program, pure) =
   let allowed = set_from_list(pure)
   let candidates =
     filter(\(f : Entry) -> set_member(f.name, allowed), p.entries)
-  let info = Loans {
+  Loans {
     formals = map_from_list(map(\(f : Entry) -> (f.name, f.params), p.entries)),
     borrowed = set_from_list(concat_map(\(f : Entry) -> f.params, candidates))
   }
+
+-- | Full rounds remain the independent scheduling oracle.
+pub fn infer_rounds(p : Program, pure) =
+  let info = initial(p, pure)
   if set_size(info.borrowed) == 0 then
     info
   else
@@ -130,3 +137,77 @@ pub fn infer(p : Program, pure) =
 -- | Restrict the convention to one lexical scope.
 pub fn param_loans(info : Loans, params) =
   set_from_list(filter(\(x) -> set_member(x, info.borrowed), params))
+
+type Job = Job { params: List(String), captures: List(String), body: Action }
+
+fn watchers(info : Loans, users, pair : (Int, Job)) =
+  let (id, job) = pair
+  let reads = reduce(
+      \(acc, name) -> watch_call(info, acc, name),
+      job.params,
+      summary(job.body).calls,
+    )
+  let active = filter(\(x) -> set_member(x, info.borrowed), reads)
+  reduce(\(m, x) -> multi_insert(x, id, m), users, active)
+
+fn watch_call(info : Loans, reads, name) =
+  match map_lookup(name, info.formals) of
+    None => reads
+    Some(xs) => append(xs, reads)
+
+fn check_job(info, jobs : Map(Int, Job), bad, id) =
+  match map_lookup(id, jobs) of
+    None => bad
+    Some(job) =>
+      let loans =
+        set_union(param_loans(info, job.params), set_from_list(job.captures))
+      let local_bad = scan(info, loans, true, set_empty, job.body)
+      let lost =
+        filter(\(x) -> set_member(x, info.borrowed), set_to_list(local_bad))
+      reduce(\(s, x) -> set_insert(x, s), bad, lost)
+
+fn drain(info, jobs, queue : Worklist(Int), bad) =
+  match work_pop(queue) of
+    None => bad
+    Some((id, rest)) => drain(info, jobs, rest, check_job(info, jobs, bad, id))
+
+-- Every job in a round sees the same conventions. A removed loan affects
+-- its defining body and every direct caller, including lifted callbacks.
+fn propagate(info : Loans, jobs, users, queue) : Loans =
+  let bad = drain(info, jobs, queue, set_empty)
+  let removed = set_to_list(bad)
+  match removed of
+    [] => info
+    _ =>
+      let keep = reduce(\(s, x) -> set_delete(x, s), info.borrowed, removed)
+      let next = reduce(
+          \(q, x) -> work_extend(q, multi_lookup(x, users)),
+          work_empty(),
+          removed,
+        )
+      propagate({ info | borrowed = keep }, jobs, users, next)
+
+-- | Rescan only jobs whose input conventions changed.
+pub fn infer(p : Program, pure) =
+  let info = initial(p, pure)
+  if set_size(info.borrowed) == 0 then
+    info
+  else
+    let entries = map(
+        \(f : Entry) -> Job { params = f.params, captures = [], body = f.body },
+        p.entries,
+      )
+    let lifted = map(
+        \(f : Lifted) -> Job { params = [], captures = f.captures, body = f.body },
+        p.lambdas,
+      )
+    let jobs = append(entries, lifted)
+    let ids = range(0, length(jobs))
+    let rows = zip(ids, jobs)
+    let users = reduce(\(m, row) -> watchers(info, m, row), multi_empty, rows)
+    let queue = reduce(
+        \(q, x) -> work_extend(q, multi_lookup(x, users)),
+        work_empty(),
+        multi_keys(users),
+      )
+    propagate(info, map_from_list(rows), users, queue)

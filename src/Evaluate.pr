@@ -1,0 +1,419 @@
+-- | A machine for closed Core. Every pending computation is a frame on an
+-- explicit stack and every computation entered costs one step, so a run is
+-- bounded by its budget whatever the program does. The primitives are the
+-- pure ones named here. A program that reaches for input, output or any
+-- other primitive is refused, and its host is never touched.
+import Core (
+  App, AsChar, AsInt, Bind, BoolVal, Branch, BuiltinCall, ClauseBody, Comp,
+  CompNode, CoreFn, Direct, Effect, FloatPrim, Force, Handle, IfThenElse,
+  IntAdd, IntDiv, IntEq, IntGe, IntGt, IntLe, IntLt, IntMul, IntNe, IntOp,
+  IntPrim, IntRem, IntSub, IntVal, Lam, Local, LongVal, Mask, Negate, Newline,
+  Operation, Otherwise, Packed, Perform, Port, PrintInt, PrintText, Product,
+  Request, Return, Split, Switch, TextVal, Thunk, Trap, UnitVal, Unboxed,
+  Unpack, Value, Var, Whole, WordVal
+)
+import Data.Foldable (elem, length)
+import Data.List (..)
+import Data.Map (map_empty, map_insert, map_lookup)
+import Data.Name (bound_name, name_id)
+import Data.String (str_join)
+
+-- | A value at run time. Types are erased: a constructor is its tag, and a
+-- character or a sized integer is its number.
+pub type Datum
+  = MUnit
+  | MInt(Int)
+  | MFloat(Float)
+  | MBool(Bool)
+  | MText(String)
+  | MTuple(List(Datum))
+  | MData(Int, List(Datum))
+  | MClosure(Map(Int, Datum), List(Local), Comp)
+  | MThunk(Map(Int, Datum), Comp)
+  | MBuf(Buf)
+  | MArray(Array(Datum))
+  | MResume(List(Frame))
+
+-- | Work a computation left pending. Each frame that returns into a
+-- function names it, which is where a trace of the calls comes from.
+pub type Frame
+  = Then(String, Local, Comp, Map(Int, Datum))
+  | Applying(List(Datum))
+  | Handler(String, Local, Comp, List(ClauseBody), List(String), Map(Int, Datum))
+  | Masked(List(String))
+
+-- | Why a run produced no value: the budget ran out inside the named calls,
+-- the program reached outside the sandbox, it failed by its own rules, or
+-- the Core was not something a checked program contains.
+pub type Stuck
+  = Exhausted(Int, List(String))
+  | Forbidden(String)
+  | Trapped(String)
+  | Illformed(String)
+  deriving (Eq, Show)
+
+effect Halt
+  never halt(Stuck) : a
+
+type Machine = Machine { functions: Map(String, CoreFn), budget: Int }
+
+-- Where a run stands: the function whose body is running, the work
+-- pending around it and the steps taken so far.
+type Point = Point { owner: String, stack: List(Frame), steps: Int }
+
+-- The clause that answers an operation, the function and bindings it was
+-- written in, and how many frames up the stack its handler sits.
+type Answer = Answer {
+  clause: ClauseBody,
+  owner: String,
+  env: Map(Int, Datum),
+  depth: Int
+}
+
+-- How many calls a report of an exhausted budget names.
+let trace_limit : Int = 16
+
+-- | Say why a run stopped, in the words a diagnostic can carry.
+pub fn stuck_message(why : Stuck) : String =
+  match why of
+    Exhausted(steps, calls) =>
+      "step budget exhausted after {steps} transitions in {str_join(" -> ", calls)}"
+    Forbidden(what) => what
+    Trapped(what) => what
+    Illformed(what) => "invalid Core: {what}"
+
+-- | Functions by name, the form a run looks them up in.
+pub fn function_table(fs : List(CoreFn)) : Map(String, CoreFn) =
+  foldl(\(table, f) -> map_insert(f.name, f, table), map_empty, fs)
+
+-- | Apply a named function within a budget of steps. The answer carries the
+-- steps the call took.
+pub fn run_function(
+  functions : Map(String, CoreFn),
+  name : String,
+  args : List(Datum),
+  budget : Int
+) : Result((Datum, Int), Stuck) =
+  let m = Machine { functions = functions, budget = budget }
+  let start = Point { owner = name, stack = [], steps = 0 }
+  handle call(m, name, args, start) with
+    never halt(why) => Err(why)
+    return done => Ok(done)
+
+fn bound(x : Local, d : Datum, env : Map(Int, Datum)) : Map(Int, Datum) =
+  map_insert(name_id(bound_name(x.binder)), d, env)
+
+fn bound_all(
+  xs : List(Local),
+  ds : List(Datum),
+  env : Map(Int, Datum)
+) : Map(Int, Datum) ! {Halt} =
+  match (xs, ds) of
+    ([], []) => env
+    (x :: rest, d :: more) => bound_all(rest, more, bound(x, d, env))
+    _ => halt(Illformed("wrong number of arguments"))
+
+fn operand(env : Map(Int, Datum), v : Value) : Datum ! {Halt} =
+  match v of
+    UnitVal => MUnit
+    IntVal(i) | WordVal(i) | LongVal(i) => MInt(i)
+    AsChar(x) | AsInt(x) => operand(env, x)
+    TextVal(s) => MText(s)
+    BoolVal(b) => MBool(b)
+    Product(_, xs) | Unboxed(_, xs) => MTuple(operands(env, xs))
+    Packed(variant, _, xs) => MData(variant.tag, operands(env, xs))
+    Thunk(body) => MThunk(env, body)
+    Var(key, _, _) =>
+      match map_lookup(name_id(key), env) of
+        Some(d) => d
+        None => halt(Illformed("unbound local {name_id(key)}"))
+
+fn operands(env : Map(Int, Datum), vs : List(Value)) : List(Datum) ! {Halt} =
+  map(\(v) -> operand(env, v), vs)
+
+fn call(
+  m : Machine,
+  name : String,
+  args : List(Datum),
+  at : Point
+) : (Datum, Int) ! {Halt} =
+  match map_lookup(name, m.functions) of
+    None => halt(Illformed("unknown function {name}"))
+    Some(f) =>
+      let inner = bound_all(f.params, args, map_empty)
+      enter(m, f.body, inner, { at | owner = name })
+
+-- The functions with work pending, outermost first, each named once per
+-- run of frames it owns and the innermost kept when there are too many.
+fn calls(at : Point) : List(String) =
+  let owners = concat_map(
+      \(f) -> match f of { Then(o, _, _, _) => [o], Handler(o, _, _, _, _, _) => [o], _ => [] },
+      at.stack,
+    )
+  let chain = foldl(
+      \(seen, o) -> match seen of { last :: _ if last == o => seen, _ => Cons(o, seen) },
+      [at.owner],
+      owners,
+    )
+  drop(max(0, length(chain) - trace_limit), chain)
+
+fn pushed(f : Frame, at : Point) : Point = { at | stack = Cons(f, at.stack) }
+
+-- Take one step into a computation. The nodes that only move control are
+-- here, and the rest are the two functions below.
+fn enter(
+  m : Machine,
+  c : Comp,
+  env : Map(Int, Datum),
+  was : Point
+) : (Datum, Int) ! {Halt} =
+  if was.steps >= m.budget then
+    halt(Exhausted(was.steps, calls(was)))
+  let at = { was | steps = was.steps + 1 }
+  match c.node of
+    Return(v) => leave(m, operand(env, v), at)
+    Bind(first, x, rest) =>
+      enter(m, first, env, pushed(Then(at.owner, x, rest, env), at))
+    Direct(name, _, _, args, _) => call(m, name, operands(env, args), at)
+    Force(v) =>
+      match operand(env, v) of
+        MThunk(held, body) => enter(m, body, held, at)
+        MResume(frames) => leave(m, MResume(frames), at)
+        _ => halt(Illformed("forced a value that is not suspended"))
+    Lam(_, params, body) => leave(m, MClosure(env, params, body), at)
+    App(callee, args) =>
+      enter(m, callee, env, pushed(Applying(operands(env, args)), at))
+    IfThenElse(test, yes, no) =>
+      match operand(env, test) of
+        MBool(true) => enter(m, yes, env, at)
+        MBool(false) => enter(m, no, env, at)
+        _ => halt(Illformed("a condition that is not a truth value"))
+    Switch(v, arms) =>
+      let (body, inner) = chosen(env, operand(env, v), arms)
+      enter(m, body, inner, at)
+    Handle(_, _, _, Some(_), _, _, _) =>
+      halt(Forbidden("a handler with a finally clause is outside the sandbox"))
+    Handle(action, x, ret, None, arms, forwarded, _) =>
+      let effects = append(
+          map(\(arm) -> arm.request.op.owner, arms),
+          map(\(r : Request) -> r.op.owner, forwarded),
+        )
+      let frame = Handler(at.owner, x, ret, arms, effects, env)
+      enter(m, action, env, pushed(frame, at))
+    Mask(names, body) => enter(m, body, env, pushed(Masked(names), at))
+    Perform(r, args) =>
+      match answering(r.op, at.stack, 0, 1) of
+        None =>
+          halt(Forbidden("effect {r.op.owner} is performed without a handler"))
+        Some(found) =>
+          let (captured, below) = split_at(found.depth, at.stack)
+          let clause = found.clause
+          let params = bound_all(clause.params, operands(env, args), found.env)
+          let inner = bound(clause.resume, MResume(captured), params)
+          let outside = { at | owner = found.owner, stack = below }
+          enter(m, clause.body, inner, outside)
+    _ => leave(m, computed(env, c.node), at)
+
+-- The nodes that finish in one step: arithmetic and the pure primitives.
+-- Whatever would reach the host stops the run instead.
+fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt} =
+  match node of
+    IntPrim(op, a, b) =>
+      match (operand(env, a), operand(env, b)) of
+        (MInt(x), MInt(y)) => integer(op, x, y)
+        _ => halt(Illformed("integer arithmetic on another type"))
+    FloatPrim(op, a, b) =>
+      match (operand(env, a), operand(env, b)) of
+        (MFloat(x), MFloat(y)) => real(op, x, y)
+        _ => halt(Illformed("float arithmetic on another type"))
+    Negate(v) =>
+      match operand(env, v) of
+        MInt(x) => MInt(0 - x)
+        MFloat(x) => MFloat(0.0 - x)
+        _ => halt(Illformed("negated a value that is not a number"))
+    BuiltinCall(op, args) =>
+      if op.convention == Effect || op.convention == Port then
+        halt(Forbidden("{op.name} performs input or output"))
+      else
+        primitive(op.name, operands(env, args))
+    Trap(v) =>
+      match operand(env, v) of
+        MText(message) => halt(Trapped(message))
+        MInt(code) => halt(Trapped("error {code}"))
+        _ => halt(Illformed("a trap without a message"))
+    PrintInt(_) | PrintText(_) | Newline =>
+      halt(Forbidden("printing performs output"))
+    _ =>
+      halt(Illformed("a node that moves control was left to finish in a step"))
+
+fn leave(m : Machine, d : Datum, at : Point) : (Datum, Int) ! {Halt} =
+  match at.stack of
+    [] => (d, at.steps)
+    Then(o, x, rest, env) :: below =>
+      enter(m, rest, bound(x, d, env), { at | owner = o, stack = below })
+    Handler(o, x, ret, _, _, env) :: below =>
+      enter(m, ret, bound(x, d, env), { at | owner = o, stack = below })
+    Masked(_) :: below => leave(m, d, { at | stack = below })
+    Applying(args) :: below =>
+      match (d, args) of
+        (MClosure(env, params, body), _) =>
+          enter(m, body, bound_all(params, args, env), { at | stack = below })
+        (MResume(frames), [answer]) =>
+          leave(m, answer, { at | stack = append(frames, below) })
+        _ => halt(Illformed("applied a value that is not a function"))
+
+-- Find the clause for an operation, counting the frames up to and
+-- including its handler, so resuming reinstates the handler too. A mask
+-- sends its effects past one handler of that effect, and a handler that
+-- forwards the operation lets it through.
+fn answering(
+  op : Operation,
+  stack : List(Frame),
+  passes : Int,
+  depth : Int
+) : Option(Answer) =
+  match stack of
+    [] => None
+    Masked(names) :: below if elem(op.owner, names) =>
+      answering(op, below, passes + 1, depth + 1)
+    Handler(o, _, _, arms, effects, env) :: below if elem(op.owner, effects) =>
+      if passes > 0 then
+        answering(op, below, passes - 1, depth + 1)
+      else
+        match filter(\(arm) -> answers(arm, op), arms) of
+          clause :: _ =>
+            Some(
+                Answer { clause = clause, owner = o, env = env, depth = depth },
+              )
+          [] => answering(op, below, 0, depth + 1)
+    _ :: below => answering(op, below, passes, depth + 1)
+
+fn answers(arm : ClauseBody, op : Operation) : Bool =
+  arm.request.op.name == op.name && arm.request.op.owner == op.owner
+
+fn chosen(
+  env : Map(Int, Datum),
+  d : Datum,
+  arms : List((Branch, Comp))
+) : (Comp, Map(Int, Datum)) ! {Halt} =
+  match arms of
+    [] => halt(Illformed("no alternative matches"))
+    (shape, body) :: rest =>
+      match (shape, d) of
+        (Otherwise, _) => (body, env)
+        (Whole(x), _) => (body, bound(x, d, env))
+        (Split(xs), MTuple(ds)) => (body, bound_all(xs, ds, env))
+        (Unpack(variant, _, xs), MData(tag, ds)) =>
+          if variant.tag == tag then
+            (body, fields(xs, ds, env))
+          else
+            chosen(env, d, rest)
+        _ => halt(Illformed("an alternative for another shape of value"))
+
+fn fields(
+  xs : List(Option(Local)),
+  ds : List(Datum),
+  env : Map(Int, Datum)
+) : Map(Int, Datum) ! {Halt} =
+  match (xs, ds) of
+    ([], []) => env
+    (None :: rest, _ :: more) => fields(rest, more, env)
+    (Some(x) :: rest, d :: more) => fields(rest, more, bound(x, d, env))
+    _ => halt(Illformed("wrong number of fields"))
+
+fn integer(op : IntOp, x : Int, y : Int) : Datum ! {Halt} =
+  match op of
+    IntAdd => MInt(x + y)
+    IntSub => MInt(x - y)
+    IntMul => MInt(x * y)
+    IntDiv => MInt(x / divisor(y))
+    IntRem => MInt(x % divisor(y))
+    IntEq => MBool(x == y)
+    IntNe => MBool(not(x == y))
+    IntLt => MBool(x < y)
+    IntLe => MBool(x <= y)
+    IntGt => MBool(x > y)
+    IntGe => MBool(x >= y)
+
+fn divisor(y : Int) : Int ! {Halt} =
+  if y == 0 then
+    halt(Trapped("division by zero"))
+  else
+    y
+
+fn real(op : IntOp, x : Float, y : Float) : Datum =
+  match op of
+    IntAdd => MFloat(x + y)
+    IntSub => MFloat(x - y)
+    IntMul => MFloat(x * y)
+    IntDiv => MFloat(x / y)
+    IntRem => MFloat(fmod(x, y))
+    IntEq => MBool(x == y)
+    IntNe => MBool(not(x == y))
+    IntLt => MBool(x < y)
+    IntLe => MBool(x <= y)
+    IntGt => MBool(x > y)
+    IntGe => MBool(x >= y)
+
+-- An index a primitive may read. The host primitives trust their callers,
+-- so the bound is checked here.
+fn within(i : Int, n : Int) : Int ! {Halt} =
+  if i >= 0 && i < n then
+    i
+  else
+    halt(Trapped("index {i} is outside a length of {n}"))
+
+fn span_end(lo : Int, hi : Int, n : Int) : Int ! {Halt} =
+  if lo >= 0 && lo <= hi && hi <= n then
+    hi
+  else
+    halt(Trapped("range {lo} to {hi} is outside a length of {n}"))
+
+fn joined(items : Array(Datum), i : Int, out : Buf) : String ! {Halt} =
+  if i >= array_len(items) then
+    string_of_buf(out)
+  else
+    match array_get(items, i) of
+      MText(s) => joined(items, i + 1, buf_append_str(out, s))
+      _ => halt(Illformed("joined an array that does not hold strings"))
+
+-- The pure primitives, one row each. Anything else is outside the sandbox.
+fn primitive(name : String, args : List(Datum)) : Datum ! {Halt} =
+  match args of
+    [MText(a), MText(b)] if name == "Concat" => MText(concat(a, b))
+    [MText(a), MText(b)] if name == "StrEq" => MBool(a == b)
+    [MText(a), MText(b)] if name == "StrCmp" => MInt(str_cmp(a, b))
+    [MText(s)] if name == "StrLen" => MInt(str_len(s))
+    [MText(s)] if name == "ByteLen" => MInt(byte_len(s))
+    [MText(s), MInt(i)] if name == "ByteAt" =>
+      MInt(byte_at(s, within(i, byte_len(s))))
+    [MText(s), MInt(i)] if name == "CharAt" =>
+      MInt(char_at(s, within(i, str_len(s))))
+    [MText(s), MInt(lo), MInt(hi)] if name == "StrSlice" =>
+      MText(prim_str_slice(s, lo, span_end(lo, hi, byte_len(s))))
+    [MText(s)] if name == "ParseFloat" => MFloat(parse_float(s))
+    [MText(s)] if name == "BufOfString" => MBuf(buf_of_string(s))
+    [MInt(i)] if name == "ShowInt" => MText(show_int(i))
+    [MInt(i)] if name == "ShowChar" => MText(show_char(chr(i)))
+    [MInt(i)] if name == "ToFloat" => MFloat(to_float(i))
+    [MBool(b)] if name == "ShowBool" => MText(show_bool(b))
+    [MFloat(x)] if name == "ShowFloat" => MText(show_float(x))
+    [MFloat(x)] if name == "Truncate" => MInt(truncate(x))
+    [MFloat(x)] if name == "FloorToInt" => MInt(floor_to_int(x))
+    [MFloat(x)] if name == "CeilToInt" => MInt(ceil_to_int(x))
+    [] if name == "BufEmpty" => MBuf(buf_empty())
+    [MBuf(b)] if name == "BufLen" => MInt(buf_len(b))
+    [MBuf(b)] if name == "StringOfBuf" => MText(string_of_buf(b))
+    [MBuf(b), MInt(byte)] if name == "BufPush" => MBuf(buf_push(b, byte))
+    [MBuf(b), MInt(i)] if name == "BufGet" =>
+      MInt(buf_get(b, within(i, buf_len(b))))
+    [MBuf(b), MText(s)] if name == "BufAppendStr" => MBuf(buf_append_str(b, s))
+    [] if name == "ArrayEmpty" => MArray(array_empty())
+    [MArray(xs)] if name == "ArrayLen" => MInt(array_len(xs))
+    [MArray(xs)] if name == "StringOfArray" => MText(joined(xs, 0, buf_empty()))
+    [MArray(xs), x] if name == "ArrayPush" => MArray(array_push(xs, x))
+    [MArray(xs), MInt(i)] if name == "ArrayGet" =>
+      array_get(xs, within(i, array_len(xs)))
+    [MArray(xs), MInt(i), x] if name == "ArraySet" =>
+      MArray(array_set(xs, within(i, array_len(xs)), x))
+    _ => halt(Forbidden("{name} is outside the pure primitives"))

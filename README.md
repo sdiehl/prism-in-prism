@@ -7,76 +7,49 @@
 A [Prism](https://github.com/sdiehl/prism) compiler written in Prism.
 It rebuilds itself to a native fixed point: stages 2 and 3 agree byte
 for byte from Typed Core to the linked executable (macOS arm64, clang
-`-O0`). The Rust compiler is stage 0 and remains the reference.
+`-O0`).
 
-## Build and run
+## Run
 
-Check out Prism v0.35.0 (Eggnog) at `../prism`. Install Prism’s native
-build tools, `just` and Python 3.
+Needs Prism v0.36.0 checked out at `../prism` with its native build
+tools, plus `just` and Python 3. Set `PRISM` to an installed compiler to
+skip building stage 0.
 
 ```sh
-just build
-target/prism-in-prism parse src/Main.pr
-target/prism-in-prism coverage src/Main.pr
-target/prism-in-prism core src/Main.pr > target/main.json
+just standalone                 # Relocatable toolchain in target/standalone
+export PATH="$PWD/target/standalone/bin:$PATH"
 
-just native fixtures/core/Factorial.pr target/factorial
-target/factorial  # 720
+prism build fixtures/core/Factorial.pr -o target/factorial
+target/factorial                             # 720
+prism check                                  # Defaults to src/Main.pr
+prism test                                   # Every test fn under src and tests
+prism bootstrap                              # Compare stages 2 and 3
+prism dump llvm fixtures/core/Factorial.pr   # Also dump core, dump lowered
 ```
 
-Set `PRISM` to an installed compiler to skip building stage 0.
+`scripts/release-source.sh ARCHIVE` packages the sources, lockfile and
+pinned LLVM bundle for an offline build.
 
-## Test and bootstrap
+## Stages
+
+- **Stage 0** is the Rust compiler. It builds stage 1.
+- **Stage 1** compiles the compiler sources to Typed Core.
+- **Stage 2** is built from that Core and compiles the same sources again.
+- **Stage 3** is built from the Core of stage 2.
+
+`prism bootstrap` compares stages 2 and 3 at Typed Core, lowered Core,
+LLVM and executable bytes.
+
+## Checks
 
 ```sh
 just fmt-check
-just lint        # Check compiler sources
-just test        # Unit and differential tests
-just schemes     # Compare inferred types with Rust
-just core-test   # Compare native outputs
-just bootstrap   # Rebuild the frontend in clean directories
-just corpus      # Measure the Rust checkout's library and programs
+just lint
+just test                 # Unit and differential tests
+just build core-backend   # Builds what the next line reuses
+just differential         # Compare with the reference, all or named cases
+just native-check         # Backend passes, ABI drift and the native suite
 ```
-
-After `just build core-backend`, reuse the binaries for focused comparisons.
-
-```sh
-just differential order             # Generated call-order cases
-just differential Ask Guard         # Named fixtures
-just differential ../prism/examples/accum.pr
-just differential --cold -j 4       # All cases without cached references
-```
-
-Only successful Rust runs with pinned output are cached. The frontend and
-native backend run every time. Rebuild after editing compiler sources.
-
-- **Stage 0** is the Rust compiler. It builds stage 1.
-- **Stage 1** compiles the frontend sources to Typed Core.
-- **Stage 2** is built from that Core and compiles the same sources again.
-- **Stage 3** is built from stage 2’s Core.
-
-The bootstrap compares the two Core documents and the stage 2 and 3
-executables byte for byte.
-
-## Native compiler
-
-The driver needs the LLVM package of the checkout, LLVM 22 tools and
-Clang. It leaves `.core`, `.lowered` and `.ll` files beside the output.
-
-```sh
-just native-tools       # Driver, frontend and C runtime
-just native-prism fixtures/core/Choice.pr target/choice
-just native-check       # Pass tests, ABI drift and the native suite
-just native-bootstrap   # Rebuild both executables twice without Rust
-just optimizer-check --each --suite
-just backend-check --level all
-```
-
-| Entry           | Program                                                    |
-| --------------- | ---------------------------------------------------------- |
-| `src/Main.pr`   | Frontend: checks a program and reports Core in each form   |
-| `src/Driver.pr` | Native driver: calls the frontend, emits LLVM and links    |
-| `src/Emit.pr`   | Emitter alone, over a capture from the reference compiler  |
 
 ## License
 

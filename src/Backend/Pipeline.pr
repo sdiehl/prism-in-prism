@@ -1,0 +1,46 @@
+-- | Shared by the standalone compiler and the capture replay driver.
+import Json (decode, json_error_message)
+import LoweredWire (lift_program)
+import Runtime.Layout (runtime_layout)
+import Refusal (attempt)
+import Ownership (own_native)
+import LLVM.Print (render)
+import Backend.Emit (emit_module)
+import Proc (command, collect, check, text, run_proc, Feed, NoInput)
+import Data.List (append)
+
+-- | Validate the lowered worker response before native ownership analysis.
+pub fn emit_native_ir(mode, document) =
+  let parsed =
+    match decode(document) of
+      Ok(tree) => Ok(tree)
+      Err(e) => Err(json_error_message(e))
+  let lowered = parsed?
+  let raw = attempt(\() -> lift_program(runtime_layout(), lowered))?
+  let checked = own_native(mode, raw)?
+  let llvm = emit_module(checked)?
+  Ok(render(llvm))
+
+-- | Pass LLVM either through stdin or from an explicit saved artifact.
+pub fn link_ir(runtime : String, out, cc, opt, input) =
+  let (paths, feed) =
+    match input of
+      None => (["{out}.ll"], NoInput)
+      Some(ir) => (["-x", "ir", "-", "-x", "none"], Feed(buf_of_string(ir)))
+  let libraries = [
+      "{runtime}/libprism_rt.a",
+      "{runtime}/libprism_libm.a",
+      "-lm",
+      "-pthread",
+      "-o",
+      out,
+    ]
+  let flags = "-Wno-override-module" :: opt :: append(paths, libraries)
+  let cmd = command(cc, flags)
+  let output = run_proc(\() -> collect({ cmd | input = feed }))
+  match check(output) of
+    Ok(_) => Ok(())
+    Err(status) =>
+      match text(output.err) of
+        Some(msg) => Err("{cc} {show(status)} {msg}")
+        None => Err("{cc} {show(status)}")

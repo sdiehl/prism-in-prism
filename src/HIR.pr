@@ -18,6 +18,42 @@ import Syntax.Walk (expr_children)
 -- | A source expression paired with its inferred type and checked children.
 pub type Term = Term { expr: Sp(Expr), ty: VTy, children: List(Term) }
 
+-- | A function or constant with its resolved scope, scheme, evidence and typed body.
+pub type CheckedBody = CheckedBody {
+  source: SourceDecl,
+  info: Inferred,
+  name: String,
+  args: List(VTy),
+  result: VTy,
+  row: Solve.Row,
+  body: Term
+}
+
+-- | Checked declarations and their imported evidence for one Core program.
+pub type ModuleInput = ModuleInput {
+  ops: List(Operation),
+  wired: List(CtorInfo),
+  items: List((String, Item)),
+  inputs: List(SourceDecl),
+  library: List(SourceDecl),
+  checked: List((String, Inferred)),
+  owned: List(CtorInfo),
+  implementations: List(Implementation),
+  helpers: List((SourceDecl, Inferred)),
+  methods: List(Implementation),
+  declarations: List((String, Item))
+}
+
+-- | Coverage keeps each refusal in declaration order. Normal builds fail fast.
+pub type HirDecl = HirDecl { key: String, checked: Result(CheckedBody, String) }
+
+-- | A checked module includes dependencies and all layout and dictionary evidence.
+pub type CheckedHir = CheckedHir {
+  module: ModuleInput,
+  inputs: List(HirDecl),
+  library: List(HirDecl)
+}
+
 -- Evidence is buffered in syntax order even for deferred callback checks.
 -- Each node consumes its own children, including repeated synthetic nodes.
 fn assemble(
@@ -40,17 +76,6 @@ pub fn retyped(f : (VTy) -> VTy, t : Term) : Term =
     ty = f(t.ty),
     children = map(\(c) -> retyped(f, c), t.children)
   }
-
--- | A function or constant with its resolved scope, scheme, evidence and typed body.
-pub type CheckedBody = CheckedBody {
-  source: SourceDecl,
-  info: Inferred,
-  name: String,
-  args: List(VTy),
-  result: VTy,
-  row: Solve.Row,
-  body: Term
-}
 
 fn display_name(source : SourceDecl) =
   match source.display of
@@ -86,31 +111,6 @@ pub fn checked_body(
     row = row,
     body = body
   }
-
--- | Checked declarations and their imported evidence for one Core program.
-pub type ModuleInput = ModuleInput {
-  ops: List(Operation),
-  wired: List(CtorInfo),
-  items: List(Item),
-  inputs: List(SourceDecl),
-  library: List(SourceDecl),
-  checked: List((String, Inferred)),
-  owned: List(CtorInfo),
-  implementations: List(Implementation),
-  helpers: List((SourceDecl, Inferred)),
-  methods: List(Implementation),
-  declarations: List((String, Item))
-}
-
--- | Coverage keeps each refusal in declaration order. Normal builds fail fast.
-pub type HirDecl = HirDecl { key: String, checked: Result(CheckedBody, String) }
-
--- | A checked module includes dependencies and all layout and dictionary evidence.
-pub type CheckedHir = CheckedHir {
-  module: ModuleInput,
-  inputs: List(HirDecl),
-  library: List(HirDecl)
-}
 
 -- A duplicate is ambiguous even if the two schemes happen to agree.
 type BodyEntry = OneBody(Inferred) | DuplicateBody

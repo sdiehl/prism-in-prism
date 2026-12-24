@@ -1,0 +1,138 @@
+-- | Compile each test module once, then run each case in a bounded child.
+import Tool.Host (utility, fresh, setting)
+import Backend.Pipeline (emit_native_ir, link_ir)
+import Backend.Capture (unpack_report)
+import Tool.Package (on_disk, sources_near)
+import Worker (artifact_within)
+import Proc (command, collect, run_proc, text, Exited)
+import Data.List (filter, append)
+import Data.Set (set_from_list, set_to_list)
+import Data.String (contains, ends_with, split)
+import Data.Foldable (length)
+
+let comma = 44
+
+-- One run: where the suite binary goes, the deadline of a case, the toolchain
+-- and the package directories every test file may import from.
+type Run = Run {
+  binary: String,
+  limit: Int,
+  home: String,
+  worker: String,
+  lib: String,
+  roots: List(String)
+}
+
+fn files(root : String) =
+  let paths = utility("/usr/bin/find", [root, "-type", "f", "-name", "*.pr", "-print0"])?
+  Ok(set_to_list(set_from_list(filter(\(p) -> p /= "", split(0, paths)))))
+
+fn existing(root) =
+  if file_exists(root) then
+    files(root)
+  else
+    Ok([])
+
+fn discover(path : String) =
+  if path /= "" then
+    if ends_with(".pr", path) then
+      Ok([path])
+    else
+      files(path)
+  else
+    let src = existing("src")?
+    let tests = existing("tests")?
+    Ok(append(src, tests))
+
+fn message(buf) =
+  match text(buf) of
+    Some(s) => s
+    None => "<binary output>"
+
+fn run_cases(binary, file : String, names : List(String), limit, failed : Int) =
+  match names of
+    [] => failed
+    name :: rest =>
+      let cmd = command(binary, [name])
+      let result = run_proc(\() -> collect({ cmd | deadline_ms = Some(limit) }))
+      let out = message(result.out)
+      let passed =
+        result.status == Exited(0) && ends_with("prism-test-complete\n", out)
+      if passed then
+        println("ok {file} {name}")
+      else
+        eprintln(
+            "FAILED {file} {name} {show(result.status)}\n{out}{message(result.err)}",
+          )
+      run_cases(
+          binary,
+          file,
+          rest,
+          limit,
+          if passed then failed else failed + 1,
+        )
+
+fn run_file(run : Run, file : String) =
+  if not(file_exists(file)) then
+    Err("file not found")
+  elif not(contains("test", read_file(file))) then
+    Ok((0, 0))
+  else
+    let data = artifact_within(run.worker, "test-suite", file, run.lib, run.roots)?
+    if data == "" then
+      Ok((0, 0))
+    else
+      run_suite(run, file, data)
+
+fn run_suite(run : Run, file, data) =
+  let runtime = setting("PRISM_RUNTIME", "{run.home}/runtime")
+  let cc = setting("PRISM_CC", "clang")
+  let (header, doc) = unpack_report(data)?
+  let names = split(comma, header)
+  let ir = emit_native_ir("reuse", doc)?
+  link_ir(runtime, run.binary, cc, "-O0", Some(ir))?
+  Ok((length(names), run_cases(run.binary, file, names, run.limit, 0)))
+
+fn run_files(run : Run, paths : List(String), count : Int, failed : Int) =
+  match paths of
+    [] =>
+      if failed /= 0 then
+        Err("{failed} failures across {count} tests")
+      elif count == 0 then
+        Err("no tests found")
+      else
+        println("{count} tests passed")
+        Ok(())
+    file :: rest =>
+      match run_file(run, file) of
+        Err(msg) =>
+          eprintln("FAILED {file} {msg}")
+          run_files(run, rest, count, failed + 1)
+        Ok((n, errors)) => run_files(run, rest, count + n, failed + errors)
+
+-- | Discover test declarations and run each with its own deadline. A test
+-- file imports from the package `path` belongs to and from its dependencies.
+pub fn run_tests(path, limit) =
+  if limit <= 0 then
+    Err("expected a positive timeout in milliseconds")
+  else
+    let home = getenv("PRISM_HOME")
+    let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+    let lib = setting("PRISM_LIB", "{home}/lib")
+    let roots = on_disk(worker, lib, \() -> sources_near(path))?
+    let paths = discover(path)?
+    let work = fresh(".prism-tests")?
+    let binary = "{work}/suite"
+    let run =
+      Run {
+        binary = binary,
+        limit = limit,
+        home = home,
+        worker = worker,
+        lib = lib,
+        roots = roots
+      }
+    let result = run_files(run, paths, 0, 0)
+    let _removed = utility("/bin/rm", ["-f", binary])?
+    let _clean = utility("/bin/rmdir", [work])?
+    result

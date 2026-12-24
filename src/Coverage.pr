@@ -18,6 +18,7 @@ pub type Finding = Finding { name: String, offset: Int, verdict: Verdict }
 -- | Select the output of a frontend run.
 pub type ReportMode
   = ParseOnly
+  | CheckOnly
   | ShowTypes
   | CheckCoverage
   | ShowSchemes
@@ -26,13 +27,17 @@ pub type ReportMode
   | EmitOptimized
   | EmitNative
   | EmitGeneral
+  | LowerOnly
+  | GeneralOnly
   | CoreCoverage
+  | EmitConfig
   deriving (Eq)
 
 -- | Whether a run links the program and elaborates it to Core.
 pub fn elaborates(mode : ReportMode) : Bool =
   not(
       mode == ParseOnly
+        || mode == CheckOnly
         || mode == ShowTypes
         || mode == CheckCoverage
         || mode == ShowSchemes,

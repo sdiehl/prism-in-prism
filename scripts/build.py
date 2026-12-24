@@ -14,19 +14,18 @@ COMPILER = Path(os.environ.get("PRISM", RUST / "target/release/prism")).resolve(
 
 
 def stage(src):
-    """Lay the LLVM printer of the checkout beside the compiler sources."""
+    """Copy the compiler sources and the LLVM printer into one directory."""
     shutil.copytree(ROOT / "src", src)
     shutil.copytree(RUST / "packages/llvm/src", src, dirs_exist_ok=True)
 
 
 def build():
+    """Build each unit where it stands: the manifest names what it imports."""
     OUT.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=OUT) as folder:
-        src = Path(folder) / "src"
-        stage(src)
         units = [("Driver.pr", DRIVER), ("Main.pr", FRONT)]
         for source, output in units:
-            subprocess.run([COMPILER, src / source, "-o", Path(folder) / output.name],
+            subprocess.run([COMPILER, ROOT / "src" / source, "-o", Path(folder) / output.name],
                            cwd=OUT, env={**os.environ, "PRISM_SCC_BACKEND": "1"}, check=True)
         # Keep the previous matching pair intact if either compilation fails.
         for _, output in units:

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Prism intentionally omits argv[0]. Resolve the installation once here.
+set -eu
+bin=$(CDPATH='' cd -P "${0%/*}" && pwd)
+export PRISM_HOME="${PRISM_HOME:-${bin%/*}}"
+exec "$bin/compiler" "$@"

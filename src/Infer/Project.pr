@@ -34,25 +34,27 @@ import Infer.Environment (
 import Syntax.Walk (expr_children)
 import Infer.Annotation (
   annotation_scope, item_decls, item_data, FieldScope, ctor_infos, ctor_env,
-  op_env
+  op_env, unique_strings
 )
 import Infer.Eligibility (variable_names, refusal)
 import Infer.Handler (handler_ops)
 import Infer.Wellformed (declaration_faults)
 import Infer.Scoped (scoped_faults)
+import Infer.Declared (Program, shared_faults)
 import Infer.Instance (Inferred, publish, project)
 import Infer.Expression (generated_call, state_lambda)
 import Infer.Declaration (
   components, infer_group_nodes, SourceDecl, support_solutions, publish_solution
 )
 import Infer.Module (
-  Export, nominal_names, public_value, import_spellings, imports_of,
-  imported_scope, exported_ctors, exported_operations, method_exports,
-  module_instances, imported_instance, instance_items, instance_issues,
-  with_instances, infer_modules, library_pass, diagnostic, failure_status,
-  MethodScope, check_methods, scheme_line, library_audit, ModuleContext,
-  prepare_module, source_item, import_errors, canonical_import, class_methods,
-  primitive_env, with_failure, Implementation, method_bodies, prelude_values
+  Export, forwarded, nominal_names, imported_names, public_value,
+  import_spellings, imports_of, imported_scope, exported_ctors,
+  exported_operations, method_exports, module_instances, imported_instance,
+  instance_items, instance_issues, with_instances, infer_modules, library_pass,
+  diagnostic, failure_status, MethodScope, check_methods, scheme_line,
+  library_audit, ModuleContext, prepare_module, source_item, import_errors,
+  canonical_import, carried, class_methods, primitive_env, with_failure,
+  Implementation, method_bodies, prelude_values
 )
 
 -- | Check the entry module against its dependencies and prelude.
@@ -96,7 +98,10 @@ pub fn infer_program(
   let entry = ModuleSource { path = deps.entry, items = items }
   let files = append(deps.modules, [entry])
   let modules = append(deps.library, files)
-  let own = concat_map(\(i) -> imported_instance([], i), items)
+  let own = concat_map(
+      \(i) -> imported_instance(imported_names(items, modules), i),
+      items,
+    )
   let imported = concat_map(\(m) -> module_instances(m, modules), deps.modules)
   let project_env = with_instances(base, append(own, imported))
   let headers =
@@ -107,9 +112,14 @@ pub fn infer_program(
       modules = modules,
       wired = wired,
       base = project_env,
-      exports = append(headers, exports),
+      exports = foldl(
+          \(acc, m) -> append(forwarded(m, acc), acc),
+          append(headers, exports),
+          files,
+        ),
       entry = deps.entry,
-      implicit = filter(is_import, prelude)
+      implicit = filter(is_import, prelude),
+      prelude = prelude
     }
   let prelude_scope = MethodScope {
     env = append(implicit, base),
@@ -244,18 +254,6 @@ fn methods_for(
       { p.methods | env = append(solved, p.methods.env) },
     )
 
--- A library instance outside the supported surface gives no dictionary.
--- A program that needs it is refused where the dictionary is requested.
-fn library_methods(
-  p : FilePlan,
-  solved : List(EnvEntry)
-) : List(Implementation) ! {Fresh} =
-  let scope = { p.methods | env = append(solved, p.methods.env) }
-  concat_map(
-      \(i) -> match attempt(\() -> method_bodies([i], scope)) of { Ok(ms) => ms, Err(_) => [] },
-      p.source.items,
-    )
-
 fn method_helpers(
   ms : List(Implementation),
   prelude : List(Item),
@@ -270,16 +268,19 @@ fn method_helpers(
     Err(e) => reject(diagnostic(e))
     Ok(done) => zip(inputs, map(snd, done))
 
--- The classes a project file declares, under the path its importers use.
-fn class_items(entry : String, p : FilePlan) : List((String, Item)) =
+-- What a project file declares, under the path its importers use.
+fn sited_items(entry : String, p : FilePlan) : List((String, Item)) =
   let path =
     if p.source.path == entry then
       ""
     else
       p.source.path
-  concat_map(
-      \(i) -> match i of { IClass { .. } => [(path, i)], _ => [] },
-      p.source.items,
+  map(\(i) -> (path, i), p.source.items)
+
+fn class_items(entry : String, p : FilePlan) : List((String, Item)) =
+  filter(
+      \(site) -> match snd(site) of { IClass { .. } => true, _ => false },
+      sited_items(entry, p),
     )
 
 type ClassMethods = ClassMethods {
@@ -375,7 +376,7 @@ fn emit_project(
       prelude_scope,
     )
   let imported = concat_map(
-      \(p) -> map(\(m) -> qualify_method(p.source.path, m), library_methods(p, run.solved)),
+      \(p) -> map(\(m) -> qualify_method(p.source.path, m), methods_for(p, run.solved)),
       library,
     )
   let helpers = method_helpers(standard, prelude, prelude_scope)
@@ -420,7 +421,7 @@ fn emit_project(
     ModuleInput {
       ops = append(operations, append(cells, aliases)),
       wired = append(project.wired, concat_map(\(p) -> p.local, library)),
-      items = concat_map(\(p) -> p.source.items, sources),
+      items = concat_map(\(p) -> sited_items(project.entry, p), sources),
       inputs = concat_map(inputs_of, sources),
       library = append(concat_map(inputs_of, library), run.extra),
       checked = run.checked,
@@ -457,7 +458,8 @@ type Project = Project {
   base: List(EnvEntry),
   exports: List(Export),
   entry: String,
-  implicit: List(Item)
+  implicit: List(Item),
+  prelude: List(Item)
 }
 
 -- Headers for data and operations do not depend on inferred function
@@ -1027,6 +1029,8 @@ fn check_group(
         foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
       if elaborates(mode) then
         { run | solved = solved, checked = append(done, run.checked) }
+      elif mode == CheckOnly then
+        { run | solved = solved }
       elif mode == CheckCoverage then
         let statuses = map(\(p) -> (fst(p), Checked), done)
         { run | solved = solved, statuses = append(statuses, run.statuses) }
@@ -1096,35 +1100,19 @@ fn project_imports(
         )
     _ => []
 
--- Entry functions share the unqualified namespace with prelude methods.
--- Imported source modules keep their own qualified names.
-fn class_keys(i : Item) : List(String) =
-  match i of
-    IClass { methods = ms, .. } => map(\(m) -> m.name, ms)
-    _ => []
-
-fn method_clashes(
-  decls : List((Decl, Bool)),
-  scope : List(Item)
-) : List(String) =
-  let keys = set_from_list(concat_map(class_keys, scope))
-  let names = map(\(pair) -> fst(pair).name, decls)
-  map(
-      \(n) -> "class method clash {n}",
-      filter(\(n) -> set_member(n, keys), names),
-    )
-
 fn resolve_file(
   m : ModuleSource,
   context : ModuleContext,
   project : Project
 ) : FilePlan ! {Fresh} =
-  let decls = item_decls(m.items)
+  let decls = item_decls(append(m.items, context.synonyms))
   let own = concat_map(\(i) -> local_symbols(i, m.path), m.items)
   let globals = map(fst, concat_map(global_pair, context.scope))
   let values = concat_map(\(i) -> project_imports(i, project.files), m.items)
-  let opened =
-    append(values, map(canonical_import, imports_of(m.items, project.exports)))
+  -- A function imported by name hides a method that came with its class.
+  let (methods, named) =
+    partition(carried, imports_of(m.items, project.exports))
+  let opened = append(values, map(canonical_import, named))
   let known = append(
       primitive_names(),
       append(
@@ -1142,12 +1130,23 @@ fn resolve_file(
   let duplicate = set_size(set_from_list(map(fst, own))) < length(own)
   let clashes =
     if m.path == project.entry then
-      method_clashes(decls, append(m.items, scope_items(project.base)))
+      shared_faults(
+          Program {
+            prelude = project.prelude,
+            native = map(
+                \(op : Operation) -> (op.owner, op.name),
+                Cons(failure_operation(), exit_operations()),
+              ),
+            modules = project.modules,
+            entry = m.path,
+            functions = unique_strings(map(\(pair) -> fst(pair).name, decls))
+          },
+        )
     else
       []
   let issues = append(
       append(
-          append(errors, clashes),
+          append(errors, append(clashes, context.faults)),
           map(\(c) -> "unknown class in deriving: {c}", underived),
         ),
       append(
@@ -1163,7 +1162,11 @@ fn resolve_file(
             ),
         ),
     )
-  let scope = module_scope(own, opened, implicit_imports(m, project), globals)
+  let scope = module_scope(
+      own,
+      [opened, map(canonical_import, methods), implicit_imports(m, project)],
+      globals,
+    )
   let env = indexed_globals(context.scope)
   let bindings =
     MemberScope {

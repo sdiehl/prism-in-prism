@@ -190,6 +190,12 @@ pub fn core_type(t : VTy) : CoreType ! {Refusal} =
     VUsage(body, _) => core_type(body)
     VRow(row) => TRow(effect_row(row))
     VApp(head, args) => apply_type(core_type(head), map(core_type, args))
+    -- A universally quantified ambient tail can be instantiated at the
+    -- empty row. Call sites widen the resulting closure where necessary.
+    VRowForall(b, body) =>
+      core_type(
+          apply_v(subst_row(subst_empty, bound_name(b), row_closed([])), body),
+        )
     VForall(b, body) =>
       match core_type(body) of
         TThunk(TFunction(ids, args, result, row)) =>

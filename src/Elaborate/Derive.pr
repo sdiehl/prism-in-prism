@@ -4,7 +4,8 @@ import Control.Fresh (Fresh)
 import Core (..)
 import Elaborate.Traverse (Traversal, traversal)
 import Data.List (..)
-import Data.Foldable (any, elem)
+import Data.Foldable (any, elem, length)
+import Deriving (display_span)
 import Elaborate.Build (
   comp, bind_result, operands, pure_bool, pure_int, pure_text
 )
@@ -62,9 +63,10 @@ fn method_spec(d : DataDef, s : Span, m : DictMethod, name : String) : Spec =
 -- A list prints through its Show instance with printed elements.
 pub fn display_specs(data : List(DataDef)) : List(Spec) =
   let shown = filter(\(d) -> not(d.name == "List" || is_nil(d.variants)), data)
-  map(
-      \(d) -> method_spec(d, Span { lo = 0, hi = 0 }, Display, "$display.{d.name}"),
+  zip_with(
+      \(d, index) -> method_spec(d, display_span(index), Display, "$display.{d.name}"),
       shown,
+      range(0, length(shown)),
     )
 
 -- | A generated class method or recursive visitor.
@@ -92,12 +94,7 @@ fn imported(
 ) : List(Spec) ! {Refusal} =
   match i of
     IData { name = name, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
-      let key =
-        if owner == "" then
-          name
-        else
-          "{owner}.{name}"
-      match (filter(\(d) -> d.name == key || d.name == "{owner}@{name}", data)) of
+      match filter(\(d) -> declares(owner, name, d), data) of
         [d] =>
           concat_map(
               \(der) -> if elem(der.name, field_derived) then derive_one(d, s, der.name) else [],
@@ -106,15 +103,23 @@ fn imported(
         _ => []
     _ => []
 
+-- Whether a layout is the one a module's declaration of a type produces.
+-- The entry file keeps the name it writes and a module qualifies it.
+fn declares(owner : String, name : String, d : DataDef) : Bool =
+  if owner == "" then
+    d.name == name
+  else
+    d.name == "{owner}.{name}" || d.name == "{owner}@{name}"
+
 fn specs(
-  i : Item,
-  data : List(DataDef),
-  owners : List(String)
+  site : (String, Item),
+  data : List(DataDef)
 ) : List(Derived) ! {Refusal} =
+  let (owner, i) = site
   match i of
     IData { name = n, ctors = c :: _, derivs = ds, span = s, .. } if not(is_nil(ds)) =>
       let [d] = filter(
-          \(d) -> elem(d.name, owners) && any(\(v) -> v.name == c.name, d.variants),
+          \(d) -> declares(owner, n, d) && any(\(v) -> v.name == c.name, d.variants),
           data,
         )
       else
@@ -125,13 +130,13 @@ fn specs(
         )
     _ => []
 
--- | Plan the instances requested by deriving clauses.
+-- | Plan the instances requested by deriving clauses, each read against
+-- the layout of the type its own module declares.
 pub fn derive_specs(
-  items : List(Item),
-  data : List(DataDef),
-  owners : List(String)
+  items : List((String, Item)),
+  data : List(DataDef)
 ) : List(Derived) ! {Refusal} =
-  concat_map(\(i) -> specs(i, data, owners), items)
+  concat_map(\(site) -> specs(site, data), items)
 
 -- A constructor renders under its full name, which carries the module
 -- of an imported type.

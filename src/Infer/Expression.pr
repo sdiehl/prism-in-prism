@@ -22,6 +22,7 @@ import Infer.Environment (
   with_bindings, cell_ops, frame_args, frame_get, string_member, int_member,
   Goal, scope_items, loop_break_op, loop_continue_op, CtorInfo
 )
+import Infer.Variance (stored_arguments)
 import Infer.Annotation (
   nominal_name, annot_ty_of, row_names_of_params, param_rowvars, rowvars_of,
   unique_strings, v_has_name, row_has_name, written_row_residuals
@@ -286,6 +287,20 @@ fn check_expr(
 ) : Unit ! {Infer} =
   let expected = zonk_head(wanted)
   match expected of
+    VRowForall(b, body) =>
+      let (tys, rows) = held_metas(ambient, scope.env)
+      let rigid = fresh_binder(b.hint)
+      let opening = subst_row(
+          subst_empty,
+          bound_name(b),
+          row_open([], TailVar(bound_name(rigid))),
+        )
+      check_expr(sp, apply_v(opening, body), ambient, scope)
+      check_escape(
+          append(tys, free_ty_metas_v(body)),
+          append(rows, free_row_metas_v(body)),
+          name_id(bound_name(rigid)),
+        )
     VForall(b, body) =>
       let (tys, rows) = held_metas(ambient, scope.env)
       let rigid = fresh_rigid(b.hint)
@@ -299,12 +314,23 @@ fn check_expr(
         )
     _ =>
       let found = infer_mode(sp, Some(expected), ambient, scope)
-      handle subsume(found, expected) with
+      handle check_boundary(found, expected, scope.ctors) with
         never tc_abort(err) =>
           match err of
             Mismatch(a, b) => tc_fail(MismatchAt(sp.span.lo, sp.span.hi, a, b))
             _ => tc_fail(err)
         return v => v
+
+fn qualified_usage(t) =
+  match t of
+    VUsage(_, _) => true
+    _ => false
+
+fn check_boundary(found, expected, ctors) =
+  match (found, expected) of
+    (VCon(a, xs), VCon(b, ys)) if a == b && length(xs) == length(ys) && (any(qualified_usage, xs) || any(qualified_usage, ys)) =>
+      stored_arguments(ctors, a, xs, ys)
+    _ => subsume(found, expected)
 
 -- At function boundaries the domain flows from the context to the value.
 -- Effects must still unify exactly. Nominal arguments stay invariant until
@@ -315,6 +341,20 @@ fn subsume(found : VTy, expected : VTy) : Unit ! {Fresh, Solve(Sol), TcFail} =
   match (actual, wanted) of
     (VUsage(body, _), _) => subsume(body, wanted)
     (_, VUsage(body, _)) => subsume(actual, body)
+    (_, VRowForall(b, body)) =>
+      let outer = VTuple([zonk_v(actual), body])
+      let rigid = fresh_binder(b.hint)
+      let opening = subst_row(
+          subst_empty,
+          bound_name(b),
+          row_open([], TailVar(bound_name(rigid))),
+        )
+      subsume(actual, apply_v(opening, body))
+      check_escape(
+          free_ty_metas_v(outer),
+          free_row_metas_v(outer),
+          name_id(bound_name(rigid)),
+        )
     (_, VForall(b, body)) =>
       let outer = VTuple([zonk_v(actual), body])
       let rigid = fresh_rigid(b.hint)
@@ -325,7 +365,8 @@ fn subsume(found : VTy, expected : VTy) : Unit ! {Fresh, Solve(Sol), TcFail} =
           free_row_metas_v(outer),
           name_id(rigid),
         )
-    (VForall(_, _), _) => subsume(open_poly(actual), wanted)
+    (VForall(_, _), _) | (VRowForall(_, _), _) =>
+      subsume(open_poly(actual), wanted)
     (VThunk(CFun(xs, CRet(a, r))), VThunk(CFun(ys, CRet(b, s)))) =>
       subsume_each(ys, xs)
       unify_row(r, s)
@@ -365,6 +406,8 @@ fn check_escape(
 
 fn open_poly(t : VTy) : VTy ! {Solve(Sol)} =
   match zonk_head(t) of
+    VRowForall(b, body) =>
+      open_poly(instantiate(Scheme { tyvars = [], rowvars = [b], body = body }))
     VForall(b, body) =>
       open_poly(instantiate(Scheme { tyvars = [b], rowvars = [], body = body }))
     other => other
@@ -1683,6 +1726,35 @@ fn clause_refs(arm : HandlerArm) : List(String) =
     HFinally(body) => variable_names(body)
     HVal(_, _) => []
 
+-- Check declarations even when the handled thunk has an open input row.
+fn check_operations(
+  items : List(Item),
+  names : List(String),
+  arms : List(HandlerArm),
+  partial
+) : Unit ! {TcFail} =
+  match items of
+    [] => ()
+    IEffect { ops = ops, .. } :: rest =>
+      if any(\(op : EffOp) -> elem(op.name, names), ops) then
+        let _checked = map(\(op) -> check_operation(op, arms, partial), ops)
+        ()
+      check_operations(rest, names, arms, partial)
+    _ :: rest => check_operations(rest, names, arms, partial)
+
+fn check_operation(op : EffOp, arms : List(HandlerArm), partial) =
+  match find(\(a) -> elem(op.name, handler_ops([a])), arms) of
+    None if not(partial) => tc_fail(Mismatch("handler clause", op.name))
+    Some(HOp(_, _, k, body)) if op.grade == Some("once") =>
+      match resume_sites(k, true, body) of
+        [true] => ()
+        _ => tc_fail(Mismatch("one tail resumption", op.name))
+    Some(HNever(_, _, _)) if op.grade == Some("once") =>
+      tc_fail(Mismatch("one resumption", op.name))
+    Some(HOnce(_, _, _)) if op.grade == Some("never") =>
+      tc_fail(Mismatch("no resumption", op.name))
+    _ => ()
+
 fn infer_handle(
   body : Sp(Expr),
   arms : List(HandlerArm),
@@ -1692,6 +1764,7 @@ fn infer_handle(
 ) : VTy ! {Infer} =
   unique_clauses(arms, [], false)
   left_once(arms)
+  check_operations(scope_items(scope.env), handler_ops(arms), arms, partial)
   let frame = handler_frame(arms, scope.env)
   infer_install(arms, frame, ambient, scope)
   let inner = row_open(ambient.labels, fresh_row_meta())

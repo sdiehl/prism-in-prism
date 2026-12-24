@@ -737,3 +737,104 @@ fn nested_binder() : (VTy, VTy) ! {Fresh} =
 test fn substitution_restores_scope_after_forall() =
   let (expected, actual) = run_fresh(nested_binder)
   expect_equal(expected, actual)
+
+-- Rows nested under label arguments. The pool above only makes nullary
+-- labels, so nothing there forces a walk past the spine of a row.
+
+fn gen_label_nested() : Gen(Label) =
+  gen_map2(
+      \(name, arg) -> Label { name = name, args = [arg] },
+      gen_one_of("A", ["B", "C", "D"]),
+      gen_vty(),
+    )
+
+fn gen_labels_nested() : Gen(List(Label)) =
+  gen_map(dedup_labels, gen_list(gen_label_nested()))
+
+fn held(outcome : Result(a, TcError)) : Bool =
+  match outcome of
+    Ok(_) => true
+    Err(_) => false
+
+-- Law: an open row over parametric labels closes onto its own label set and
+-- zonks to exactly that set.
+fn closes_onto(ls : List(Label)) : Bool ! {Solve(Sol), TcFail} =
+  let wide = row_open(ls, fresh_row_meta())
+  unify_row(wide, row_closed(reverse(ls)))
+  row_normalize(zonk_row(wide)) == row_normalize(row_closed(ls))
+
+fn prop_nested_closes(ls : List(Label)) : Bool =
+  run_tc(\() -> closes_onto(ls)) == Ok(true)
+
+test fn nested_open_row_closes_onto_itself() =
+  match quickcheck(gen_labels_nested(), prop_nested_closes) of
+    Passed(_n) => ()
+    Failed(_x, _i, _s, _z) => fail()
+
+-- A thunk performing `r`, under `depth` layers of constructor and tuple.
+fn bury(depth : Int, r : Row) : VTy =
+  if depth <= 0 then
+    v_fun([], c_ret(VUnit, r))
+  else
+    VTuple([VCon("T", [bury(depth - 1, r)]), VInt])
+
+fn buried_cycle(
+  depth : Int,
+  ls : List(Label),
+  closed : Bool
+) : Unit ! {Solve(Sol), TcFail} =
+  let x = fresh_row_meta()
+  let inner = Label { name = "Z", args = [bury(depth, row_open(ls, x))] }
+  let outer =
+    if closed then
+      TailClosed
+    else
+      fresh_row_meta()
+  unify_row(row_open([], x), row_open([inner], outer))
+
+-- Law: a row class never solves to a row that mentions it, however deep the
+-- mention sits inside a label argument.
+fn prop_buried_cycle(seed : (Int, List(Label))) : Bool =
+  let (depth, ls) = seed
+  refuses_cycle(depth, ls, true) && refuses_cycle(depth, ls, false)
+
+fn refuses_cycle(depth : Int, ls : List(Label), closed : Bool) : Bool =
+  match run_tc(\() -> buried_cycle(depth, ls, closed)) of
+    Err(OccursRow(_, _)) => true
+    _ => false
+
+test fn row_occurs_check_sees_label_arguments() =
+  let seeds = gen_pair(gen_one_of(0, [1, 2, 3]), gen_labels_nested())
+  match quickcheck(seeds, prop_buried_cycle) of
+    Passed(_n) => ()
+    Failed(_x, _i, _s, _z) => fail()
+
+-- The shape of a recursive call: the used row already ends in the ambient
+-- tail, so absorption must not reopen it.
+fn absorb_recursive(s : VTy, t : VTy) : Unit ! {Solve(Sol), TcFail} =
+  let m = fresh_row_meta()
+  row_absorb(
+      row_open([Label { name = "A", args = [s] }], m),
+      row_open([Label { name = "A", args = [t] }], m),
+    )
+
+-- Law: the fixed prefix still instantiates a shared label when the tail is
+-- left alone, so absorption agrees with unifying the two arguments.
+fn prop_recursive_prefix(pair : (VTy, VTy)) : Bool =
+  let (s, t) = pair
+  held(run_tc(\() -> absorb_recursive(s, s)))
+    && held(run_tc(\() -> absorb_recursive(s, t)))
+      == held(run_tc(\() -> unify_v(s, t)))
+
+test fn recursive_absorption_checks_prefix_arguments() =
+  match (quickcheck(gen_pair(gen_vty(), gen_vty()), prop_recursive_prefix)) of
+    Passed(_n) => ()
+    Failed(_x, _i, _s, _z) => fail()
+
+fn prefix_instantiates() : VTy ! {Solve(Sol), TcFail} =
+  let t = fresh_ty_meta()
+  absorb_recursive(VInt, t)
+  zonk_v(t)
+
+test fn recursive_absorption_solves_prefix_arguments() =
+  expect_equal(Ok(VInt), run_tc(\() -> prefix_instantiates()))

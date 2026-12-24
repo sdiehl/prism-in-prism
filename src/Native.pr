@@ -3,11 +3,19 @@ import Control.Fresh (Fresh)
 import Core (CoreFn, DataDef, Operation)
 import Syntax.Source (Span)
 import Json (encode)
-import CoreWire (document)
+import CoreWire (document, verify_linked)
 import Lower (lower_module)
 import Optimize (run_pass)
 import Optimize.Substitute (Simplify)
 import Refusal (Refusal)
+
+-- | Verify exactly as for a Core export, skipping the export itself.
+pub fn lower_verified(optimized, cells, ops, data, entries) =
+  verify_linked(entries)
+  simplified(optimized, cells, ops, data, entries)
+
+fn simplified(optimized, cells, ops, data, entries) =
+  lower_module(optimized, cells, ops, data, run_pass(entries, Simplify))
 
 -- | Eliminate administrative binds before creating resumption closures.
 pub fn native_module(
@@ -18,8 +26,7 @@ pub fn native_module(
   entries : List((CoreFn, Span))
 ) : String ! {Fresh, Refusal} =
   let core = document(ops, data, entries)
-  let lowered =
-    lower_module(optimized, cells, ops, data, run_pass(entries, Simplify))
+  let lowered = simplified(optimized, cells, ops, data, entries)
   -- Canonical JSON never contains a literal newline. Keep the two
   -- documents separate so no parser needs to unescape the entire Core.
   "{core}\n{encode(lowered)}"

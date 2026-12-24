@@ -20,6 +20,25 @@ stage0:
         exit 1
     fi
     printf -- '-- | Version of the compiler used to build this frontend.\npub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
+    # Older distributions lack the indexed analysis helpers. Only manage
+    # links to our own copies, leaving real source files alone.
+    for name in MultiMap Worklist Index; do
+        path="src/Data/$name.pr"
+        fallback="../../compat/Data/$name.pr"
+        if [[ -L "$path" && "$(readlink "$path")" == "$fallback" ]]; then
+            unlink "$path"
+        fi
+        if [[ ! -f "{{checkout}}/lib/std/Data/$name.pr" ]]; then
+            mkdir -p src/Data
+            ln -s "$fallback" "$path"
+        fi
+    done
+    if [[ -L src/Syntax && "$(readlink src/Syntax)" == ../compat/Syntax ]]; then
+        unlink src/Syntax
+    fi
+    if [[ ! -f "{{checkout}}/lib/std/Syntax/Format.pr" ]]; then
+        ln -s ../compat/Syntax src/Syntax
+    fi
     echo "Stage 0: {{compiler}} ($stamp)"
 
 build: stage0
@@ -96,9 +115,28 @@ native-check: native-tools
     python3 tests/lowering/abi.py
     python3 tests/lowering/test.py --suite
 
+# Compare every ownership convention on both lowering routes.
+ownership-check: native-tools
+    python3 benches/test_bootstrap_sites.py
+    python3 tests/lowering/check_passes.py
+    python3 tests/lowering/test.py --suite --ownership-matrix
+    python3 tests/lowering/check_probes.py
+
+# Pass one or more saved .lowered files after native-tools.
+ownership-profile +captures:
+    python3 benches/ownership.py {{captures}}
+
 # Rebuild the native compiler twice without the Rust Core bridge.
 native-bootstrap: native-tools
     python3 scripts/native_bootstrap.py
+
+# Measure clean rebuilds of both tools from a frozen stage-two directory.
+native-rebuild stage2 runs="5" opt="0":
+    python3 scripts/rebuild.py "{{stage2}}" --runs "{{runs}}" --opt "{{opt}}"
+
+# Attribute allocations in the installed native compiler on a frozen input.
+bootstrap-sites stage2 *args:
+    python3 benches/bootstrap_sites.py "{{stage2}}" {{args}}
 
 # Run every optimizer stage through the Rust verifier and the native bridge.
 optimizer-check *flags: build core-backend
@@ -107,3 +145,8 @@ optimizer-check *flags: build core-backend
 # Compare the Prism emitter with the reference backend on captured programs.
 backend-check *flags:
     python3 tests/backend/check.py {{flags}}
+
+# Build an offline toolchain in a new directory. It can be moved as a unit.
+[positional-arguments]
+standalone prefix="target/standalone": stage0
+    PRISM="{{compiler}}" python3 scripts/distribution.py "$1"

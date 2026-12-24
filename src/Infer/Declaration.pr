@@ -6,7 +6,7 @@ import Control.Solve (Solve)
 import Data.Map (map_empty, map_lookup, map_insert, map_member)
 import Data.Maybe (unwrap_or)
 import Data.Graph (graph_scc, graph_from_edges)
-import Data.Foldable (length, any)
+import Data.Foldable (length, any, elem)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
 import Data.String (starts_with)
@@ -14,8 +14,9 @@ import Syntax.Ast (..)
 import Solve (..)
 import Json (Json, JInt, JNull, JArr, JObj, JStr, encode)
 import Infer.Environment (
-  CtorInfo, Global, EnvEntry, BValue, BGiven, BClosed, scope_items, Inputs,
-  InferScope, string_member, int_member, Goal, indexed_globals, type_scope
+  CtorInfo, Global, EnvEntry, BValue, BGiven, BClosed, env_put, mono,
+  scope_items, Inputs, InferScope, string_member, int_member, Goal,
+  indexed_globals, type_scope
 )
 import Infer.Annotation (
   AnnotationNames, rowname_get, nominal_name, annot_ty_of, declared_row_of,
@@ -183,7 +184,30 @@ pub fn check_body(
   let (body_ty, evidence) =
     run_writer(\() -> in_context(decl.body, context, ambient, scope))
   unify_v(body_ty, result)
+  check_contract(seed, scope)
   evidence
+
+-- Contracts have their own pure scope. Their witnesses are never consumed
+-- by the runtime body. Proving the propositions belongs to the verifier.
+fn check_contract(seed : Seed, scope : InferScope) =
+  let d = seed.decl
+  match (d.reqs, d.enss, d.measure) of
+    ([], [], None) => ()
+    _ =>
+      let local = { scope | env = seed.locals, record_types = false }
+      let _pre = map(\(e) -> obligation(e, VBool, local), d.reqs)
+      let _post = map(
+          \(c : Ensure) -> obligation(c.expr, VBool, { local | env = env_put(c.binder, mono(seed.result), seed.locals) }),
+          d.enss,
+        )
+      match d.measure of
+        None => ()
+        Some(e) => obligation(e, VInt, local)
+
+fn obligation(e, ty, scope) =
+  let _checked =
+    run_writer(\() -> in_context(e, Some(ty), row_closed([]), scope))
+  ()
 
 fn let_scheme(e : Evidence) : List((String, Scheme)) =
   match e of
@@ -221,6 +245,23 @@ pub fn finish_body(
   let assumptions = seed.goals
   check_declared_row(decl, annotation.tys, annotation.rows, ambient)
   check_rigid_rows(annotation.rows, [])
+  if decl.is_replayable then
+    let allowed = [
+        "Console",
+        "FileSystem",
+        "Random",
+        "Env",
+        "Clock",
+        "Output",
+        "Exn",
+        "Fail",
+      ]
+    match (filter(
+          \(l : Label) -> not(elem(l.name, allowed)),
+          zonk_row(ambient).labels,
+        )) of
+      [] => ()
+      bad :: _ => tc_fail(Mismatch("recordable effect", bad.name))
   check_lent(decl, zonk_row(ambient), zonk_v(VTuple(Cons(seed.result, params))))
   mobility_check(decl, evidence, ctors, env, annotation.tys)
   let written = written_row_residuals(annotation.rows)
@@ -360,6 +401,10 @@ fn wire_type(t : VTy) : Json =
     VUsage(body, facts) =>
       JObj([("Usage", JArr([wire_type(body), JArr(map(JStr, facts))]))])
     VTuple(items) => JObj([("Tuple", JArr(map(wire_type, items)))])
+    VRowForall(b, body) =>
+      JObj([
+          ("ForallRow", JArr([JInt(name_id(bound_name(b))), wire_type(body)])),
+        ])
     VForall(b, body) =>
       JObj([("Forall", JArr([JInt(name_id(bound_name(b))), wire_type(body)]))])
     VVar(v) => JObj([("Var", JInt(name_id(v)))])

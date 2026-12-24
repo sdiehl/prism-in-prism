@@ -71,8 +71,7 @@ def engagement():
         raise RuntimeError("lost abandonment guard around a finalizer")
 
 
-def compile_ir(source, work, general):
-    ir = dump("llvm", source, general)
+def compile_ir(source, work, ir):
     if source.name == "DeepFresh.pr":
         symbol = b"@prismfn_ZslowerZddrive("
         body = ir.split(b"define i64 " + symbol, 1)[-1].split(b"\n}", 1)[0]
@@ -91,7 +90,40 @@ def reference_output(path, work, route):
     return backend.observe(exe)
 
 
-def check(path, runtime, levels, conventions):
+def variants(source, work, general, matrix):
+    if not matrix:
+        yield "default", dump("llvm", source, general)
+        return
+    # Replay identical post-effect bytes. Only the ownership strategy varies.
+    capture = work / "input.lowered"
+    capture.write_bytes(dump("lowered", source, general))
+    for mode in ("conservative", "borrow", "reuse"):
+        p = subprocess.run([DRIVER, "--ownership", mode, "emit", capture],
+                           capture_output=True, timeout=300,
+                           env={**os.environ, "PRISM_CHECK_LEAKS": "1"})
+        if p.returncode or p.stderr != backend.LEAKS:
+            raise RuntimeError(f"{mode} emission failed: {p.stderr[-500:]!r}")
+        yield mode, p.stdout
+
+
+def ownership_engagement(work):
+    # The handler fixture has no pure spine reader. Require an actual RC
+    # reduction in a shared-input program, independent of the driver layout.
+    cases = TESTS / "lowering/cases"
+    reads = dict(variants(cases / "ReadTwice.pr", work, False, True))
+    retain = b"call void @prism_rc_inc("
+    if reads["borrow"].count(retain) >= reads["conservative"].count(retain):
+        raise RuntimeError("borrowing did not remove retains on the shared input")
+    ir = dict(variants(cases / "BoxedChoice.pr", work, False, True))
+    recycle = b"call i64 @prism_reuse_token("
+    driver = ir["reuse"].split(b"define i64 @prismfn_ZslowerZddrive(", 1)[1].split(b"\n}", 1)[0]
+    if recycle not in driver:
+        raise RuntimeError("no saved frame reuses its instruction")
+    if recycle in ir["borrow"] or recycle not in ir["reuse"]:
+        raise RuntimeError("expected constructor recycling only in reuse mode")
+
+
+def check(path, runtime, levels, conventions, matrix):
     try:
         with TemporaryDirectory() as folder:
             work = Path(folder)
@@ -102,14 +134,15 @@ def check(path, runtime, levels, conventions):
             if expected[2]:
                 raise RuntimeError(f"reference failed {expected}")
             for general in conventions:
-                bc = compile_ir(path, work, general)
-                for level in levels:
-                    exe = work / "program"
-                    backend.link(runtime, bc, exe, level)
-                    result = backend.observe(exe)
-                    if result != expected:
-                        name = "general" if general else "optimized"
-                        raise RuntimeError(f"{name} {level} expected {expected!r}, got {result!r}")
+                for mode, ir in variants(path, work, general, matrix):
+                    bc = compile_ir(path, work, ir)
+                    for level in levels:
+                        exe = work / "program"
+                        backend.link(runtime, bc, exe, level)
+                        result = backend.observe(exe)
+                        if result != expected:
+                            name = "general" if general else "optimized"
+                            raise RuntimeError(f"{mode} {name} {level} expected {expected!r}, got {result!r}")
     except subprocess.CalledProcessError as error:
         return f"FAIL {path.name} {error.stderr[-500:]!r}"
     except Exception as error:
@@ -121,6 +154,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--suite", action="store_true")
+    parser.add_argument("--ownership-matrix", action="store_true",
+                        help="compare all ownership conventions on each captured program")
     parser.add_argument("--native", type=Path)
     parser.add_argument("-j", type=int, default=4)
     parser.add_argument("sources", nargs="*", type=Path)
@@ -158,11 +193,13 @@ def main():
                 paths += list(core.effect_modules(work))
                 paths += [c.path for c in native.order_cases(work)]
         conventions = [True, False] if opts.suite else [False]
+        if opts.ownership_matrix:
+            ownership_engagement(work)
         if opts.suite:
             engagement()
         passed = 0
         with ThreadPoolExecutor(opts.j) as pool:
-            for line in pool.map(lambda p: check(p, runtime, ["-O0", "-O2"], conventions), paths):
+            for line in pool.map(lambda p: check(p, runtime, ["-O0", "-O2"], conventions, opts.ownership_matrix), paths):
                 print(line, flush=True)
                 passed += line.startswith("PASS")
         print(f"{passed}/{len(paths)} matched")

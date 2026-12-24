@@ -1,0 +1,174 @@
+import Core (..)
+import Control.Fresh (Fresh, run_fresh)
+import Evaluate (
+  Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, function_table,
+  run_function
+)
+import Test (expect_equal)
+
+fn int(n : CompNode) : Comp = Comp { result = TInt, node = n }
+
+fn lit(x : Int) : Comp = int(Return(IntVal(x)))
+
+fn define(name : String, params : List(Local), body : Comp) : CoreFn =
+  CoreFn {
+    rows = [],
+    variables = [],
+    name = name,
+    params = params,
+    row = [],
+    body = body
+  }
+
+fn answer(
+  fs : List(CoreFn),
+  entry : String,
+  args : List(Datum),
+  budget : Int
+) : Result(Int, Stuck) =
+  match run_function(function_table(fs), entry, args, budget) of
+    Ok((MInt(n), _)) => Ok(n)
+    Ok(_) => Err(Illformed("not an integer"))
+    Err(why) => Err(why)
+
+fn spin() : CoreFn = define("spin", [], int(Direct("spin", [], [], [], [])))
+
+fn outer() : CoreFn ! {Fresh} =
+  let x = local("x", TInt)
+  let inner = int(Direct("spin", [], [], [], []))
+  define("outer", [], int(Bind(inner, x, int(Return(use_local(x))))))
+
+-- total(n) = n + total(n - 1), so every level leaves an addition pending.
+fn total() : CoreFn ! {Fresh} =
+  let n = local("n", TInt)
+  let zero = local("zero", TBool)
+  let less = local("less", TInt)
+  let rest = local("rest", TInt)
+  let recur = int(Direct("total", [], [], [use_local(less)], []))
+  let sum = int(IntPrim(IntAdd, use_local(n), use_local(rest)))
+  let step = int(
+      Bind(
+          int(IntPrim(IntSub, use_local(n), IntVal(1))),
+          less,
+          int(Bind(recur, rest, sum)),
+        ),
+    )
+  let test =
+    Comp { result = TBool, node = IntPrim(IntEq, use_local(n), IntVal(0)) }
+  let choice = int(IfThenElse(use_local(zero), lit(0), step))
+  define("total", [n], int(Bind(test, zero, choice)))
+
+fn ask() : Request =
+  let op =
+    Operation {
+      name = "ask",
+      local_name = "ask",
+      owner = "Ask",
+      variables = [],
+      rows = [],
+      arity = 0,
+      inputs = [],
+      answer = TInt,
+      grade = None
+    }
+  Request { op = op, types = [] }
+
+fn resumed(k : Local, x : Int) : Comp =
+  let callee = Comp {
+    result = TFunction([], [TInt], TInt, []),
+    node = Force(use_local(k))
+  }
+  int(App(callee, [IntVal(x)]))
+
+-- Run the action under a handler whose clause is built from its resumption.
+fn handled(action : Comp, clause : (Local) -> Comp ! {Fresh}) : Comp ! {Fresh} =
+  let k = local("resume", TThunk(TFunction([], [TInt], TInt, [])))
+  let returned = local("returned", TInt)
+  let arm =
+    ClauseBody { request = ask(), params = [], resume = k, body = clause(k) }
+  int(
+      Handle(
+          action,
+          returned,
+          int(Return(use_local(returned))),
+          None,
+          [arm],
+          [],
+          [],
+        ),
+    )
+
+fn both(k : Local) : Comp ! {Fresh} =
+  let a = local("a", TInt)
+  let b = local("b", TInt)
+  let sum = int(IntPrim(IntAdd, use_local(a), use_local(b)))
+  int(Bind(resumed(k, 1), a, int(Bind(resumed(k, 2), b, sum))))
+
+fn twice() : CoreFn ! {Fresh} =
+  let x = local("x", TInt)
+  let tenfold = int(IntPrim(IntMul, use_local(x), IntVal(10)))
+  let action = int(Bind(int(Perform(ask(), [])), x, tenfold))
+  define("twice", [], handled(action, both))
+
+fn masked() : CoreFn ! {Fresh} =
+  let action = int(Mask(["Ask"], int(Perform(ask(), []))))
+  let inner = handled(action, \(k) -> resumed(k, 2))
+  define("masked", [], handled(inner, \(k) -> resumed(k, 1)))
+
+fn reading() : CoreFn =
+  let op =
+    BuiltinOp {
+      name = "ReadFile",
+      convention = Effect,
+      types = [],
+      params = [TString],
+      result = TString
+    }
+  define("reading", [], int(BuiltinCall(op, [TextVal("/etc/passwd")])))
+
+fn past_the_end() : CoreFn =
+  let op = runtime("ByteAt", [TString, TInt], TInt)
+  define("past", [], int(BuiltinCall(op, [TextVal("ab"), IntVal(5)])))
+
+test fn budget_stops_a_loop_and_names_its_calls() =
+  let fs = [spin(), run_fresh(outer)]
+  expect_equal(
+      Err(Exhausted(1000, ["outer", "spin"])),
+      answer(fs, "outer", [], 1000),
+    )
+
+test fn pending_work_waits_in_frames() =
+  let fs = [run_fresh(total)]
+  expect_equal(Ok(2001000), answer(fs, "total", [MInt(2000)], 100000))
+
+test fn a_resumption_runs_as_often_as_it_is_called() =
+  expect_equal(Ok(30), answer([run_fresh(twice)], "twice", [], 1000))
+
+test fn a_mask_passes_the_nearest_handler() =
+  expect_equal(Ok(1), answer([run_fresh(masked)], "masked", [], 1000))
+
+test fn an_unhandled_operation_is_refused() =
+  let f = define("bare", [], int(Perform(ask(), [])))
+  expect_equal(
+      Err(Forbidden("effect Ask is performed without a handler")),
+      answer([f], "bare", [], 1000),
+    )
+
+test fn output_is_refused() =
+  let f = define("shout", [], int(PrintInt(IntVal(1))))
+  expect_equal(
+      Err(Forbidden("printing performs output")),
+      answer([f], "shout", [], 1000),
+    )
+
+test fn an_effectful_primitive_is_refused() =
+  expect_equal(
+      Err(Forbidden("ReadFile performs input or output")),
+      answer([reading()], "reading", [], 1000),
+    )
+
+test fn a_read_past_the_end_traps() =
+  expect_equal(
+      Err(Trapped("index 5 is outside a length of 2")),
+      answer([past_the_end()], "past", [], 1000),
+    )

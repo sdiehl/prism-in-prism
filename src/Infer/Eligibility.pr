@@ -1,7 +1,7 @@
 -- | Classify unsupported syntax and distinguish missing coverage from type errors.
 
 import Syntax.Walk (expr_children)
-import Data.Foldable (length, any)
+import Data.Foldable (any)
 import Data.List (..)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
@@ -201,18 +201,10 @@ fn unsupported_decl(decl : Decl) : Option((String, Span, String)) =
     None =>
       if not(supported_constraints(decl.constraints)) then
         Some(("constraint", decl.span, "expected variable constraints"))
-      elif length(decl.reqs) > 0 || length(decl.enss) > 0 then
-        Some(("contract", decl.span, "contracts are not T1"))
       else
-        match decl.measure of
-          Some(_) =>
-            Some(("decreases", decl.span, "termination measures are not T1"))
-          None =>
-            -- A resource modifier is a claim about the declaration. It does
-            -- not change the declaration's type or what it computes.
-            match signature_refusal(decl) of
-              Some((kind, reason)) => Some((kind, decl.span, reason))
-              None => None
+        match signature_refusal(decl) of
+          Some((kind, reason)) => Some((kind, decl.span, reason))
+          None => None
 
 -- | Two checker failures report the shadow's own horizon rather than a
 -- disagreement: a name and a constructor the shadow's environment does not

@@ -15,6 +15,17 @@ from runtime import CC, RUNTIME, libraries
 
 PHASES = ((".core", "Typed Core"), (".lowered", "effect lowering"),
           (".ll", "LLVM"), ("", "executable"))
+UNITS = {"frontend": "src/Main.pr", "compiler": "src/Driver.pr"}
+
+
+def link_tools(run):
+    tools = run / "tools"
+    tools.mkdir()
+    for name in ("ld", "as", "xcrun", "dsymutil"):
+        tool = shutil.which(name)
+        if tool:
+            (tools / name).symlink_to(tool)
+    return tools
 
 
 def environment(work, tools):
@@ -24,8 +35,11 @@ def environment(work, tools):
             "LC_ALL": "C", "TZ": "UTC", "PRISM_FRONTEND": str(work / "bin/frontend")}
 
 
-def run_stage(work, name, source, env, cc, opt):
+def run_stage(work, name, source, env, cc, opt, installed=False):
     cmd = ["bin/compiler", "build", source, "lib", "runtime", name, cc, opt]
+    if installed:
+        cmd = ["bin/compiler", "build", "--save-temps", source, "-o", name, "-O", opt.removeprefix("-O")]
+        env = dict(env, PRISM_HOME=str(work), PRISM_CC=cc)
     start = monotonic()
     with (work / f"{name}.log").open("wb") as log:
         with subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=log) as proc:
@@ -34,6 +48,7 @@ def run_stage(work, name, source, env, cc, opt):
     elapsed = monotonic() - start
     peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     record = {"seconds": round(elapsed, 3), "max_rss_bytes": peak,
+              "cpu_seconds": round(usage.ru_utime + usage.ru_stime, 3),
               "exit": proc.returncode, "outputs": {}}
     for suffix, phase in PHASES:
         path = work / (name + suffix)
@@ -83,18 +98,12 @@ def bootstrap(args, cc):
         build()
     run = Path(mkdtemp(prefix="bootstrap-", dir=OUT))
     print(run, flush=True)
-    tools = run / "tools"
-    tools.mkdir()
-    for name in ("ld", "as", "xcrun", "dsymutil"):
-        tool = shutil.which(name)
-        if tool:
-            (tools / name).symlink_to(tool)
+    tools = link_tools(run)
     tree = run / "inputs"
     stage(tree / "src")
     shutil.copytree(RUST / "lib", tree / "lib")
     shutil.copytree(RUNTIME, tree / "runtime")
     shutil.copyfile(ROOT / "tests/lowering/cases/BoxedChoice.pr", tree / "Choice.pr")
-    units = {"frontend": "src/Main.pr", "compiler": "src/Driver.pr"}
     binaries = {"compiler": DRIVER, "frontend": FRONT}
     previous = {}
     for number in (2, 3):
@@ -113,12 +122,12 @@ def bootstrap(args, cc):
         previous["choice"] = fixture
         if args.smoke or (args.stage2 and number == 3):
             continue
-        for name, source in units.items():
+        for name, source in UNITS.items():
             record = run_stage(work, name, source, env, cc, "-O" + args.opt)
             if name in previous:
                 compare(previous[name], record, name)
             previous[name] = record
-        binaries = {name: work / name for name in units}
+        binaries = {name: work / name for name in UNITS}
     if args.smoke:
         print("fixture repeatability passed")
     elif args.stage2:

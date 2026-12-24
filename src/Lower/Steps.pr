@@ -1,7 +1,9 @@
 -- | A step holds either the result or a suspended operation. The resume
 -- queue is persistent. Only the obligation to clean up a discarded
 -- continuation needs a mutable flag.
-import Lower.Drive (deliver, push, driver_entry, drive)
+import Lower.Drive (
+  done, pending, packet, chain, push, arrow, driver_entry, drive
+)
 import Lower.Terms (
   node, term, ref, number, flag, unit, ret, tuple, bound, invoke, closure, call,
   cond, binary, unpack, entry, select, alternative
@@ -26,15 +28,6 @@ let cleanup_name = "$lower.ensure"
 
 let guard_name = "$lower.guard"
 
-let slots = ["ok", "value", "op", "args", "skip", "resume", "abort"]
-
--- | A completed step carries its answer in the second slot.
-pub fn done(v : Json) =
-  deliver(tuple([flag(true), v, unit, unit, unit, unit, unit]))
-
-fn pending(op, args, skip, resume, abort) =
-  deliver(tuple([flag(false), unit, op, args, skip, resume, abort]))
-
 -- | Suspend with an identity resumption and no cleanup debt.
 pub fn perform(id : Int, vs : List(Json), cleanup : Bool) =
   pending(
@@ -44,13 +37,6 @@ pub fn perform(id : Int, vs : List(Json), cleanup : Bool) =
       unit,
       if cleanup then closure([], done(unit)) else unit,
     )
-
--- | Sequence computations without forcing through a suspension.
-pub fn chain(a : Json, x : String, b : Json) =
-  push(a, closure(["step"], call(sequence_name, [
-      ref("step"),
-      closure([x], b),
-    ])))
 
 -- | Attach a finalizer outside the handler boundary.
 pub fn ensure(a : Json, finalizer : Json) =
@@ -88,36 +74,24 @@ fn extend(op, next) =
 
 fn sequence_body() =
   let k = ref("next")
-  unpack(
-      ref("step"),
-      slots,
-      cond(ref("ok"), invoke(k, [ref("value")]), extend("TaqSnoc", k)),
-    )
+  packet(ref("step"), invoke(k, [ref("value")]), extend("TaqSnoc", k))
 
 -- Consume one arrow. If it suspends, splice the untouched suffix onto
 -- its new queue in constant time instead of replaying every pending bind.
 fn resume_body() =
   let more =
     term("Ctor", [JStr(more_name), JArr([JStr("arrow"), JStr("rest")])])
-  let action = push(invoke(ref("arrow"), [ref("answer")]), closure(["step"], call(append_name, [
-      ref("step"),
-      ref("rest"),
-    ])))
   bound(queue_op("TaqUncons", [ref("queue")]), "view", select(ref("view"), [
-      alternative(more, action),
+      alternative(more, arrow()),
       alternative(JStr("Wild"), done(ref("answer"))),
     ]))
 
 fn append_body() =
   let rest = ref("remaining")
-  unpack(
+  packet(
       ref("step"),
-      slots,
-      cond(
-          ref("ok"),
-          call(resume_name, [ref("value"), rest]),
-          extend("TaqConcat", rest),
-        ),
+      call(resume_name, [ref("value"), rest]),
+      extend("TaqConcat", rest),
     )
 
 fn guarded(a, armed, fin) =
@@ -132,11 +106,7 @@ fn cleanup_body(guard : Bool) =
       guarded(resumed(), ref("armed"), fin)
     else
       ensure(resumed(), fin)
-  let run = unpack(
-      ref("step"),
-      slots,
-      cond(ref("ok"), normal, propagate(later, abandoned)),
-    )
+  let run = packet(ref("step"), normal, propagate(later, abandoned))
   -- Once resumed, this clause can never owe abandonment again. Test at
   -- every suspension, including after a forwarded request comes back.
   -- User finalizers are unconditional and never take this shortcut.
@@ -144,7 +114,7 @@ fn cleanup_body(guard : Bool) =
     bound(
         node("RefGet", ref("armed")),
         "owed",
-        cond(ref("owed"), run, deliver(ref("step"))),
+        cond(ref("owed"), run, ret(ref("step"))),
       )
   else
     run
@@ -152,7 +122,7 @@ fn cleanup_body(guard : Bool) =
 -- | Shared sequencing and unwinding code for the whole module.
 pub fn helpers(cleanup : Bool) =
   let base = [
-      driver_entry(),
+      driver_entry(sequence_name, append_name),
       entry(resume_name, ["answer", "queue"], resume_body()),
       entry(append_name, ["step", "remaining"], append_body()),
       entry(sequence_name, ["step", "next"], sequence_body()),
@@ -166,10 +136,8 @@ pub fn helpers(cleanup : Bool) =
 -- | A handler receives itself as an argument so a resumed continuation
 -- reinstalls this exact handler, without a self-referential heap cell.
 pub fn install(action : Json, complete : Json, dispatch : Json) =
-  let driver = closure(
-      ["driver", "packet"],
-      unpack(ref("packet"), slots, cond(ref("ok"), complete, dispatch)),
-    )
+  let driver =
+    closure(["driver", "packet"], packet(ref("packet"), complete, dispatch))
   push(action, closure(["initial"], bound(ret(driver), "loop", invoke(ref("loop"), [
       ref("loop"),
       ref("initial"),
@@ -237,13 +205,9 @@ pub fn finish(action : Json) =
   bound(
       drive(action),
       "packet",
-      unpack(
+      packet(
           ref("packet"),
-          slots,
-          cond(
-              ref("ok"),
-              ret(ref("value")),
-              node("Error", node("Str", JStr("unhandled operation"))),
-            ),
+          ret(ref("value")),
+          node("Error", node("Str", JStr("unhandled operation"))),
         ),
     )

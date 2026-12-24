@@ -1,5 +1,6 @@
 -- Exercise unreachable paths and malformed ownership without executing them.
 import Lowered (..)
+import Ownership.Reuse (reuse)
 import Ownership.Borrow (Loans)
 import Ownership.Balance (balanced)
 import Refusal (attempt)
@@ -12,6 +13,40 @@ fn accepts(loans, b) =
     Ok(_) => true
     Err(_) => false
 
+fn matched(b) = Inspect(NamedLocal("x"), [(Fields(Some(0), [None, None]), b)])
+
+fn recycles(b) =
+  let drop = Primitive("Drop", [NamedLocal("x")])
+  let result = reuse(matched(Bind(drop, "_", b)))
+  match result of
+    Inspect(_, [(_, Recycle(_, _, _))]) => accepts([], result)
+    _ => false
+
+fn check_reuse() =
+  let c = Immediate(true_word)
+  let small = Product(0, [c])
+  let big = Product(1, [c, c, c])
+  let yes = Yield(small)
+  let no = Direct("finish", [Product(1, [c, c])])
+  let select = Inspect(c, [(DefaultArm, yes), (DefaultArm, no)])
+  let consume = Rebuild("t", small)
+  let grow = Rebuild("t", big)
+  let shell = \(body) -> matched(Recycle("t", NamedLocal("x"), body))
+  let queued = Bind(BuiltinCall("TaqSnoc", [c, c]), "q", Yield(Product(0, [
+      NamedLocal("q"),
+    ])))
+  recycles(yes)
+    && recycles(queued)
+    && recycles(Choose(c, yes, no))
+    && recycles(select)
+    && not(recycles(Choose(c, yes, Yield(c))))
+    && not(recycles(Choose(c, yes, Yield(big))))
+    && not(recycles(Yield(big)))
+    && not(accepts([], shell(grow)))
+    && not(accepts([], shell(Choose(c, consume, grow))))
+    && not(accepts([], shell(Choose(c, consume, Yield(c)))))
+    && not(accepts([], shell(Bind(consume, "v", consume))))
+
 fn main() =
   let x = NamedLocal("x")
   let unit = Yield(Immediate(0))
@@ -21,7 +56,8 @@ fn main() =
   let leak = Choose(Immediate(true_word), give, unit)
   let shell = Recycle("shell", x, unit)
   let copy = Bind(Primitive("Dup", [x]), "_", give)
-  if (accepts([], give)
+  if (check_reuse()
+      && accepts([], give)
       && accepts(["x"], copy)
       && not(accepts(["x"], give))
       && not(accepts([], twice))
