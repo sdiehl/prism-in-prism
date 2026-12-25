@@ -21,8 +21,8 @@ fn extract(
 ) : Option((Atom, List(Atom))) =
   match xs of
     [] => None
-    Product(tag, fields) :: rest if length(fields) <= capacity =>
-      Some((Product(tag, fields), NamedLocal(tmp) :: rest))
+    Product(tag, origin, fields) :: rest if length(fields) <= capacity =>
+      Some((Product(tag, origin, fields), NamedLocal(tmp) :: rest))
     x :: rest =>
       match extract(tmp, capacity, rest) of
         None => None
@@ -36,8 +36,8 @@ fn spend(token : String, capacity : Int, b : Action) : Option(Action) =
         None => None
         Some((product, args)) =>
           Some(Bind(Rebuild(token, product), tmp, Direct(name, args)))
-    Yield(Product(tag, xs)) if length(xs) <= capacity =>
-      Some(Rebuild(token, Product(tag, xs)))
+    Yield(Product(tag, origin, xs)) if length(xs) <= capacity =>
+      Some(Rebuild(token, Product(tag, origin, xs)))
     Choose(a, y, n) =>
       match spend(token, capacity, y) of
         None => None
@@ -96,6 +96,9 @@ fn recycle(parent : String, capacity : Int, b : Action) : Action =
       Bind(first, x, recycle(parent, capacity, rest))
     Choose(a, y, n) =>
       Choose(a, recycle(parent, capacity, y), recycle(parent, capacity, n))
+    -- The inner match already ran reuse_arm with its own field count.
+    -- An outer capacity must never override that more local evidence.
+    Inspect(NamedLocal(x), _) if x == parent => b
     Inspect(a, arms) =>
       Inspect(
           a,

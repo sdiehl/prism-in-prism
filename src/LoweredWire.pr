@@ -67,6 +67,19 @@ fn read_pattern(cs, j) =
 
 fn atom(cs, j : Json) : Atom ! {Collect, Refusal} =
   match j of
+    JObj([(kind, JArr([JStr(owner), JInt(lo), JInt(hi), inner]))]) if kind == "Located" =>
+      match inner of
+        JObj([(k, JArr([JStr(name), _, _]))]) if k == "Ctor" && lo >= 0 && hi > lo =>
+          let value = atom(cs, inner)
+          -- Nullable constructors have no allocation of their own.
+          if name == "Null" || name == "This" then
+            value
+          else
+            match value of
+              Product(tag, None, values) =>
+                Product(tag, Some((owner, lo, hi)), values)
+              _ => reject("invalid located product")
+        _ => reject("invalid constructor origin")
     JStr(kind) if kind == "Unit" => Immediate(0)
     JObj([(kind, JStr(x))]) if kind == "Var" => NamedLocal(x)
     JObj([(kind, JInt(n))]) if kind == "Int" => Immediate(tagged(n))
@@ -75,9 +88,10 @@ fn atom(cs, j : Json) : Atom ! {Collect, Refusal} =
     JObj([(kind, JInt(n))]) if kind == "I64" || kind == "U64" || kind == "Float" =>
       BoxedWord(n)
     JObj([(kind, JStr(s))]) if kind == "Str" => literal(s)
-    JObj([(kind, JArr(xs))]) if kind == "Tuple" => Product(0, atoms(cs, xs))
+    JObj([(kind, JArr(xs))]) if kind == "Tuple" =>
+      Product(0, None, atoms(cs, xs))
     JObj([(kind, JArr(xs))]) if kind == "UnboxedTuple" =>
-      Product(0, atoms(cs, xs))
+      Product(0, None, atoms(cs, xs))
     JObj([(kind, JArr([JStr(name), JInt(tag), JArr(xs)]))]) if kind == "Ctor" =>
       match (name, tag, xs) of
         (n, 0, []) if n == "Null" => Immediate(0)
@@ -85,7 +99,7 @@ fn atom(cs, j : Json) : Atom ! {Collect, Refusal} =
         _ =>
           if not(constructor(cs, name, length(xs)) == tag) then
             reject("tag of {name}")
-          Product(tag, atoms(cs, xs))
+          Product(tag, None, atoms(cs, xs))
     JObj([(kind, JObj([(inner, JArr([JArr(params), body]))]))]) if kind == "Thunk" && inner == "Lam" =>
       lift_body(map(string, params), action(cs, body))
     JObj([(op, _)]) => reject("unsupported atom {op}")
@@ -122,13 +136,13 @@ fn action(cs, j : Json) : Action ! {Collect, Refusal} =
     JObj([(kind, JArr([a, JArr(xs)]))]) if kind == "Case" =>
       Inspect(atom(cs, a), map(\(x) -> arm(cs, x), xs))
     JObj([(kind, JArr([JStr(op), a, b]))]) if kind == "Prim" =>
-      BinaryOp(op, atom(cs, a), atom(cs, b))
+      BinaryOp(op, Owned(atom(cs, a)), Owned(atom(cs, b)))
     JObj([(kind, JArr([JStr(op), a]))]) if kind == "FloatBuiltin" =>
       Primitive(op, [atom(cs, a)])
     JObj([(kind, JArr([JStr(inner), a]))]) if kind == "Neg" && inner == "Float" =>
       Primitive("NegFloat", [atom(cs, a)])
     JObj([(kind, JArr([JStr(inner), a]))]) if kind == "Neg" && inner == "Int" =>
-      BinaryOp("Sub", Immediate(1), atom(cs, a))
+      BinaryOp("Sub", Owned(Immediate(1)), Owned(atom(cs, a)))
     JObj([(kind, JArr([JStr(inner), a]))]) if kind == "Neg" && inner == "I64" =>
       BuiltinCall("I64Sub", [BoxedWord(0), atom(cs, a)])
     JObj([(kind, JArr([JStr(op), JArr(xs)]))]) if kind == "Io" =>

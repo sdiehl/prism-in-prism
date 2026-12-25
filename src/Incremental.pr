@@ -1,0 +1,378 @@
+-- | Successful check receipts. No cached term or executable enters a build.
+-- Reconstruct scopes and solve each dirty module with its import closure.
+-- Reuse consumers only when their environment and checked interfaces agree.
+import Data.Bytes (read_bytes, bytes_to_string)
+import Data.Result (map_err)
+import Content (digest)
+import Data.List (map, append, concat_map, filter, foldl, is_nil)
+import Data.Foldable (length)
+import Data.Map (map_lookup, map_from_list, map_insert, map_member)
+import Data.Set (set_member, set_from_list)
+import Data.Graph (
+  graph_from_edges, graph_reachable, graph_bfs, graph_reverse, graph_successors
+)
+import Data.String (str_join, split, str_slice, starts_with)
+import Json (Json, JArr, JStr, JObj, JNull, encode, decode)
+import Syntax.Ast (Item, IDecl)
+import Resolve (Sources, Search, ModuleSource, read_sources, import_key)
+import Coverage (CheckSlice)
+import Infer (infer_sources)
+import Parser (parse_source_items)
+
+let newline_byte = 10
+
+type Input = Input {
+  key: String,
+  file: String,
+  stamp: String,
+  needs: List(String)
+}
+
+type Snapshot = Snapshot {
+  shape: String,
+  files: List(Input),
+  interfaces: String
+}
+
+type ProjectCheck = ProjectCheck {
+  items: List(Item),
+  deps: Sources,
+  base: List(Item)
+}
+
+fn row(i : Input) =
+  JArr([JStr(i.key), JStr(i.file), JStr(i.stamp), JArr(map(JStr, i.needs))])
+
+fn input(j : Json) =
+  match j of
+    JArr([JStr(key), JStr(file), JStr(stamp), JArr(xs)]) =>
+      let names = concat_map(\(x) -> match x of { JStr(n) => [n], _ => [] }, xs)
+      if length(names) == length(xs) then
+        [Input { key = key, file = file, stamp = stamp, needs = names }]
+      else
+        []
+    _ => []
+
+fn restore(text : String) =
+  match split(newline_byte, text) of
+    checksum :: header :: lines if checksum == digest(str_join("\n", Cons(header, lines))) =>
+      match decode(header) of
+        Ok(JArr([JStr(shape), JArr(xs)])) =>
+          let files = concat_map(input, xs)
+          if not(is_nil(files)) && length(files) == length(xs) then
+            Some(
+                Snapshot {
+                  shape = shape,
+                  files = files,
+                  interfaces = str_join("\n", lines)
+                },
+              )
+          else
+            None
+        _ => None
+    _ => None
+
+fn packet(snapshot : Snapshot) =
+  let header =
+    encode(JArr([JStr(snapshot.shape), JArr(map(row, snapshot.files))]))
+  let body = "{header}\n{snapshot.interfaces}"
+  "{digest(body)}\n{body}"
+
+-- Keep every byte outside ordinary bodies. Type declarations, imports,
+-- instances and signatures can change the environment before body checking.
+fn skeleton(text : String, items : List(Item)) =
+  let (end, parts) =
+    foldl(\(state, i) -> skip_body(text, state, i), (0, []), items)
+  digest(
+      encode(
+          JArr(
+              map(
+                  JStr,
+                  Cons(digest(str_slice(text, end, byte_len(text))), parts),
+                ),
+            ),
+        ),
+    )
+
+fn skip_body(text : String, state : (Int, List(String)), i : Item) =
+  match i of
+    IDecl { decl = d, .. } =>
+      let span = d.body.span
+      let (offset, sofar) = state
+      if (span.lo >= offset && span.hi > span.lo && span.hi <= byte_len(text)) then
+        (
+            span.hi,
+            Cons(d.name, Cons(digest(str_slice(text, offset, span.lo)), sofar)),
+          )
+      else
+        state
+    _ => state
+
+fn describe(m : ModuleSource, sources : Map(String, (String, String))) =
+  match map_lookup(m.path, sources) of
+    None => []
+    Some((file, text)) =>
+      [
+          (
+              Input {
+                key = m.path,
+                file = file,
+                stamp = digest(text),
+                needs = concat_map(import_key, m.items)
+              },
+              skeleton(text, m.items),
+            ),
+        ]
+
+fn inputs(p : ProjectCheck, entry : (String, String), prelude) =
+  let deps = p.deps
+  let files = deps.files
+  let by_name = map_from_list(
+      map(
+          \(triple) -> match triple of { (key, file, text) => (key, (file, text)) },
+          files,
+        ),
+    )
+  let project = Cons(deps.entry, map(\(m) -> m.path, deps.modules))
+  let names = set_from_list(project)
+  let (file, text) = entry
+  let root = Input {
+    key = deps.entry,
+    file = file,
+    stamp = digest(text),
+    needs = concat_map(import_key, p.items)
+  }
+  let details = Cons(
+      (root, skeleton(text, p.items)),
+      concat_map(\(m) -> describe(m, by_name), deps.modules),
+    )
+  let other = concat_map(
+      \(triple) -> match triple of { (key, file, text) => if key /= deps.entry && set_member(key, names) then [] else [Input { key = key, file = file, stamp = digest(text), needs = [] }] },
+      deps.files,
+    )
+  let absent = map(
+      \(file) -> Input { key = "", file = file, stamp = "", needs = [] },
+      deps.absent,
+    )
+  let support = Cons(prelude, other)
+  let shape = digest(encode(JArr([
+      JArr(map(row, support)),
+      JArr(map(JStr, project)),
+      JArr(map(\(pair) -> JStr(snd(pair)), details)),
+    ])))
+  Snapshot {
+    shape = shape,
+    files = append(append(support, absent), map(fst, details)),
+    interfaces = ""
+  }
+
+fn unchanged(i : Input) =
+  if file_exists(i.file) then
+    i.stamp /= "" && digest(read_file(i.file)) == i.stamp
+  else
+    i.stamp == ""
+
+fn all_current(files : List(Input)) : Bool ! {FileSystem} =
+  match files of
+    [] => true
+    i :: rest => unchanged(i) && all_current(rest)
+
+fn edges(i : Input) = map(\(name) -> (i.key, name), i.needs)
+
+fn checked(p : ProjectCheck, selected : List(String)) =
+  infer_sources(p.items, p.deps, p.base, CheckSlice(selected))
+
+type Decision = Reused | FullCheck(String) | Stopped(List(String))
+
+fn explain(decision) =
+  match decision of
+    Reused => "hit"
+    FullCheck(why) => "full {why}"
+    Stopped(roots) => "unchanged interfaces {str_join(", ", roots)}"
+
+fn whole(p, why : String) =
+  let report = checked(p, [])?
+  Ok((report.text, FullCheck(why)))
+
+fn warnings(lines) =
+  filter(\(line) -> starts_with("warning: ", line), split(newline_byte, lines))
+
+fn compare(p : ProjectCheck, old : Snapshot, current : Snapshot) =
+  if old.shape /= current.shape then
+    whole(p, "environment changed")
+  else
+    let stamps = map_from_list(map(\(i) -> (i.key, i.stamp), old.files))
+    let dirty = filter(
+        \(i) -> i.key /= "" && map_lookup(i.key, stamps) /= Some(i.stamp),
+        current.files,
+      )
+    let roots = map(\(i) -> i.key, dirty)
+    let graph = graph_from_edges(
+        append(
+            map(\(key) -> ("", key), roots),
+            concat_map(edges, current.files),
+          ),
+      )
+    let selected = filter(\(name) -> name /= "", graph_reachable(graph, ""))
+    if is_nil(selected) then
+      whole(p, "search changed")
+    else
+      match checked(p, selected) of
+        Err(_) => whole(p, "confirm refusal")
+        Ok(report) =>
+          let previous = set_from_list(
+              filter(
+                  \(line) -> line /= "@incomplete",
+                  split(newline_byte, old.interfaces),
+                ),
+            )
+          if (str_join("\n", warnings(old.interfaces))
+              == str_join("\n", warnings(report.text))
+              && is_nil(
+                  filter(
+                      \(line) -> not(set_member(line, previous)),
+                      split(newline_byte, report.text),
+                    ),
+                )) then
+            Ok((old.interfaces, Stopped(roots)))
+          else
+            whole(p, "interface changed {str_join(", ", roots)}")
+
+fn refresh(file, search : Search, wired : String, old : Option(Snapshot)) =
+  let text = read_file(file)
+  let items = parse_source_items(text)?
+  let prelude = "{search.library}/prelude.pr"
+  if not(file_exists(prelude)) then
+    Err("missing {prelude}, specify --lib DIR")
+  else
+    let raw = read_file(prelude)
+    let base = map_err(\(msg) -> "{prelude}: {msg}", parse_source_items("{raw}{wired}"))?
+    let deps = read_sources((file, text), search, items, base)?
+    let p = ProjectCheck { items = items, deps = deps, base = base }
+    let lib = Input {
+      key = "<prelude>",
+      file = prelude,
+      stamp = digest(raw),
+      needs = []
+    }
+    let current = inputs(p, (file, text), lib)
+    let result =
+      match old of
+        None => whole(p, "cold")
+        Some(snapshot) => compare(p, snapshot, current)
+    let (interfaces, reason) = result?
+    Ok(({ current | interfaces = interfaces }, reason))
+
+fn saved(cache : String) =
+  if file_exists(cache) then
+    match bytes_to_string(read_bytes(cache)) of
+      Some(text) => restore(text)
+      None => None
+  else
+    None
+
+-- | The driver resolves the package each time. A private cache belongs to
+-- one compiler pair, entry, working directory and ordered search path.
+pub fn incremental(file : String, search : Search, wired : String, cache : String) =
+  let old = saved(cache)
+  match old of
+    Some(snapshot) if all_current(snapshot.files) =>
+      Ok(str_join("\n", Cons("hit", warnings(snapshot.interfaces))))
+    _ =>
+      let (snapshot, reason) = refresh(file, search, wired, old)?
+      Ok("{explain(reason)}\n{packet(snapshot)}")
+
+-- Traverse reverse imports breadth first. Each module retains its first
+-- predecessor so cycles cannot extend a path or replace a shorter route.
+fn route(files : List(Input), key : String, target : String) =
+  let graph = graph_reverse(graph_from_edges(concat_map(edges, files)))
+  let paths = foldl(
+      \(known, u) -> extend_paths(known, u, graph_successors(graph, u)),
+      map_from_list([(key, [key])]),
+      graph_bfs(graph, key),
+    )
+  match map_lookup(target, paths) of
+    Some(xs) => xs
+    None => [key]
+
+fn extend_paths(known : Map(String, List(String)), u, successors) =
+  match map_lookup(u, known) of
+    None => known
+    Some(path) =>
+      foldl(
+          \(m, v) -> if map_member(v, m) then m else map_insert(v, append(path, [v]), m),
+          known,
+          successors,
+        )
+
+fn changes(old : List(Input), fresh : List(Input)) =
+  let before = map_from_list(map(\(i) -> (i.file, i.stamp), old))
+  filter(
+      \(i) -> i.stamp /= "" && map_lookup(i.file, before) /= Some(i.stamp),
+      fresh,
+    )
+
+fn evidence(
+  file,
+  previous : Option(Snapshot),
+  current : Snapshot,
+  decision,
+  json
+) =
+  let reason = explain(decision)
+  let (prior, changed) =
+    match previous of
+      None => (JNull, [])
+      Some(old) =>
+        (JStr(digest(packet(old))), changes(old.files, current.files))
+  let (first, path, stop) =
+    match changed of
+      [] => ("", [], "")
+      i :: _ =>
+        let entry = filter(\(item) -> item.file == file, current.files)
+        let target =
+          match entry of
+            root :: _ => root.key
+            [] => ""
+        let equal =
+          match decision of
+            Stopped(_) => true
+            _ => false
+        (
+            i.file,
+            route(current.files, i.key, target),
+            if equal then i.key else "",
+          )
+  if json then
+    encode(JObj([
+        ("schema", JStr("prism.why-rebuild/1")),
+        ("target", JStr(file)),
+        ("previous", prior),
+        ("current", JStr(digest(packet(current)))),
+        ("decision", JStr(reason)),
+        ("changed", JArr(map(\(i) -> JStr(i.file), changed))),
+        ("path", JArr(map(JStr, path))),
+        ("stopped_at", if stop == "" then JNull else JStr(stop)),
+      ]))
+  else
+    let chain =
+      if first == "" then
+        ""
+      else
+        "\nfirst change {first}\nimport path {str_join(" -> ", path)}"
+    let end =
+      if stop == "" then
+        ""
+      else
+        "\npropagation stopped at {stop} (equal interface)"
+    "{file} {reason}{chain}{end}"
+
+-- | A prospective check leaves the previous receipt intact.
+pub fn why_rebuild(file, search, wired, cache, json) =
+  let old = saved(cache)
+  match old of
+    Some(snapshot) if all_current(snapshot.files) =>
+      Ok(evidence(file, old, snapshot, Reused, json))
+    _ =>
+      let (current, reason) = refresh(file, search, wired, old)?
+      Ok(evidence(file, old, current, reason, json))

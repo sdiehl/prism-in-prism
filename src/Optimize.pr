@@ -16,7 +16,8 @@ import Syntax.Source (Span)
 pub let pipeline : List(Pass) =
   [Simplify, Specialize, Inline, Simplify, Simplify, Share]
 
-fn describe(pair : (CoreFn, Span)) =
+-- | Pair a function with its original span and budget information.
+pub fn describe(pair : (CoreFn, Span)) =
   let (f, span) = pair
   Definition { fn_body = f, facts = inspect(f.body), span = span }
 

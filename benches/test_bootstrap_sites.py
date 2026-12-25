@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from bootstrap_sites import instrument, summarize
+from bootstrap_sites import instrument, owners, summarize
 
 IR = """define i64 @first() {
   %a = call ptr @prism_alloc(i64 3)
@@ -35,6 +35,25 @@ class Census(unittest.TestCase):
         self.assertEqual([(s["function"], s["ordinal"]) for s in self.sites],
                          [("first", 0), ("first", 1), ("second", 0)])
         self.assertIn(b"@prism_observe_cell(i64 1, i64 %token)", first)
+
+    def test_trace_lifted_sites_through_dense_tags(self):
+        self.source.write_text("""define i64 @root() {
+  %a = call ptr @prism_alloc_closure(i64 0)
+  store i64 2, ptr %tag
+}
+define i64 @prismlam_7() {
+  %b = call ptr @prism_alloc_closure(i64 1)
+  store i64 1, ptr %tag
+}
+define i64 @prismap_1() {
+    i64 1, label %closure.3
+    i64 2, label %closure.7
+}
+""")
+        self.assertEqual(owners(self.source), {"prismlam_3": "root", "prismlam_7": "root"})
+        self.source.write_text(self.source.read_text().replace("@root()", "@prismlam_3()"))
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            owners(self.source)
 
     def test_fresh_and_reuse(self):
         totals = summarize(self.sites, ["4 0", "7 5", "0 0"], COUNTERS)

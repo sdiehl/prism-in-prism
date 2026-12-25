@@ -7,6 +7,15 @@ fn config() : Project =
   , license = "MIT"
   , description = Some("A Prism compiler written in Prism.")
   , entry = "src/Main.pr"
-  , dependencies = [path_dependency("llvm", "../prism/packages/llvm")]
+  , dependencies = [
+        pinned_dependency(
+            "compiler-explain",
+            "prism-core-hash-v2:cd8d66ccbe4d4369a8c92558c3baaa5b9847d1dc4f133598dd5174d9948a3524",
+          ),
+        pinned_dependency(
+            "llvm",
+            "prism-core-hash-v2:24602f0bf5809aa7eb2da9b0070bd72a591348f8853536034900e95fc762fefb",
+          ),
+      ]
   , lints = [lint_allow("L0203")]
   }

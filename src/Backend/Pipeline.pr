@@ -10,14 +10,18 @@ import Proc (command, collect, check, text, run_proc, Feed, NoInput)
 import Data.List (append)
 
 -- | Validate the lowered worker response before native ownership analysis.
-pub fn emit_native_ir(mode, document) =
+pub fn verified_program(mode, document) =
   let parsed =
     match decode(document) of
       Ok(tree) => Ok(tree)
       Err(e) => Err(json_error_message(e))
   let lowered = parsed?
   let raw = attempt(\() -> lift_program(runtime_layout(), lowered))?
-  let checked = own_native(mode, raw)?
+  own_native(mode, raw)
+
+-- | Render the same program inspected by ownership queries.
+pub fn emit_native_ir(mode, document) =
+  let checked = verified_program(mode, document)?
   let llvm = emit_module(checked)?
   Ok(render(llvm))
 

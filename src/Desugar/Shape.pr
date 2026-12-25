@@ -1,5 +1,6 @@
 -- | The shape digest of a data declaration: its format, with the spelling of
 -- | type parameters erased to their positions.
+import Content (framed)
 import Syntax.Ast (..)
 import Data.List (map, foldr, append, position)
 import Data.String (str_join, str_slice)
@@ -13,20 +14,17 @@ let shape_width : Int = 16
 
 fn shape_all(parts : List(String)) : String = str_join("", parts)
 
--- A name behind its byte length, so no name runs into its neighbour.
-fn shape_token(s : String) : String = "{byte_len(s)}:{s}"
-
 -- A bound parameter by position, any other name as a leaf.
 fn shape_name(s : String, bound : List(String)) : String =
   match position(\(p) -> p == s, bound) of
     Some(i) => "p{i};"
-    None => "n{shape_token(s)}"
+    None => "n{framed(s)}"
 
 fn shape_types(ts : List(Ty), bound : List(String)) : String =
   "[{shape_all(map(\(t) -> shape_type(t, bound), ts))}]"
 
 fn shape_field(f : CField, bound : List(String)) : String =
-  "{shape_token(f.name)}{shape_type(f.ty, bound)}"
+  "{framed(f.name)}{shape_type(f.ty, bound)}"
 
 fn shape_type(t : Ty, bound : List(String)) : String =
   match t of
@@ -66,7 +64,7 @@ fn shape_row(r : Row, bound : List(String)) : String =
     (labels, tail) =>
       let ordered = foldr(shape_ordered, [], labels)
       let written = map(
-          \(l : EffLabel) -> "{shape_token(l.name)}{shape_types(l.args, bound)}",
+          \(l : EffLabel) -> "{framed(l.name)}{shape_types(l.args, bound)}",
           ordered,
         )
       "rc{shape_all(written)}{shape_tail(tail, bound)}"
@@ -101,7 +99,7 @@ fn shape_ctor(c : Ctor, bound : List(String)) : String =
         "r{shape_all(map(\(f) -> shape_field(f, bound), fields))}"
       CPositional(args) =>
         "a{shape_all(map(\(t) -> shape_type(t, bound), args))}"
-  "{shape_token(c.name)}{body};"
+  "{framed(c.name)}{body};"
 
 fn shape_flag(b : Bool) : String =
   if b then
@@ -121,7 +119,8 @@ pub fn shape_digest(item : Item) : Option(String) =
       ctors = ctors,
       ..
     } =>
-      let head = "{shape_scheme}|data{shape_token(name)}nt{shape_flag(nt)};K{length(params)};"
+      let head =
+        "{shape_scheme}|data{framed(name)}nt{shape_flag(nt)};K{length(params)};"
       let body = shape_all(map(\(c) -> shape_ctor(c, params), ctors))
       let written = "{head}{shape_all(map(shape_kind, kinds))}\{{body}\}"
       Some(str_slice(blake3(written), 0, shape_width))

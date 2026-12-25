@@ -10,7 +10,8 @@ import sys
 from tempfile import mkdtemp
 from time import monotonic
 
-from build import DRIVER, FRONT, ROOT, RUST, OUT, build, stage
+from build import DRIVER, FRONT, ROOT, OUT, build, stage
+import seed
 from runtime import CC, RUNTIME, libraries
 
 PHASES = ((".core", "Typed Core"), (".lowered", "effect lowering"),
@@ -38,7 +39,7 @@ def environment(work, tools):
 def run_stage(work, name, source, env, cc, opt, installed=False):
     cmd = ["bin/compiler", "build", source, "lib", "runtime", name, cc, opt]
     if installed:
-        cmd = ["bin/compiler", "build", "--save-temps", source, "-o", name, "-O", opt.removeprefix("-O")]
+        cmd = ["bin/compiler", "build", "--save-temps", source, "-o", name, "--backend-opt", opt.removeprefix("-O")]
         env = dict(env, PRISM_HOME=str(work), PRISM_CC=cc)
     start = monotonic()
     with (work / f"{name}.log").open("wb") as log:
@@ -101,7 +102,7 @@ def bootstrap(args, cc):
     tools = link_tools(run)
     tree = run / "inputs"
     stage(tree / "src")
-    shutil.copytree(RUST / "lib", tree / "lib")
+    seed.sources("lib", tree / "lib")
     shutil.copytree(RUNTIME, tree / "runtime")
     shutil.copyfile(ROOT / "tests/lowering/cases/BoxedChoice.pr", tree / "Choice.pr")
     binaries = {"compiler": DRIVER, "frontend": FRONT}

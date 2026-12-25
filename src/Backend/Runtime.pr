@@ -10,12 +10,65 @@ import LLVM.Vector (fcmp)
 import Backend.ABI (Context, word, invoke_name)
 import Data.List (map, zip_with)
 import Data.Map (map_lookup)
+import Refusal (or_reject)
 import Data.Foldable (length)
 import Lowered (PassWord, Untag, Unbox, Builtin)
 
--- | Release an owned reference. The runtime ignores zero and tagged values.
-pub fn release(c, x) =
-  invoke_name(c, "prism_rc_dec", [x])
+let retain_name = "prism_rc_inc"
+
+let release_name = "prism_rc_dec"
+
+fn guarded(name : String) = "{name}.word"
+
+-- An Int may promote to a heap cell. Inspect the physical word, keeping
+-- static cells, arena ownership and final releases in the runtime.
+fn guard_body(c, name) =
+  let x = param(0)
+  let tag = build(Binary(And, x, word(1)))
+  let immediate = icmp(INe, tag, word(0))
+  let zero = icmp(IEq, x, word(0))
+  branch(build(Binary(Or, immediate, zero)), "done", "cell")
+  start_block("cell")
+  invoke_name(c, name, [x])
+  jump("done")
+  start_block("done")
+  finish(ReturnVoid)
+
+let rc_signature = signature(Void, [i64])
+
+fn word_guard(c, name) =
+  or_reject(
+      define_with(
+          guarded(name),
+          Internal,
+          rc_signature,
+          [AlwaysInline],
+          \() -> guard_body(c, name),
+        ),
+    )
+
+-- | Keep one inlinable guard per runtime operation in the module.
+pub fn rc_guards(c) = [word_guard(c, retain_name), word_guard(c, release_name)]
+
+let tag_modulus = 2
+
+fn count_word(name, x) =
+  match x of
+    Integer(_, n) if n == 0 || not(n % tag_modulus == 0) => ()
+    _ =>
+      call_void(
+          Call {
+            mode = Normal,
+            sig = rc_signature,
+            callee = Global(guarded(name)),
+            args = [x]
+          },
+        )
+  word(0)
+
+-- | Release an owned word unless it is known to be immediate.
+pub fn release(x) =
+  count_word(release_name, x)
   ()
 
 fn retag(x) = add(add(x, x), word(1))
@@ -54,7 +107,8 @@ let float_tests =
       ("Gef", Oge),
     ]
 
-fn arithmetic(c, op, x, y) =
+-- | Read both operands. The caller releases any owned words afterwards.
+pub fn binary_op(c, op, x, y) =
   match assoc_get(float_ops, op) of
     Some(bin) =>
       float_out(c, build(Binary(bin, float_in(c, x), float_in(c, y))))
@@ -82,16 +136,9 @@ fn int_op(c, op, x, y) =
     let b = icmp(predicate(op), order, word(0))
     retag(build(Convert(ZExt, b, i64)))
 
--- | Release operands only after reading the result.
-pub fn binary_op(c, op, x, y) =
-  let result = arithmetic(c, op, x, y)
-  release(c, x)
-  release(c, y)
-  result
-
 fn consuming(c, name, x) =
   let result = invoke_name(c, name, [x])
-  release(c, x)
+  release(x)
   result
 
 let hardware =
@@ -153,23 +200,23 @@ pub fn primitive(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
       let r = invoke_name(c, "prism_print_float", [
           invoke_name(c, "prism_unbox", [x]),
         ])
-      release(c, x)
+      release(x)
       r
     [x] if op == "NegFloat" =>
       let r = float_out(c, build(NegFloat(float_in(c, x))))
-      release(c, x)
+      release(x)
       r
-    [_] if op == "Dup" => invoke_name(c, "prism_rc_inc", xs)
-    [_] if op == "Drop" => invoke_name(c, "prism_rc_dec", xs)
+    [x] if op == "Dup" => count_word(retain_name, x)
+    [x] if op == "Drop" => count_word(release_name, x)
     [_] if op == "RefNew" => invoke_name(c, "prism_ref_new", xs)
     [x] if op == "RefGet" => consuming(c, "prism_ref_get", x)
     [cell, _] if op == "RefSet" =>
       let r = invoke_name(c, "prism_ref_set", xs)
-      release(c, cell)
+      release(cell)
       r
     [x] =>
       let r = float_primitive(c, op, x)
-      release(c, x)
+      release(x)
       r
     _ => invalid_ir("unsupported primitive {op}")
 
@@ -185,7 +232,7 @@ fn lower_builtin(c, spec : Builtin, xs) =
   let args = zip_with(\(mode, x) -> adapt(c, mode, x), spec.inputs, xs)
   let r = invoke_name(c, spec.symbol, args)
   if not(spec.consumes) then
-    map(\(x) -> release(c, x), xs)
+    map(release, xs)
     ()
   if spec.retag then
     retag(r)

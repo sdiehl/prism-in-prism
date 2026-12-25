@@ -1,7 +1,10 @@
 -- | Import and export interfaces, derive instances and check module bodies.
 
+import Reports (located)
+import Syntax.Walk (expr_universe)
 import Refusal (Refusal, reject, or_reject)
 import Coverage (..)
+import Deriving (ctor_field_types)
 import Desugar (desugar_decl, lower_helpers)
 import Resolve (ModuleSource, Names, resolve_one)
 import Control.Fresh (Fresh)
@@ -15,9 +18,9 @@ import Data.String (str_join, to_lower)
 import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
-  CtorInfo, Global, EnvEntry, BValue, BScope, BTypes, BOperation, mono, env_put,
-  scope_items, env_put_operation, operation_get, ctor_get, string_member, Goal,
-  type_scope
+  CtorInfo, index_ctors, Global, EnvEntry, BValue, BScope, BTypes, BOperation,
+  mono, env_put, scope_items, env_put_operation, operation_get, ctor_get,
+  string_member, Goal, type_scope
 )
 import Infer.Annotation (
   AnnotationNames, annotation_scope, item_decls, item_data, names_of_params,
@@ -98,7 +101,7 @@ fn exported_types(
   let rest = filter(\(other) -> not(other.path == m.path), modules)
   append(local, concat_map(\(item) -> opened_types(item, rest, []), public))
 
-fn is_reexport(item : Item) : Bool =
+fn is_reexport(item : Item) : Bool @ noalloc =
   match item of
     IImport { reexport = yes, .. } => yes
     _ => false
@@ -459,7 +462,7 @@ pub fn instance_items(local : List((String, VTy)), item : Item) : List(Item) =
         ]
     IData { name = name, params = params, ctors = ctors, derivs = derivs, .. } =>
       let head = nominal_name(name, local)
-      let fields = concat_map(ctor_types, ctors)
+      let fields = concat_map(ctor_field_types, ctors)
       let used =
         append(concat_map(tyvars_of, fields), concat_map(rowvars_of, fields))
       let required = filter(\(param) -> string_member(param, used), params)
@@ -484,6 +487,10 @@ fn expand_derive(d : Deriving) : List(Deriving) =
     []
   else
     [d]
+
+-- | Classes for which a datatype supplies a structural instance.
+pub fn structural_class(cls : String) =
+  traversal_class(cls) || field_class(cls) || cls == "Identifiable"
 
 fn traversal_class(cls : String) : Bool = cls == "Plate" || cls == "Traverse"
 
@@ -699,11 +706,6 @@ fn field_issues(
       ["cannot derive {cls} for {name}: {show_vty(ty)}: {show(err)}"]
     return _ => []
 
-fn ctor_types(ctor : Ctor) : List(Ty) =
-  match ctor.shape of
-    CPositional(args) => args
-    CRecord(fields) => map(\(field) -> field.ty, fields)
-
 -- A structural dictionary requires evidence for the parameters that
 -- actually occur in stored fields. Phantom parameters have no obligations.
 fn derived_instance(
@@ -714,7 +716,7 @@ fn derived_instance(
 ) : List(Item) =
   let (d, cls) = derived
   let structural = traversal_class(d.name)
-  if structural || field_class(d.name) then
+  if structural_class(d.name) then
     let context = map(
         \(p) -> Constraint { cls = cls, ty = TyVar(p), span = d.span },
         if structural then [] else required,
@@ -734,7 +736,7 @@ fn derived_instance(
 
 -- Raw instance heads still have source-local type names. Only their
 -- resolved headers may participate in dictionary search across modules.
-fn scope_header(item : Item) : Bool =
+fn scope_header(item : Item) : Bool @ noalloc =
   match item of
     IData { .. } | IEffect { .. } | IClass { .. } | ICanonical { .. } => true
     _ => false
@@ -852,6 +854,9 @@ fn check_library(
 -- | Render a checking error for the source report.
 pub fn diagnostic(err : TcError) : String =
   match err of
+    FaultAt(code, lo, hi, reason) => "{reason} {code} at bytes {lo}..{hi}"
+    MissingOperator(lo, hi, cls, ty) =>
+      "no instance for {cls}({ty}) E3012 at bytes {lo}..{hi}"
     MismatchAt(lo, hi, a, b) =>
       "{show(Mismatch(a, b))} E1022 at bytes {lo}..{hi}"
     _ => show(err)
@@ -919,7 +924,7 @@ fn method_verdict(
               let checked = run_tc(
                   \() -> check_method(decl, (head, ctx), (param, m.ty), scope, false),
                 )
-              method_result(checked)
+              method_result(checked, d)
         _ => Rejected("unknown class method {d.name}")
     _ => Rejected("unknown instance class")
 
@@ -932,11 +937,26 @@ fn resolve_method(
     None => Ok(desugar_decl(body))
     Some(names) =>
       match resolve_one((body, false), names) of
-        Err(msg) => Err(msg)
+        Err(msg) => Err(msg.message)
         Ok((decl, _)) => Ok(desugar_decl(decl))
 
-fn method_result(result : Result(Inferred, TcError)) : Verdict =
+-- | Use the callee range for a class obligation created at a call.
+pub fn goal_site(d : Decl, pos) =
+  match filter(\(e) -> e.span.lo == pos, expr_universe(d.body)) of
+    e :: _ =>
+      match e.node of
+        ECall(callee, _) => callee.span
+        _ => e.span
+    [] => d.body.span
+
+fn method_result(result : Result(Inferred, TcError), d : Decl) : Verdict =
   match result of
+    Err(GoalAt(code, pos, cls)) =>
+      Located(located(code, "no instance for {cls}", "", goal_site(d, pos)))
+    Err(RowMismatch(a, b)) | Err(RowMismatchAt(_, _, a, b)) =>
+      Located(
+          located("E3006", "method effects {b} exceed {a}", "", d.body.span),
+        )
     Err(err) => Rejected(diagnostic(err))
     Ok(_) => Checked
 
@@ -974,7 +994,7 @@ fn check_method(
         let seed = annotated_seed(decl, false, ann, goals)
         finish_body(
             seed,
-            check_body(seed, scope.env, scope.ctors, record),
+            check_body(seed, scope.env, index_ctors(scope.ctors), record),
             scope.env,
             record,
             scope.ctors,
@@ -1391,7 +1411,7 @@ fn method_body(
               decl = { decl | name = key },
               constant = false,
               scope = scope.env,
-              ctors = scope.ctors,
+              ctors = index_ctors(scope.ctors),
               display = Some(key)
             }
           Implementation {

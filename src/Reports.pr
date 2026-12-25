@@ -1,0 +1,75 @@
+-- | A problem retains logical module identity until the source graph supplies
+-- the path and the exact bytes used by the checker.
+import Syntax.Source (Span)
+import Data.SourceMap (source_file, line_column, source_line, span_of)
+import Data.Maybe (unwrap_or)
+import Data.List (filter)
+import Json (JStr, JInt, JObj, JArr, JNull, encode)
+
+-- | A half-open span in a logical source module.
+pub type Site = Site { owner: String, range: Span }
+
+-- | A stable diagnostic with optional primary and related locations.
+pub type Problem = Problem {
+  code: String,
+  message: String,
+  primary: Option(Site),
+  secondary: Option(Site)
+}
+
+-- | Construct a failure without a source range.
+pub fn problem(code, message) =
+  Problem { code = code, message = message, primary = None, secondary = None }
+
+-- | Associate a diagnostic with the node which caused it.
+pub fn located(code, message, owner, range) =
+  { problem(code, message)
+  | primary = Some(Site { owner = owner, range = range })
+  }
+
+fn label(
+  files : List((String, String, String)),
+  site : Option(Site),
+  title : String
+) =
+  let Some(at) = site else (JNull, "")
+  let found =
+    filter(\(p) -> match p of { (key, _, _) => key == at.owner }, files)
+  match found of
+    [] => (JNull, "")
+    (_, path, text) :: _ =>
+      let source = source_file(path, text)
+      let lo = at.range.lo
+      let hi = at.range.hi
+      let Some(_) = span_of(source, lo, hi) else (JNull, "")
+      let (line, column) = line_column(source, lo)
+      let excerpt = unwrap_or("", source_line(source, line))
+      (
+          JObj([
+              ("file", JStr(path)),
+              ("start", JInt(lo)),
+              ("end", JInt(hi)),
+              ("line", JInt(line)),
+              ("column", JInt(column)),
+            ]),
+          "\n  {title} {path}:{line}:{column}\n  {excerpt}",
+        )
+
+-- | JSON byte ranges are half-open. Both renderings use the same source map.
+pub fn render_problem(p : Problem, files, json) =
+  let (primary, here) = label(files, p.primary, "at")
+  let (secondary, there) = label(files, p.secondary, "defined at")
+  if json then
+    encode(JArr([
+        JObj([
+            ("schema", JStr("prism.diagnostic/1")),
+            ("code", JStr(p.code)),
+            ("message", JStr(p.message)),
+            ("primary", primary),
+            ("secondary", secondary),
+          ]),
+      ]))
+  elif p.code == "check" then
+    p.message
+  else
+    "[{p.code}] {p.message}{here}{there}"

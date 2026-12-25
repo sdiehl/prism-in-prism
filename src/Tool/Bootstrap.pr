@@ -1,13 +1,15 @@
 -- | Freeze the inputs once, then build in separate clean working directories.
+import Data.List (append)
 -- A package is frozen whole: its manifest, its sources, its lock, the bundles
 -- its pins name and every package it reaches through local paths, laid out so
 -- those paths still hold. The builds then resolve the copy and nothing outside
 -- it.
+import Policy (Policy, level_name)
 import Data.String (str_slice)
 import Tool.Host (setting, utility, run, fresh)
-import Tool.Package (Kept, kept, on_disk)
+import Tool.Package (Kept, kept, on_disk, folder)
 import Proc (command, Clean, SetVar)
-import Path (parent, path, path_str)
+import Path (path)
 import Data.Bytes (read_bytes, bytes_eq)
 
 fn within(top : String, place : String) : String =
@@ -22,21 +24,12 @@ fn seat(packages : List(Kept)) : String =
     [] => ""
     first :: _ => first.place
 
--- Where a file is copied to: its directory, made first.
-fn room(file : String) : String =
-  match path(file) of
-    Ok(p) =>
-      match parent(p) of
-        Some(up) => path_str(up)
-        None => "."
-    Err(_) => "."
-
 -- Copy the named files of the package in `from` to the same places in `dest`.
 fn carry(from : String, dest : String, files : List(String)) =
   match files of
     [] => Ok(())
     file :: rest =>
-      let _dir = utility("/bin/mkdir", ["-p", room("{dest}/{file}")])?
+      let _dir = utility("/bin/mkdir", ["-p", folder("{dest}/{file}")])?
       let _file = utility("/bin/cp", ["{from}/{file}", "{dest}/{file}"])?
       carry(from, dest, rest)
 
@@ -127,31 +120,47 @@ fn compare_unit(previous : String, dir : String, name : String) =
         ("", "executable"),
       ])
 
-fn check_choice(dir : String, compiler, worker) =
+fn check_choice(dir : String, compiler, worker, opts : Policy) =
   eprintln("building {dir}/choice")
-  let _built = invoke(dir, worker, compiler, [
-      "build",
-      "--save-temps",
-      "Choice.pr",
-      "-o",
-      "choice",
-      "-O",
-      "0",
-    ])?
+  let _built = invoke(
+      dir,
+      worker,
+      compiler,
+      append(
+          [
+              "build",
+              "--save-temps",
+              "Choice.pr",
+              "-o",
+              "choice",
+              "-O",
+              level_name(opts.level),
+              "--backend-opt",
+              opts.backend,
+            ],
+          if opts.general then ["--general"] else [],
+        ),
+    )?
   let output = invoke(dir, worker, "./choice", [])?
   if output /= "[2, 1]\n" then
     Err("incorrect multishot state")
   else
     Ok(())
 
-fn units(dir : String, compiler, worker, previous : String, smoke : Bool) =
-  check_choice(dir, compiler, worker)?
+fn units(dir : String, tools, previous : String, smoke : Bool, opts : Policy) =
+  let (compiler, worker) = tools
+  check_choice(dir, compiler, worker, opts)?
   compare_unit(previous, dir, "choice")?
   if smoke then
     Ok(())
   else
     eprintln("building {dir}/frontend and {dir}/compiler")
-    let _tools = invoke(dir, worker, compiler, [bootstrap_tools])?
+    let _tools = invoke(dir, worker, compiler, [
+        bootstrap_tools,
+        level_name(opts.level),
+        opts.backend,
+        if opts.general then "general" else "auto",
+      ])?
     compare_unit(previous, dir, "frontend")?
     compare_unit(previous, dir, "compiler")
 
@@ -167,7 +176,7 @@ fn stages(home, root : String, packages : List(Kept)) =
   Ok((within(second, place), within(third, place)))
 
 -- | Compare clean builds of the fixture and both compiler tools.
-pub fn bootstrap(smoke) =
+pub fn bootstrap(smoke, opts) =
   let home = getenv("PRISM_HOME")
   let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
   let compiler = "{home}/bin/compiler"
@@ -179,10 +188,11 @@ pub fn bootstrap(smoke) =
   let root = "{str_slice(cwd, 0, byte_len(cwd) - 1)}/{rel}"
   eprintln("bootstrap artifacts {root}")
   let (second, third) = stages(home, root, packages)?
-  restage(smoke, compiler, worker, second, third)
+  restage(smoke, (compiler, worker), second, third, opts)
 
-fn restage(smoke, compiler, worker, second : String, third) =
-  units(second, compiler, worker, "", smoke)?
+fn restage(smoke, tools, second : String, third, opts) =
+  let (compiler, worker) = tools
+  units(second, tools, "", smoke, opts)?
   let next =
     if smoke then
       compiler
@@ -193,7 +203,7 @@ fn restage(smoke, compiler, worker, second : String, third) =
       worker
     else
       "{second}/frontend"
-  units(third, next, front, second, smoke)?
+  units(third, (next, front), second, smoke, opts)?
   println(
       if smoke then "fixture repeatability passed" else "native fixed point passed",
     )

@@ -6,7 +6,7 @@ import Data.Foldable (length, find)
 
 type Synonym = Synonym { name: String, params: List(String), body: Ty }
 
-fn synonym_of(i : Item) : List(Synonym) =
+fn synonym_of(i : Item) : List(Synonym) @ bounded_stack =
   match i of
     ISynonym { name = name, params = params, ty = ty, .. } =>
       [Synonym { name = name, params = params, body = ty }]

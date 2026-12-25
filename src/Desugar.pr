@@ -184,14 +184,14 @@ fn attempt(
 fn index_route(
   target : Sp(Expr),
   keys : List(Sp(Expr))
-) : (Sp(Expr), List(Sp(Expr))) =
+) : (Sp(Expr), List(Sp(Expr))) @ bounded_stack =
   match target.node of
     EIndex(inner, key) => index_route(inner, Cons(key, keys))
     _ => (target, keys)
 
 -- A compound assignment reads the slot it writes. The parser spells that
 -- read as a synthesized index on the left of the operator.
-fn reads_slot(value : Sp(Expr)) : Bool =
+fn reads_slot(value : Sp(Expr)) : Bool @ noalloc =
   match value.node of
     EBin(_, Sp { node = EIndex(_, _), synth = true, .. }, _) => value.synth
     _ => false
@@ -310,7 +310,7 @@ fn defaulted_item(item : Item) : List((String, List(Param))) =
         []
     _ => []
 
-fn has_default(p : Param) : Bool =
+fn has_default(p : Param) : Bool @ noalloc =
   match p.dflt of
     Some(_) => true
     None => false
@@ -321,12 +321,16 @@ fn shadowed(
 ) : List((String, List(Param))) =
   filter(\(s) -> not(fst(s) == name), known)
 
-fn is_named(arg : Sp(Expr)) : Bool =
+-- | A named argument is parsed as an assignment at the call site.
+pub fn is_named(arg : Sp(Expr)) : Bool @ noalloc =
   match arg.node of
     EAssign(_, _) => true
     _ => false
 
-fn written(name : String, named : List(Sp(Expr))) : Option(Sp(Expr)) =
+fn written(
+  name : String,
+  named : List(Sp(Expr))
+) : Option(Sp(Expr)) @ bounded_stack =
   match named of
     [] => None
     Sp { node = EAssign(key, value), .. } :: rest =>

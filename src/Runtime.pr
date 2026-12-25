@@ -120,6 +120,7 @@ pub fn effect_calls() : List((String, String)) =
       ("prim_args_count", "ArgsCount"),
       ("prim_entropy", "Entropy"),
       ("prim_file_exists", "FileExists"),
+      ("prim_fs_call", "FsCall"),
       ("prim_getenv", "Getenv"),
       ("prim_kont_resume", "KontResume"),
       ("prim_mono_now", "MonoNow"),

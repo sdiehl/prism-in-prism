@@ -29,15 +29,17 @@ class FrontendPasses(unittest.TestCase):
         path = self.root / "worker"
         marks = [f"begin {i}" for i in range(1, len(labels(True)))]
         rows = [f"pass {i} 1 1 8 2 3" for i in range(len(labels(True)))]
+        count = len(rows)
+        totals = (count, 8 * count, 2 * count, 3 * count)
         stats = ["prism: 0 cells leaked"] + [
             f"prism: {value} {key}" for value, key in zip(
-                (6, 48, 12, 18),
+                totals,
                 ("cells allocated", "cell bytes allocated", "rc increments", "rc decrements"))]
-        expected = dict(cells=6, allocated_bytes=48, rc_inc=12, rc_dec=18)
+        expected = dict(zip(FIELDS, totals, strict=True))
         path.write_text("\n".join(marks + rows + stats))
-        self.assertEqual(len(parse(path, "driver", expected, False)), 6)
+        self.assertEqual(len(parse(path, "driver", expected, False)), count)
         with self.assertRaises(ValueError):
-            parse(path, "driver", dict(expected, cells=7), False)
+            parse(path, "driver", dict(expected, cells=count + 1), False)
         for broken in [marks[::-1] + rows, marks + rows[1:], marks + rows + rows]:
             path.write_text("\n".join(broken + stats))
             with self.assertRaises(ValueError):

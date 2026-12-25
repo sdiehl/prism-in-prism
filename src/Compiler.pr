@@ -1,28 +1,66 @@
 -- | Installed compiler. Only explicit dumps expose intermediate artifacts.
 import Cli (
   Command, Group, SubCmd, Parsed, ShowHelp, BadUsage, run_argv, arg_str,
-  arg_str_default, opt_str, opt_int, switch, build2, build3, build4, map_p
+  arg_str_default, opt_str, opt_int, switch, build2, build3, build4, ap_p
 )
+import Tool.Evidence (evidence, packet, field)
+import Tool.Explain (allocation, effect_report, slower)
+import Json (JStr)
+import Reports (problem, render_problem)
+import Store.Index (open_index, lookup_entry, describe, instance_address)
+import Tool.Check (check_cached, explain_check)
 import Tool.Host (setting)
 import Tool.Tests (run_tests)
 import Tool.Bootstrap (bootstrap, bootstrap_tools)
 import Backend.Capture (capture)
-import Worker (artifact_within)
+import Worker (artifact_within, artifact_at, effect_artifact)
+import Policy (Policy, policy, Standard)
 import Tool.Package (on_disk, target)
 import Backend.Pipeline (emit_native_ir, link_ir)
-import Data.String (ends_with, starts_with)
+import Data.String (ends_with, starts_with, trim, split, str_join)
+import Data.List (partition, map)
 import Stage0 (compiler_version)
 
 type Request
-  = Build(String, String, String, Bool)
-  | TestFiles(String, Int)
-  | Bootstrap(Bool)
-  | Check(String)
-  | Dump(String, String, Bool)
+  = Build(String, String, Result(Policy, String), (Bool, Bool))
+  | TestFiles(String, Int, Result(Policy, String))
+  | Bootstrap(Bool, Result(Policy, String))
+  | Check(String, Bool, Bool, Bool, Bool)
+  | StoreRead(String, String, String, Bool)
+  | WhyEffect(String, String, String, Bool)
+  | WhyAlloc(String, String, Result(Policy, String), (String, Bool))
+  | WhySlower(String, (String, String), (String, String), Bool)
+  | WhyRebuild(String, Bool)
+  | Dump(String, String, Result(Policy, String))
 
 let default_timeout_ms = 10000
 
+let newline_byte = 10
+
+fn store_request(r) = \(n) -> \(c) -> \(j) -> StoreRead(r, n, c, j)
+
+fn check_request(s) = \(cold) -> \(stats) -> check_output(s, cold, stats)
+
+fn check_output(s, cold, stats) =
+  \(json) -> \(quiet) -> Check(s, cold, stats, json, quiet)
+
 fn build_request(s) = \(o) -> \(l) -> \(k) -> Build(s, o, l, k)
+
+fn settings(level, general, default_opt) =
+  let backend = opt_str(
+      "backend-opt",
+      "",
+      "N",
+      "Clang optimization (0/1/2/3/s/z)",
+      default_opt,
+    )
+  build3(\(l) -> \(g) -> \(b) -> policy(l, g, b), level, general, backend)
+
+fn effect_request(n) = \(e) -> \(f) -> \(j) -> WhyEffect(n, e, f, j)
+
+fn alloc_request(n) = \(f) -> \(o) -> \(args) -> WhyAlloc(n, f, o, args)
+
+fn slow_request(n) = \(fs) -> \(roots) -> \(j) -> WhySlower(n, fs, roots, j)
 
 fn options() =
   let file = arg_str_default(
@@ -31,12 +69,30 @@ fn options() =
       "",
     )
   let out = opt_str("output", "o", "PATH", "Executable path", "a.out")
-  let level =
-    opt_str("opt", "O", "LEVEL", "Clang optimization level (0 or 2)", "2")
+  let level = opt_str(
+      "opt",
+      "O",
+      "LEVEL",
+      "Core optimization (0 raw, 1 simplify, 2 full)",
+      "1",
+    )
+  let function = arg_str("FUNCTION", "Function name")
+  let json = switch("json", "", "Emit JSON")
   let phase = arg_str("PHASE", "core, lowered or llvm")
   let general = switch("general", "", "Use the general effect convention")
+  let selection = build2(\(l) -> \(g) -> policy(l, g, "0"), level, general)
   let save = switch("save-temps", "", "Retain Core, lowered and LLVM artifacts")
-  let build = build4(build_request, file, out, level, save)
+  let build = build4(
+      build_request,
+      file,
+      out,
+      settings(level, general, "2"),
+      build2(
+          \(s) -> \(j) -> (s, j),
+          save,
+          switch("json", "", "Emit build diagnostics as JSON"),
+        ),
+    )
   let root = arg_str_default(
       "PATH",
       "Test file or directory (default src and tests)",
@@ -44,9 +100,15 @@ fn options() =
     )
   let limit =
     opt_int("timeout-ms", "", "MS", "Per-test deadline", default_timeout_ms)
-  let tests = build2(\(p) -> \(t) -> TestFiles(p, t), root, limit)
+  let tests = build3(
+      \(p) -> \(t) -> \(o) -> TestFiles(p, t, o),
+      root,
+      limit,
+      settings(level, general, "0"),
+    )
   let smoke = switch("smoke", "", "Repeat only the multishot fixture")
-  let dump = build3(\(p) -> \(s) -> \(g) -> Dump(p, s, g), phase, file, general)
+  let dump =
+    build3(\(p) -> \(s) -> \(g) -> Dump(p, s, g), phase, file, selection)
   Command {
     name = "prism",
     about = "Compile Prism programs",
@@ -55,7 +117,11 @@ fn options() =
         SubCmd {
           key = "bootstrap",
           about = "Rebuild both tools and check the fixed point",
-          sub = map_p(\(s) -> Bootstrap(s), smoke)
+          sub = build2(
+              \(s) -> \(o) -> Bootstrap(s, o),
+              smoke,
+              settings(level, general, "0"),
+            )
         },
         SubCmd {
           key = "build",
@@ -63,9 +129,105 @@ fn options() =
           sub = build
         },
         SubCmd {
+          key = "store",
+          about = "Read a frozen store by name or digest",
+          sub = build4(
+              store_request,
+              arg_str("ROOT", "Store directory"),
+              arg_str("NAME", "Definition or instance type"),
+              opt_str("class", "", "CLASS", "Query a canonical instance", ""),
+              switch("json", "", "Emit JSON"),
+            )
+        },
+        SubCmd {
+          key = "why-effect",
+          about = "Trace a checked effect through calls and handlers",
+          sub = build4(
+              effect_request,
+              function,
+              arg_str("EFFECT", "Effect label"),
+              file,
+              json,
+            )
+        },
+        SubCmd {
+          key = "why-alloc",
+          about = "Explain reuse in verified ownership output",
+          sub = build4(
+              alloc_request,
+              function,
+              file,
+              selection,
+              build2(
+                  \(p) -> \(j) -> (p, j),
+                  opt_str(
+                      "profile",
+                      "",
+                      "FILE",
+                      "Optional site measurements",
+                      "",
+                    ),
+                  json,
+                ),
+            )
+        },
+        SubCmd {
+          key = "why-slower",
+          about = "Compare profiles with matching runtime and output",
+          sub = build4(
+              slow_request,
+              function,
+              build2(
+                  \(b) -> \(a) -> (a, b),
+                  arg_str("PROFILE", "Current profile"),
+                  opt_str("against", "", "FILE", "Baseline profile", ""),
+                ),
+              build2(
+                  \(a) -> \(b) -> (a, b),
+                  opt_str(
+                      "baseline-store",
+                      "",
+                      "ROOT",
+                      "Frozen baseline store",
+                      "",
+                    ),
+                  opt_str(
+                      "current-store",
+                      "",
+                      "ROOT",
+                      "Frozen current store",
+                      "",
+                    ),
+                ),
+              json,
+            )
+        },
+        SubCmd {
+          key = "why-rebuild",
+          about = "Compare current sources with the last successful check",
+          sub = build2(
+              \(s) -> \(j) -> WhyRebuild(s, j),
+              file,
+              switch("json", "", "Emit JSON"),
+            )
+        },
+        SubCmd {
           key = "check",
           about = "Check a module and its imports",
-          sub = map_p(\(s) -> Check(s), file)
+          sub = ap_p(
+              build4(
+                  check_request,
+                  file,
+                  switch("no-cache", "", "Ignore saved checks"),
+                  switch("stats", "", "Report check reuse"),
+                  switch("json", "", "Emit diagnostics from a clean check"),
+                ),
+              switch(
+                  "no-warn-shadowing",
+                  "",
+                  "Suppress global shadowing warnings",
+                ),
+            )
         },
         SubCmd {
           key = "dump",
@@ -75,7 +237,7 @@ fn options() =
       ])
   }
 
-fn frontend(source, mode) =
+fn frontend(source, mode, opts : Policy) =
   let home = getenv("PRISM_HOME")
   let lib = setting("PRISM_LIB", "{home}/lib")
   if source /= "" && not(file_exists(source)) then
@@ -87,17 +249,25 @@ fn frontend(source, mode) =
     if not(file_exists(worker)) then
       Err("missing frontend {worker}")
     else
-      let aim = on_disk(worker, lib, \() -> target(source))?
-      if not(file_exists(aim.entry)) then
-        Err("{aim.entry}: file not found")
-      else
-        artifact_within(worker, mode, aim.entry, lib, aim.roots)
+      request_artifact(worker, lib, source, mode, opts)
 
-fn dump(phase, source, general) =
+fn request_artifact(worker, lib, source, mode, opts : Policy) =
+  let aim = on_disk(worker, lib, \() -> target(source))?
+  if not(file_exists(aim.entry)) then
+    Err("{aim.entry}: file not found")
+  elif mode == "check-cached" then
+    check_cached(worker, aim.entry, lib, aim.roots)
+  elif mode == "check" || mode == "check-json" then
+    artifact_within(worker, mode, aim.entry, lib, aim.roots)
+  else
+    artifact_at(worker, mode, aim.entry, (lib, aim.roots), opts.level)
+
+fn dump(phase, source, opts : Policy) =
+  let general = opts.general
   if phase == "core" && not(general) then
-    frontend(source, "core")
+    frontend(source, "core", opts)
   elif phase == "lowered" || phase == "llvm" then
-    let document = frontend(source, if general then "lowered-general" else "lowered")?
+    let document = frontend(source, if general then "lowered-general" else "lowered", opts)?
     if phase == "lowered" then
       Ok(document)
     else
@@ -111,25 +281,41 @@ fn save_native(report, runtime, out, cc, level : String) =
 
 -- Resolve the two sibling files once per stage. The workers stay separate,
 -- and the next stage reads its own manifest, lock and dependency bundles.
-fn build_tools() =
+fn build_tools(selection : Result(Policy, String)) =
+  let opts = selection?
+  let mode =
+    if opts.general then
+      "native-general"
+    else
+      "native"
   let home = getenv("PRISM_HOME")
   let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
   let lib = setting("PRISM_LIB", "{home}/lib")
   let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
   let cc = setting("PRISM_CC", "clang")
   let aim = on_disk(worker, lib, \() -> target("src/Main.pr"))?
-  let first = artifact_within(worker, "native", aim.entry, lib, aim.roots)?
-  save_native(first, runtime, "frontend", cc, "0")?
-  let second = artifact_within(worker, "native", "src/Compiler.pr", lib, aim.roots)?
-  save_native(second, runtime, "compiler", cc, "0")
+  let first = artifact_at(worker, mode, aim.entry, (lib, aim.roots), opts.level)?
+  save_native(first, runtime, "frontend", cc, opts.backend)?
+  let second = artifact_at(worker, mode, "src/Compiler.pr", (lib, aim.roots), opts.level)?
+  save_native(second, runtime, "compiler", cc, opts.backend)
 
-fn build(source, out, level, save) =
+fn link_result(result, json) =
+  match result of
+    Ok(_) => Ok(())
+    Err(msg) =>
+      let diagnostic = render_problem(problem("E7400", trim(msg)), [], json)
+      if json then
+        println(diagnostic)
+        exit(1)
+      Err(diagnostic)
+
+fn build(source, out, opts : Policy, flags) =
+  let (save, json) = flags
+  let level = opts.backend
   let home = getenv("PRISM_HOME")
   let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
   let cc = setting("PRISM_CC", "clang")
-  if level /= "0" && level /= "2" then
-    Err("expected -O 0 or -O 2")
-  elif (out == "" || out == source || ends_with(".pr", out) || starts_with("-", out)) then
+  if (out == "" || out == source || ends_with(".pr", out) || starts_with("-", out)) then
     Err("invalid executable path {out}")
   elif (not(
         file_exists("{runtime}/libprism_rt.a")
@@ -137,24 +323,136 @@ fn build(source, out, level, save) =
       )) then
     Err("missing runtime archives in {runtime}")
   elif save then
-    let report = frontend(source, "native")?
-    save_native(report, runtime, out, cc, level)
+    let report = frontend(source, if opts.general then "native-general" else "native", opts)?
+    link_result(save_native(report, runtime, out, cc, level), json)
   else
-    let ir = dump("llvm", source, false)?
-    link_ir(runtime, out, cc, "-O{level}", Some(ir))
+    let ir = dump("llvm", source, opts)?
+    link_result(link_ir(runtime, out, cc, "-O{level}", Some(ir)), json)
+
+fn finish_json(result, json) =
+  if json then
+    match result of
+      Err(msg) =>
+        println(render_problem(problem("build", msg), [], true))
+        exit(1)
+      Ok(_) => println("[]")
+  result
+
+fn diagnose(source, query) =
+  let home = getenv("PRISM_HOME")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let aim = on_disk(worker, lib, \() -> target(source))?
+  let answer = query(worker, lib, aim.entry, aim.roots)?
+  println(trim(answer))
+  Ok(())
 
 fn execute(request) =
   match request of
-    Check(source) =>
-      let _report = frontend(source, "check")?
+    WhyEffect(name, label, source, json) =>
+      diagnose(source) fn(worker, lib, entry, roots)
+        let text = effect_artifact(worker, (name, label), entry, lib, roots)?
+        effect_report(entry, text, json)
+    WhyAlloc(name, source, selection, args) =>
+      let opts = selection?
+      diagnose(source) fn(worker, lib, entry, roots)
+        let mode =
+          if opts.general then
+            "sites-general"
+          else
+            "sites"
+        let report = artifact_at(worker, mode, entry, (lib, roots), opts.level)?
+        allocation(name, entry, report, opts, args)
+    WhySlower(name, files, roots, json) =>
+      let answer = slower(name, files, roots, json)?
+      println(answer)
       Ok(())
-    Dump(phase, source, general) =>
-      let output = dump(phase, source, general)?
+    StoreRead(root, name, cls, json) =>
+      let index = open_index(root)?
+      if cls == "" then
+        let entry = lookup_entry(index, name)?
+        println(describe(entry, json))
+        Ok(())
+      else
+        let Some(h) = instance_address(index, cls, name)
+        else
+          Err("unknown canonical instance")
+        let output =
+          if json then
+            "\"{h}\""
+          else
+            h
+        println(output)
+        Ok(())
+    WhyRebuild(source, json) =>
+      let mode =
+        if json then
+          "why-rebuild-json"
+        else
+          "why-rebuild"
+      diagnose(source) fn(worker, lib, entry, roots)
+        let answer = explain_check(worker, mode, entry, lib, roots)?
+        if json then
+          let doc = packet(answer)?
+          evidence(doc, entry, JStr("check"), [
+              ("previous", field(doc, "previous")),
+              ("current", field(doc, "current")),
+            ])
+        else
+          Ok(answer)
+    Check(source, _, _, true, _) =>
+      let result = frontend(
+          source,
+          "check-json",
+          Policy { level = Standard, general = false, backend = "0" },
+        )
+      let output =
+        match result of
+          Ok(s) => s
+          Err(msg) => render_problem(problem("check", msg), [], true)
+      println(output)
+      if output /= "[]" then
+        exit(1)
+      Ok(())
+    Check(source, cold, stats, false, quiet) =>
+      let result = frontend(
+          source,
+          if cold then "check" else "check-cached",
+          Policy { level = Standard, general = false, backend = "0" },
+        )?
+      let (warnings, status) = partition(
+          \(line) -> starts_with("warning: ", line),
+          split(newline_byte, result),
+        )
+      if not(quiet) && getenv("PRISM_WARN_SHADOWING") /= "0" then
+        let _shown = map(\(w) -> eprintln(w), warnings)
+        ()
+      let detail = trim(str_join("\n", status))
+      if stats then
+        let message =
+          if detail == "" then
+            "uncached"
+          else
+            detail
+        eprintln("check {message}")
+      Ok(())
+    Dump(phase, source, selection) =>
+      let opts = selection?
+      let output = dump(phase, source, opts)?
       print(output)
       Ok(())
-    Build(source, out, level, save) => build(source, out, level, save)
-    TestFiles(path, limit) => run_tests(path, limit)
-    Bootstrap(smoke) => bootstrap(smoke)
+    Build(source, out, level, flags) =>
+      let result =
+        match level of
+          Err(msg) => Err(msg)
+          Ok(chosen) => build(source, out, chosen, flags)
+      finish_json(result, snd(flags))
+    TestFiles(path, limit, opts) =>
+      let chosen = opts?
+      run_tests(path, limit, chosen)
+    Bootstrap(smoke, opts) =>
+      let chosen = opts?
+      bootstrap(smoke, chosen)
 
 let usage_error = 2
 
@@ -162,15 +460,40 @@ fn cli_failure(message, code) =
   eprintln(message)
   exit(code)
 
+-- Stop option expansion at the positional delimiter.
+fn expand_levels(argv : List(String)) : List(String) =
+  match argv of
+    [] => []
+    flag :: rest =>
+      if flag == "--" then
+        argv
+      elif flag == "-O0" || flag == "-O1" || flag == "-O2" then
+        let value =
+          if flag == "-O0" then
+            "0"
+          elif flag == "-O1" then
+            "1"
+          else
+            "2"
+        Cons("-O", Cons(value, expand_levels(rest)))
+      else
+        Cons(flag, expand_levels(rest))
+
 fn main() =
   match args() of
     [flag] if flag == "--version" => println("prism {compiler_version}")
-    [flag] if flag == bootstrap_tools =>
-      match build_tools() of
+    flag :: rest if flag == bootstrap_tools =>
+      let choice =
+        match rest of
+          [] => policy("1", false, "0")
+          [l, b, g] if g == "general" || g == "auto" =>
+            policy(l, g == "general", b)
+          _ => Err("invalid bootstrap policy")
+      match build_tools(choice) of
         Ok(_) => ()
         Err(msg) => cli_failure(msg, 1)
     argv =>
-      match run_argv(options(), argv) of
+      match run_argv(options(), expand_levels(argv)) of
         ShowHelp(help) => println(help)
         BadUsage(msg) => cli_failure(msg, usage_error)
         Parsed(request) =>

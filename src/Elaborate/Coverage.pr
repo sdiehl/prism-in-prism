@@ -1,6 +1,7 @@
 -- | Whether a match holds an arm that no value can reach. Patterns are
 -- read against the type of the value they inspect, so a constructor is
 -- always judged beside the other constructors of its own type.
+import Syntax.Source (Span)
 import Core (..)
 import Data.List (map, filter, append, concat_map, replicate, foldl, is_nil)
 import Data.Foldable (length, any, elem)
@@ -17,7 +18,7 @@ type Head
 
 type Shape = Anything | Headed(Head, List(Shape))
 
-fn arity(h : Head) : Int =
+fn arity(h : Head) : Int @ noalloc =
   match h of
     OfVariant(_, n, _) | OfTuple(n) => n
     OfBool(_) | OfLiteral(_) => 0
@@ -177,7 +178,7 @@ fn alternatives_of(p : Pat) : List(Pat) =
     _ => [p]
 
 -- A guard that can fail covers nothing, so its arm shadows no later one.
-fn covering(guard : Option(Sp(Expr))) : Bool =
+fn covering(guard : Option(Sp(Expr))) : Bool @ noalloc =
   match guard of
     None => true
     Some(g) =>
@@ -188,23 +189,28 @@ fn covering(guard : Option(Sp(Expr))) : Bool =
 fn scan(
   data : List(DataDef),
   ty : CoreType,
+  span : Span,
   arms : List(Arm),
   above : List(List(Shape))
-) : Bool =
+) : Option((String, Span)) =
   match arms of
-    [] => false
+    [] =>
+      if reaches(above, [Anything]) then
+        Some(("E4001", span))
+      else
+        None
     a :: rest =>
       match (all_present(
             map(\(p) -> shaped(data, ty, p), alternatives_of(a.pat.node)),
           )) of
-        None => false
+        None => None
         Some(shapes) =>
           if not(any(\(s) -> reaches(above, [s]), shapes)) then
-            true
+            Some(("E4000", a.pat.span))
           elif covering(a.guard) then
-            scan(data, ty, rest, append(above, map(\(s) -> [s], shapes)))
+            scan(data, ty, span, rest, append(above, map(\(s) -> [s], shapes)))
           else
-            scan(data, ty, rest, above)
+            scan(data, ty, span, rest, above)
 
 -- | Whether an arm of a match over a value of this type is shadowed by
 -- the arms written above it.
@@ -213,4 +219,9 @@ pub fn coverage_shadowed(
   ty : CoreType,
   arms : List(Arm)
 ) : Bool =
-  scan(data, ty, arms, [])
+  match scan(data, ty, Span { lo = 0, hi = 0 }, arms, []) of
+    Some((code, _)) => code == "E4000"
+    None => false
+
+-- | Return the shadowed pattern or the whole incomplete match.
+pub fn match_gap(data, ty, span, arms) = scan(data, ty, span, arms, [])

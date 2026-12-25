@@ -16,9 +16,10 @@ ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT.parent / "prism"
 FRONTEND = ROOT / "target/prism-in-prism"
 TABLE = Path(__file__).with_name("rejection.tsv")
-# Resource certificates are checked after inference in the reference.
-# Track only check-only differences. An executable leak can never be listed.
-CLAIMS = TABLE.with_name("library-claims.tsv")
+# Regression expectations, never exceptions. Check both the diagnostic and the
+# source-only verdict for every previously accepted invalid declaration.
+CODES = TABLE.with_name("certificate-codes.tsv")
+CERTIFICATES = dict(line.split("\t") for line in CODES.read_text().splitlines()[1:])
 DEADLINE_SECONDS = 120
 WORKERS = 4
 COLUMNS = ["entry", "kind", "detail"]
@@ -27,6 +28,7 @@ COLUMNS = ["entry", "kind", "detail"]
 LEAK, REFUSAL = "leak", "refusal"
 FOLDERS = [
     "tests/cases",
+    *(f"tests/cases/{kind}_certificate/accept" for kind in ("alloc", "callable", "linear", "stack")),
     "tests/cases/alloc_certificate/reject",
     "tests/cases/callable_certificate/reject",
     "tests/cases/linear_certificate/reject",
@@ -58,6 +60,12 @@ def run(command, env):
 def verdict(compiler, entry):
     rejected, said = run([compiler, "check", entry], dict(os.environ))
     refused, reason = run([FRONTEND, "core", "--lib", "lib", entry], {"PATH": str(RUST)})
+    if entry in CERTIFICATES:
+        code = CERTIFICATES[entry]
+        failed, message = run([FRONTEND, "check", "--lib", "lib", entry], {"PATH": str(RUST)})
+        if not (rejected and refused and failed and all(
+                code in CODE.findall(text) for text in (said, reason, message))):
+            raise RuntimeError(f"{entry}: expected {code} from check and Core, got {reason} {message}")
     if refused and reason.strip() == f"{entry}: Core requires a main() without parameters":
         refused, reason = run([FRONTEND, "check", "--lib", "lib", entry], {"PATH": str(RUST)})
         if not refused:
@@ -82,16 +90,12 @@ def main():
         sys.exit("empty rejection corpus")
     print(f"{sum(kind == 'library' for _, kind, _ in rows)} checked without an entry point")
     claims = {entry: code for entry, kind, code in rows if kind == "claim"}
-    expected = {}
-    for line in CLAIMS.read_text().splitlines()[1:]:
-        entry, code = line.split("\t")
-        if entry in expected or not re.fullmatch(r"E60[0-9]{2}", code):
-            sys.exit(f"invalid library claim: {line}")
-        expected[entry] = code
+    stale_codes = CERTIFICATES.keys() - set(entries)
+    if stale_codes:
+        sys.exit(f"missing certificate fixtures: {sorted(stale_codes)}")
     print(f"{len(claims)} library certificate disagreements")
-    for entry in sorted(expected.keys() | claims.keys()):
-        if expected.get(entry) != claims.get(entry):
-            print(f"{entry}: listed {expected.get(entry)}, measured {claims.get(entry)}")
+    for entry, code in sorted(claims.items()):
+        print(f"{entry}: accepted, reference rejected with {code}")
     found = {entry: (kind, detail) for entry, kind, detail in rows if kind in (LEAK, REFUSAL)}
     if write and not any(kind == LEAK for kind, _ in found.values()):
         lines = ["\t".join(COLUMNS)]
@@ -112,7 +116,7 @@ def main():
         print(f"unlisted {actual[entry]}: {entry} ({found[entry][1]})")
     for entry in stale:
         print(f"no longer a {listed[entry]}, delete its row: {entry}")
-    if leaks or unlisted or stale or claims != expected:
+    if leaks or unlisted or stale or claims:
         sys.exit(1)
 
 

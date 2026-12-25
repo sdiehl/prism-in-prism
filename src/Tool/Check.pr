@@ -1,0 +1,86 @@
+-- | Isolate receipt publication from the checker's source reads.
+import Data.Bytes (bytes_hash, read_bytes)
+import Data.Blake3 (hash_text, digest_hex)
+import Data.List (append, map, filter)
+import Data.String (split, str_join, starts_with, trim)
+import Json (JArr, JStr, encode)
+import Tool.Host (utility)
+import Worker (cached_artifact, artifact_within)
+
+let newline_byte = 10
+
+fn publish(file : String, packet : String) =
+  match utility("/usr/bin/mktemp", ["{file}.XXXXXXXX"]) of
+    Err(_) => false
+    Ok(path) =>
+      let stage = trim(path)
+      let saved =
+        match write_file(stage, packet) of
+          Ok(_) => utility("/bin/mv", ["-f", stage, file])
+          Err(_) => Err("write failed")
+      match saved of
+        Ok(_) => true
+        Err(_) =>
+          let _cleanup = utility("/bin/rm", ["-f", stage])
+          false
+
+-- | Avoid writing receipts into the source tree. An unavailable private
+-- cache falls back to the ordinary checker.
+fn cache_file(file : String, lib : String, roots : List(String)) =
+  let home = getenv("PRISM_HOME")
+  let compiler = "{home}/bin/compiler"
+  let worker = "{home}/bin/frontend"
+  let user = getenv("HOME")
+  let custom = getenv("PRISM_CHECK_CACHE")
+  let dir =
+    if custom == "" then
+      "{user}/.cache/prism/check"
+    else
+      custom
+  if (user == ""
+      || home == ""
+      || getenv("PRISM_FRONTEND") /= ""
+      || not(starts_with("/", dir))
+      || not(file_exists(compiler))
+      || not(file_exists(worker))) then
+    None
+  else
+    match utility("/bin/pwd", ["-P"]) of
+      Err(_) => None
+      Ok(cwd) =>
+        let parts = [
+            cwd,
+            file,
+            lib,
+            bytes_hash(read_bytes(compiler)),
+            bytes_hash(read_bytes(worker)),
+          ]
+        let key =
+          digest_hex(hash_text(encode(JArr(map(JStr, append(parts, roots))))))
+        match utility("/bin/mkdir", ["-p", "-m", "700", dir]) of
+          Err(_) => None
+          Ok(_) => Some("{dir}/{key}")
+
+-- | Only a successful worker can replace the last good receipt.
+pub fn check_cached(worker, source, lib, roots) =
+  match cache_file(source, lib, roots) of
+    None => artifact_within(worker, "check", source, lib, roots)
+    Some(place) =>
+      let response = cached_artifact(worker, "check-cached", (source, lib, roots), place)?
+      match split(newline_byte, response) of
+        status :: _ if status == "hit" => Ok(response)
+        reason :: checksum :: rest =>
+          let messages = filter(\(s) -> starts_with("warning: ", s), rest)
+          let label =
+            if publish(place, str_join("\n", Cons(checksum, rest))) then
+              reason
+            else
+              "{reason} (uncached)"
+          Ok(str_join("\n", Cons(label, messages)))
+        _ => Err("invalid check receipt")
+
+-- | Compare against the last successful check without publishing a receipt.
+pub fn explain_check(worker, mode, source, lib, roots) =
+  match cache_file(source, lib, roots) of
+    None => Err("check cache unavailable")
+    Some(place) => cached_artifact(worker, mode, (source, lib, roots), place)

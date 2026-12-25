@@ -79,7 +79,26 @@ def check(image, work, rebuild):
         cli("build", "-o", output, "-O", level)
         assert subprocess.check_output([output], env=env).strip() == str(answer).encode()
     cli("build", "-o", "src/Main.pr", success=False)
-    cli("build", "-O", "9", success=False)
+    for command in (["build"], ["test"], ["bootstrap", "--smoke"]):
+        for option in ("-O", "--backend-opt"):
+            assert option.encode() in cli(*command, option, "9", success=False)
+    assert b"-O" in cli("dump", "core", "-O", "9", success=False)
+    sample = work / "Optimization.pr"
+    shutil.copy2(ROOT / "fixtures/core/Optimization.pr", sample)
+    saved = work / "sample"
+    cores = set()
+    for n in range(3):
+        opt = f"-O{n}"
+        cli("build", sample, opt, "--backend-opt", "0", "--save-temps", "-o", saved)
+        for phase, suffix in (("core", ".core"), ("lowered", ".lowered"), ("llvm", ".ll")):
+            dumped = cli("dump", phase, sample, "-O", str(n))
+            if phase != "llvm":
+                dumped = dumped.removesuffix(b"\n")
+            assert saved.with_suffix(suffix).read_bytes() == dumped
+        cores.add(saved.with_suffix(".core").read_bytes())
+        assert subprocess.check_output([saved], env=env) == b"42\n"
+    assert len(cores) == 3
+
     cli("dump", "unknown", success=False)
     cli("build", success=False, extra={"PRISM_CC": "absent-compiler"})
     cli("check", success=False, extra={"PRISM_FRONTEND": "absent-frontend"})
@@ -100,6 +119,15 @@ fn main() = exit(1)
 test fn private_check() = expect_equal(42, answer())
 """)
     assert b"1 tests passed" in cli("test")
+    audit = tools / "record flags"
+    audit.write_text("""#!/bin/sh
+echo "$@" >>"${0%/*}/flags"
+exec clang "$@"
+""")
+    audit.chmod(0o755)
+    extra = {"PRISM_CC": str(audit)}
+    for level in ("0", "1", "2"):
+        assert b"1 tests passed" in cli("test", "-O", level, "--backend-opt", "1", extra=extra)
     with suite.open("a") as f:
         f.write("""fn spin(n) = if n == 0 then () else spin(n + 1)
 test fn wrong() = expect_equal(1, 2)
@@ -115,6 +143,12 @@ test fn survivor() = ()
     fixture = Path("tests/lowering/cases/BoxedChoice.pr")
     (project / fixture).parent.mkdir(parents=True)
     shutil.copy2(ROOT / fixture, project / fixture)
+    for level in ("0", "1", "2"):
+        flags = ["-O", level, "--backend-opt", "1"]
+        cli("build", fixture, *flags, "--general", "-o", output, extra=extra)
+        assert subprocess.check_output([output], env=env) == b"[2, 1]\n"
+        assert b"fixture repeatability passed" in cli("bootstrap", "--smoke", *flags, extra=extra)
+    assert (tools / "flags").read_text().count("-O1 ") == 12
     repeated = cli("bootstrap", "--smoke")
     assert repeated.count(b"identical ") == 4 and b"fixture repeatability passed" in repeated
     assert b"absent-compiler" in cli("bootstrap", "--smoke", success=False,
@@ -214,7 +248,7 @@ exec clang "$@"
         successor = work / "next"
         shutil.copytree(prefix, successor)
         for entry, name in (("Compiler", "compiler"), ("Main", "frontend")):
-            cli("build", f"compiler/{entry}.pr", "-O", "0", "-o", successor / "bin" / name)
+            cli("build", f"compiler/{entry}.pr", "--backend-opt", "0", "-o", successor / "bin" / name)
         env["PATH"] = os.pathsep.join([str(successor / "bin"), str(tools)])
         shutil.copy2(ROOT / "fixtures/core/Choice.pr", project)
         cli("build", "Choice.pr", "-o", output)

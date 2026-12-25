@@ -31,7 +31,7 @@ def inputs(stage):
         # Pinned builds must resolve the frozen lock and bundles again, never
         # the unpacked sources below target/ from a previous build.
         paths.extend(stage / name for name in ("prism.lock", "vendor") if (stage / name).exists())
-        if stage.name == PACKAGE:
+        if stage.name == PACKAGE and not (stage / "prism.lock").exists():
             dependency = stage.parent / "prism/packages/llvm"
             if not packaged(dependency) or not (dependency / "src").is_dir():
                 raise ValueError(f"missing frozen LLVM package at {dependency}")

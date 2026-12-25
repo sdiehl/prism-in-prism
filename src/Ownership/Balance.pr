@@ -63,9 +63,20 @@ fn consume(
 ) : List(String) ! {Refusal} =
   match a of
     NamedLocal(x) => spend(loans, s, x)
-    Product(_, xs) => consume_all(loans, s, xs)
+    Product(_, _, xs) => consume_all(loans, s, xs)
     Closure(_, names) => capture_all(loans, s, names)
     _ => s
+
+-- Both reads precede the releases, including when the operands alias.
+fn check_operand(s, input) =
+  match input of
+    Borrowed(x) => require_live(s, x)
+    Owned(_) => ()
+
+fn release_operand(loans, s, input) =
+  match input of
+    Borrowed(_) => s
+    Owned(a) => consume(loans, s, a)
 
 fn capture_all(loans, s, names) =
   match names of
@@ -158,7 +169,11 @@ fn check(
       let next = x :: check(info, loans, s, first)
       closed(check(info, loans, next, rest), x)
     Primitive(_, xs) | BuiltinCall(_, xs) => consume_all(loans, s, xs)
-    BinaryOp(_, a, z) | Initialize(a, z) => consume_all(loans, s, [a, z])
+    Initialize(a, z) => consume_all(loans, s, [a, z])
+    BinaryOp(_, a, z) =>
+      check_operand(s, a)
+      check_operand(s, z)
+      release_operand(loans, release_operand(loans, s, a), z)
     Direct(name, xs) =>
       match map_lookup(name, info.calls.formals) of
         Some(params) if not(length(xs) == length(params)) =>
@@ -177,7 +192,7 @@ fn check(
           closed(check(inner, loans, next, rest), token)
         _ => reject("invalid reuse source {x}")
     Recycle(_, _, _) => reject("expected a matched local")
-    Rebuild(token, Product(_, fields)) =>
+    Rebuild(token, Product(_, _, fields)) =>
       match assoc_get(info.tokens, token) of
         Some(n) if length(fields) <= n =>
           consume_all(loans, spend(loans, s, token), fields)

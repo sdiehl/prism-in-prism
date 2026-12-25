@@ -1,32 +1,54 @@
--- | Select the calling convention for simplified, linked Core.
+-- | Apply the same checked Core policy for dumps, saved builds and native builds.
 import Control.Fresh (Fresh)
 import Core (CoreFn, DataDef, Operation)
 import Syntax.Source (Span)
 import Json (encode)
-import CoreWire (document, verify_linked)
+import CoreWire (Verified, checked_document, verify_linked)
 import Lower (lower_module)
-import Optimize (run_pass)
+import Optimize.Callbacks (callbacks)
+import Optimize (run_pass, optimize)
 import Optimize.Substitute (Simplify)
+import Policy (Level, Raw, Standard, Full)
 import Refusal (Refusal)
 
--- | Verify exactly as for a Core export, skipping the export itself.
-pub fn lower_verified(optimized, cells, ops, data, entries) =
-  verify_linked(entries)
-  simplified(optimized, cells, ops, data, entries)
+-- | Even an unoptimized build checks the linked program.
+pub fn selected_core(
+  level : Level,
+  entries : List((CoreFn, Span))
+) : Verified ! {Fresh, Refusal} =
+  fst(select_program(level, entries))
 
-fn simplified(optimized, cells, ops, data, entries) =
-  lower_module(optimized, cells, ops, data, run_pass(entries, Simplify))
+fn select_program(
+  level : Level,
+  entries : List((CoreFn, Span))
+) : (Verified, List(String)) ! {Fresh, Refusal} =
+  let original = verify_linked(entries)
+  match level of
+    Raw => (original, [])
+    Standard => specialize_callbacks(run_pass(entries, Simplify))
+    Full => specialize_callbacks(optimize(entries))
 
--- | Eliminate administrative binds before creating resumption closures.
+fn specialize_callbacks(entries : List((CoreFn, Span))) =
+  let (out, stepped) = callbacks(entries)
+  (verify_linked(out), stepped)
+
+-- | Lower exactly the Core that a saved build records.
 pub fn native_module(
-  optimized : Bool,
+  options : (Level, Bool, Bool),
   cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
   entries : List((CoreFn, Span))
 ) : String ! {Fresh, Refusal} =
-  let core = document(ops, data, entries)
-  let lowered = simplified(optimized, cells, ops, data, entries)
-  -- Canonical JSON never contains a literal newline. Keep the two
-  -- documents separate so no parser needs to unescape the entire Core.
-  "{core}\n{encode(lowered)}"
+  let (level, fast, save) = options
+  let chosen = select_program(level, entries)
+  let core =
+    if save then
+      checked_document(ops, data, fst(chosen))
+    else
+      ""
+  let lowered = lower_module(fast, cells, ops, data, chosen)
+  if save then
+    "{core}\n{encode(lowered)}"
+  else
+    encode(lowered)

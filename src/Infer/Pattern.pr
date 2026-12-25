@@ -7,7 +7,7 @@ import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
   want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono,
-  local_put, ctor_get, InferScope, with_bindings
+  local_put, visible_ctor, InferScope, with_bindings
 )
 
 -- | Check a pattern and collect the bindings introduced by it.
@@ -106,7 +106,7 @@ fn infer_ctor_pat(
   expected : VTy,
   scope : InferScope
 ) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
-  match ctor_get(name, scope.ctors) of
+  match visible_ctor(name, scope.constructors) of
     None => tc_fail(Mismatch(want_constructor, name))
     Some(info) =>
       let instantiated = instantiate(info.scheme)
@@ -122,7 +122,7 @@ fn infer_record_pat(
   expected : VTy,
   scope : InferScope
 ) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
-  match ctor_get(name, scope.ctors) of
+  match visible_ctor(name, scope.constructors) of
     None => tc_fail(Mismatch(want_record_constructor, name))
     Some(info) =>
       let instantiated = instantiate(info.scheme)
@@ -130,7 +130,10 @@ fn infer_record_pat(
       unify_v(expected, result)
       infer_record_pat_fields(info.fields, params, fields, scope)
 
-fn pat_field_get(name : String, fields : List(PatField)) : Option(Sp(Pat)) =
+fn pat_field_get(
+  name : String,
+  fields : List(PatField)
+) : Option(Sp(Pat)) @ bounded_stack =
   match fields of
     [] => None
     field :: rest =>

@@ -2,7 +2,8 @@
 
 import Control.Fresh (Fresh, gensym)
 import Control.Solve (Solve)
-import Data.Map (map_from_list, map_lookup)
+import Data.Map (map_from_list, map_lookup, map_lookup_default)
+import Data.Index (group_by)
 import Test (expect_equal)
 import Data.List (..)
 import Syntax.Ast (..)
@@ -116,7 +117,10 @@ pub fn lookup_scheme(name : String, env : List(EnvEntry)) : Option(Scheme) =
         BHandlerFrame(_frame) => lookup_scheme(name, rest)
 
 -- | Look up a named handler instance under lexical shadowing.
-pub fn instance_get(name : String, env : List(EnvEntry)) : Option(InstanceInfo) =
+pub fn instance_get(
+  name : String,
+  env : List(EnvEntry)
+) : Option(InstanceInfo) @ bounded_stack =
   match env of
     [] => None
     entry :: rest =>
@@ -141,7 +145,7 @@ pub fn env_put(
   name : String,
   scheme : Scheme,
   env : List(EnvEntry)
-) : List(EnvEntry) =
+) : List(EnvEntry) @ bounded_stack =
   Cons(BValue(name, scheme, Global(name), []), env)
 
 -- | Introduce a locally bound value.
@@ -153,7 +157,7 @@ pub fn local_put(
   Cons(BValue(name, scheme, Bound(gensym(name)), []), env)
 
 -- | Retrieve the declarations at the nearest scope marker.
-pub fn scope_items(env : List(EnvEntry)) : List(Item) =
+pub fn scope_items(env : List(EnvEntry)) : List(Item) @ bounded_stack =
   match env of
     [] => []
     BScope(items) :: _ => items
@@ -177,7 +181,10 @@ pub fn env_put_operation(
 
 -- | Handler heads are resolved in the operation namespace, independently of
 -- ordinary values and instances that reuse the same source spelling.
-pub fn operation_get(name : String, env : List(EnvEntry)) : Option(Scheme) =
+pub fn operation_get(
+  name : String,
+  env : List(EnvEntry)
+) : Option(Scheme) @ bounded_stack =
   match env of
     [] => None
     entry :: rest =>
@@ -197,7 +204,10 @@ pub fn env_put_frame(
   Cons(BHandlerFrame(frame), env)
 
 -- | Look up constructor metadata by name.
-pub fn ctor_get(name : String, ctors : List(CtorInfo)) : Option(CtorInfo) =
+pub fn ctor_get(
+  name : String,
+  ctors : List(CtorInfo)
+) : Option(CtorInfo) @ bounded_stack =
   match ctors of
     [] => None
     info :: rest =>
@@ -212,7 +222,7 @@ pub fn ctor_get(name : String, ctors : List(CtorInfo)) : Option(CtorInfo) =
 pub fn ctor_named_refusal(
   name : String,
   ctors : List(CtorInfo)
-) : Option((String, String)) =
+) : Option((String, String)) @ bounded_stack =
   match ctors of
     [] => None
     info :: rest =>
@@ -278,12 +288,37 @@ pub type Inputs = Inputs {
   declared: List(Label)
 }
 
+-- | Preserve visibility order including aliases and refused constructors.
+pub type Constructors = Constructors {
+  ordered: List(CtorInfo),
+  by_name: Map(String, CtorInfo),
+  families: Map(String, List(CtorInfo))
+}
+
+-- | Build once for all declarations sharing a module scope.
+pub fn index_ctors(xs : List(CtorInfo)) =
+  Constructors {
+    ordered = xs,
+    by_name = map_from_list(reverse(map(\(c) -> (c.name, c), xs))),
+    families = group_by(\(c : CtorInfo) -> c.parent, xs)
+  }
+
+-- | A refused constructor still shadows any older spelling.
+pub fn visible_ctor(name : String, index : Constructors) =
+  match map_lookup(name, index.by_name) of
+    Some(info) if info.refusal == None => Some(info)
+    _ => None
+
+-- | Narrow field lookup to the receiver without changing alias precedence.
+pub fn family(index : Constructors, owner : String) =
+  map_lookup_default(owner, [], index.families)
+
 -- | The lexical environment and shared inputs for one inference step.
 pub type InferScope = InferScope {
   record_types: Bool,
   inputs: Inputs,
   env: List(EnvEntry),
-  ctors: List(CtorInfo),
+  constructors: Constructors,
   names: List((String, VTy))
 }
 
@@ -292,7 +327,10 @@ pub fn with_bindings(scope : InferScope, bindings : List(EnvEntry)) : InferScope
   { scope | env = bindings }
 
 -- | Find the read and write operations of the visible mutable binding.
-pub fn cell_ops(name : String, env : List(EnvEntry)) : Option((String, String)) =
+pub fn cell_ops(
+  name : String,
+  env : List(EnvEntry)
+) : Option((String, String)) @ bounded_stack =
   match env of
     [] | BClosed :: _ => None
     BValue(key, _, origin, _) :: rest =>
@@ -310,7 +348,10 @@ pub fn cell_ops(name : String, env : List(EnvEntry)) : Option((String, String)) 
     _ :: rest => cell_ops(name, rest)
 
 -- | Look up the type arguments shared by a handler’s operations.
-pub fn frame_args(effect_name : String, env : List(EnvEntry)) : Option(List(VTy)) =
+pub fn frame_args(
+  effect_name : String,
+  env : List(EnvEntry)
+) : Option(List(VTy)) @ bounded_stack =
   match env of
     [] | BClosed :: _ => None
     entry :: rest =>
@@ -325,7 +366,7 @@ pub fn frame_args(effect_name : String, env : List(EnvEntry)) : Option(List(VTy)
 pub fn frame_get(
   effect_name : String,
   frame : List((String, List(VTy)))
-) : Option(List(VTy)) =
+) : Option(List(VTy)) @ bounded_stack =
   match frame of
     [] => None
     (name, args) :: rest =>
@@ -364,7 +405,7 @@ pub fn indexed_globals(env : List(EnvEntry)) : List(EnvEntry) =
   Cons(BGlobals(map_from_list(reverse(concat_map(global_pair, env)))), env)
 
 -- | Retrieve the type variables of the enclosing signature.
-pub fn type_scope(env : List(EnvEntry)) : List((String, VTy)) =
+pub fn type_scope(env : List(EnvEntry)) : List((String, VTy)) @ bounded_stack =
   match env of
     [] => []
     BTypes(names) :: _ => names

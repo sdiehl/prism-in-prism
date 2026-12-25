@@ -4,7 +4,7 @@ import Core (..)
 import Data.Fixpoint (fix_propagate)
 import Data.List (foldl, map)
 import Data.Map (map_from_list, map_lookup, map_empty)
-import Data.Foldable (any)
+import Data.Foldable (any, elem)
 
 -- | Absence of a proof always selects the general calling convention.
 opaque type Analysis = Analysis(Map(String, Bool))
@@ -36,13 +36,18 @@ fn summary(f : CoreFn) =
 -- | The Bool join-semilattice propagates possible suspension from callees
 -- to callers, including through recursive components. Unknown edges poison
 -- their callers even though the lattice solver gives missing nodes bottom.
-pub fn analyze(fs : List(CoreFn)) : Analysis =
+pub fn analyze(fs : List(CoreFn)) : Analysis = analyze_with(fs, [])
+
+-- | Keep designated recursive workers on the trampoline, including callers.
+pub fn analyze_with(fs : List(CoreFn), stepped : List(String)) : Analysis =
   let facts = map(summary, fs)
   let known = map_from_list(facts)
   let rows = map(\(p) -> (fst(p), snd(p).calls), facts)
   let missing = \(name) -> match map_lookup(name, known) of { None => true, Some(_) => false }
-  let seeds =
-    map(\(p) -> (fst(p), snd(p).suspends || any(missing, snd(p).calls)), facts)
+  let seeds = map(
+      \(p) -> (fst(p), elem(fst(p), stepped) || snd(p).suspends || any(missing, snd(p).calls)),
+      facts,
+    )
   let solved =
     handle fix_propagate(map_from_list(seeds), map_from_list(rows)) with
       never fail() => map_empty
@@ -65,3 +70,8 @@ pub fn unknown() = Analysis(map_empty)
 pub fn direct(a : Analysis, name : String) =
   match a of
     Analysis(flags) => not(may_suspend(flags, name))
+
+-- | Check execution of a lambda body against the original call graph.
+pub fn non_suspending(a : Analysis, body : Comp) =
+  let s = collect(Summary { suspends = false, calls = [] }, body)
+  not(s.suspends || any(\(name) -> not(direct(a, name)), s.calls))

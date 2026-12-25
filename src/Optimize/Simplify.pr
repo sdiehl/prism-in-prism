@@ -1,5 +1,6 @@
 -- | Local contractions over already evaluated operands.
 import Core (..)
+import Control.Rewrite (rw_apply)
 import Data.List (..)
 import Elaborate.Types (max_immediate)
 
@@ -13,62 +14,61 @@ pub fn bind_value(x : Local, v : Value, body : Comp) =
 pub fn apply_values(xs : List(Local), vs : List(Value), body : Comp) =
   foldr(\(p, k) -> bind_value(fst(p), snd(p), k), body, zip(xs, vs))
 
-fn small(n : Int, original : CompNode) =
+fn small(c : Comp, n : Int) =
   if n > max_immediate || n < 0 - max_immediate then
-    original
+    None
   else
-    Return(IntVal(n))
+    Some({ c | node = Return(IntVal(n)) })
 
 -- Leave division and remainder to the runtime, including their failure cases.
-fn integer(op : IntOp, x : Int, y : Int, original : CompNode) =
+fn integer(c : Comp, op : IntOp, x : Int, y : Int) =
   match op of
-    IntAdd => small(x + y, original)
-    IntSub => small(x - y, original)
-    IntMul => small(x * y, original)
-    IntEq => Return(BoolVal(x == y))
-    IntNe => Return(BoolVal(not(x == y)))
-    IntLe => Return(BoolVal(x <= y))
-    IntLt => Return(BoolVal(x < y))
-    IntGe => Return(BoolVal(x >= y))
-    IntGt => Return(BoolVal(x > y))
-    IntDiv | IntRem => original
+    IntAdd => small(c, x + y)
+    IntSub => small(c, x - y)
+    IntMul => small(c, x * y)
+    IntEq => Some({ c | node = Return(BoolVal(x == y)) })
+    IntNe => Some({ c | node = Return(BoolVal(not(x == y))) })
+    IntLe => Some({ c | node = Return(BoolVal(x <= y)) })
+    IntLt => Some({ c | node = Return(BoolVal(x < y)) })
+    IntGe => Some({ c | node = Return(BoolVal(x >= y)) })
+    IntGt => Some({ c | node = Return(BoolVal(x > y)) })
+    IntDiv | IntRem => None
 
 fn field(p : (Option(Local), Value), body : Comp) =
   match fst(p) of
     None => body
     Some(x) => bind_value(x, snd(p), body)
 
-fn select(v : Value, arms : List((Branch, Comp)), fallback : Comp) : Comp =
+fn select(v : Value, arms : List((Branch, Comp))) : Option(Comp) =
   match arms of
-    [] => fallback
+    [] => None
     (pat, body) :: rest =>
       match (pat, v) of
-        (Otherwise, _) => body
-        (Whole(x), _) => bind_value(x, v, body)
+        (Otherwise, _) => Some(body)
+        (Whole(x), _) => Some(bind_value(x, v, body))
         (Split(xs), Product(_, vs)) | (Split(xs), Unboxed(_, vs)) =>
-          apply_values(xs, vs, body)
+          Some(apply_values(xs, vs, body))
         (Unpack(want, _, xs), Packed(got, _, vs)) =>
           if want.parent == got.parent && want.tag == got.tag then
-            foldr(field, body, zip(xs, vs))
+            Some(foldr(field, body, zip(xs, vs)))
           else
-            select(v, rest, fallback)
-        _ => fallback
+            select(v, rest)
+        _ => None
 
--- | Contract one redex. Never float a bind through a handler or mask.
-pub fn contract(c : Comp) : Comp =
+-- One local rewrite. Declining preserves the original node, including
+-- arithmetic whose overflow or division must be handled by the runtime.
+fn redex(c : Comp) : Option(Comp) =
   match c.node of
-    IfThenElse(BoolVal(b), yes, no) =>
-      if b then
-        yes
-      else
-        no
-    Switch(v, arms) => select(v, arms, c)
-    Force(Thunk(body)) => body
+    IfThenElse(BoolVal(b), yes, no) => Some(if b then yes else no)
+    Switch(v, arms) => select(v, arms)
+    Force(Thunk(body)) => Some(body)
     App(g, vs) =>
       match g.node of
-        Lam([], xs, body) => apply_values(xs, vs, body)
-        _ => c
-    IntPrim(op, IntVal(x), IntVal(y)) =>
-      { c | node = integer(op, x, y, c.node) }
-    Negate(IntVal(n)) => { c | node = small(0 - n, c.node) }
-    _ => c
+        Lam([], xs, body) => Some(apply_values(xs, vs, body))
+        _ => None
+    IntPrim(op, IntVal(x), IntVal(y)) => integer(c, op, x, y)
+    Negate(IntVal(n)) => small(c, 0 - n)
+    _ => None
+
+-- | Contract one redex. Never float a bind through a handler or mask.
+pub fn contract(c : Comp) : Comp = rw_apply(redex, c)

@@ -163,7 +163,7 @@ fn downgrade_name(family : String, hi : String, lo : String) : String =
   "downgrade_{family}_{hi}_{lo}"
 
 fn stable_loss(names : List(String)) : Sp(Expr) =
-  minted_call("Loss", [minted(EList(map(\(n) -> minted(EStr(n)), names)))])
+  minted_call("Wire.Loss", [minted(EList(map(\(n) -> minted(EStr(n)), names)))])
 
 fn fresh_value(t : Tread, name : String) : Option(Sp(Expr)) =
   match filter(\(n : NamedExpr) -> n.name == name, t.fresh) of
@@ -388,7 +388,10 @@ fn route_drafts(f : Flight, ver : String, newest : String) : List(Draft) =
       },
     ]
 
-fn drop_until(ver : String, vers : List(String)) : List(String) =
+fn drop_until(
+  ver : String,
+  vers : List(String)
+) : List(String) @ bounded_stack =
   match vers of
     [] => []
     v :: rest =>
@@ -517,7 +520,11 @@ fn row_sound(vers : List(String), m : Migration) : Bool =
         MVersion(_, _) => a + 1 == b
     _ => false
 
-fn version_index(ver : String, vers : List(String), i : Int) : Option(Int) =
+fn version_index(
+  ver : String,
+  vers : List(String),
+  i : Int
+) : Option(Int) @ bounded_stack =
   match vers of
     [] => None
     v :: rest =>
@@ -681,7 +688,7 @@ fn opens_properties(i : Item) : Bool =
     IImport { path = path, .. } => path == ["Quickcheck"]
     _ => false
 
-fn holds_stable(i : Item) : Bool =
+fn holds_stable(i : Item) : Bool @ noalloc =
   match i of
     IStable { .. } => true
     _ => false

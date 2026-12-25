@@ -9,6 +9,7 @@ import Data.Foldable (length)
 import Data.List (..)
 import Data.Name (Binder, name_id)
 import Data.String (str_join)
+import Syntax.Source (Span)
 import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
@@ -23,6 +24,7 @@ import Infer.Annotation (
 pub type Evidence
   = Used(Use)
   | Applied(String)
+  | Performed(Span, List(Label))
   | NodeType(Sp(Expr), VTy)
   | CellOps(CellInfo)
   | Aliased(Alias)
@@ -46,7 +48,9 @@ pub fn evidence_use(ev : Evidence) : List(Use) =
       _
     ) | CellOps(
       _
-    ) | Aliased(_) | NodeType(_, _) | LetScheme(_, _) | Carried(_, _) =>
+    ) | Aliased(
+      _
+    ) | NodeType(_, _) | LetScheme(_, _) | Carried(_, _) | Performed(_, _) =>
       []
 
 -- | Extract the instance rule applied at a use site.
@@ -61,7 +65,9 @@ pub fn evidence_rule(ev : Evidence) : List(String) =
       _
     ) | CellOps(
       _
-    ) | Aliased(_) | NodeType(_, _) | LetScheme(_, _) | Carried(_, _) =>
+    ) | Aliased(
+      _
+    ) | NodeType(_, _) | LetScheme(_, _) | Carried(_, _) | Performed(_, _) =>
       []
 
 -- | Default an unresolved integer literal to Int.
@@ -145,6 +151,26 @@ pub fn open_use(
 ) : VTy ! {Solve(Sol), TcFail, Writer(Evidence)} =
   open_selected(name, (at, []), env)
 
+-- Stop at the first shadow, including pending declarations and instances.
+-- The closed tail already has an index. Only local frames need a walk.
+fn selected_binding(name : String, env : List(EnvEntry)) : Option(EnvEntry) =
+  match env of
+    [] => None
+    entry :: rest =>
+      match entry of
+        BValue(key, _, _, _) | BOperation(key, _, _) | BInstance(key, _) =>
+          if key == name then
+            Some(entry)
+          else
+            selected_binding(name, rest)
+        BGlobals(index) => map_lookup(name, index)
+        BPending(pending) =>
+          if set_member(name, pending) then
+            None
+          else
+            selected_binding(name, rest)
+        _ => selected_binding(name, rest)
+
 -- | Instantiate a scheme whose constraints the source answers by naming
 -- one instance for each.
 pub fn open_selected(
@@ -153,71 +179,50 @@ pub fn open_selected(
   env : List(EnvEntry)
 ) : VTy ! {Solve(Sol), TcFail, Writer(Evidence)} =
   let (at, picks) = site
-  let chosen = map(fst, picks)
-  match env of
-    [] => tc_fail(Mismatch(want_t1_binding, name))
-    BValue(key, scheme, local, goals) :: rest =>
-      if name == key then
-        let bundle = VTuple(Cons(scheme.body, map(\(g) -> g.arg, goals)))
-        match instantiate({ scheme | body = bundle }) of
-          VTuple(body :: args) =>
-            let fresh = zip_with(\(g, t) -> { g | arg = t }, goals, args)
-            settle_heads(fresh, picks)
-            match local of
-              Global(symbol) =>
-                tell_use(
-                    Use {
-                      at = at,
-                      name = symbol,
-                      local = None,
-                      goals = fresh,
-                      chosen = chosen
-                    },
-                  )
-              Mutable(_, _) => tc_fail(Mismatch("cell access", name))
-              Bound(id) =>
-                tell_use(
-                    Use {
-                      at = at,
-                      name = name,
-                      local = Some(id),
-                      goals = fresh,
-                      chosen = chosen
-                    },
-                  )
-            body
-          _ => tc_fail(Mismatch("qualified scheme", name))
-      else
-        open_selected(name, site, rest)
-    BOperation(key, symbol, scheme) :: rest =>
-      if name == key then
-        tell_use(
-            Use {
-              at = at,
-              name = symbol,
-              local = None,
-              goals = [],
-              chosen = []
-            },
-          )
-        instantiate(scheme)
-      else
-        open_selected(name, site, rest)
-    BInstance(key, _) :: rest =>
-      if name == key then
-        tc_fail(Mismatch(want_t1_binding, name))
-      else
-        open_selected(name, site, rest)
-    BGlobals(index) :: _ =>
-      match map_lookup(name, index) of
-        Some(entry) => open_selected(name, site, [entry])
-        None => tc_fail(Mismatch(want_t1_binding, name))
-    BPending(pending) :: rest =>
-      if set_member(name, pending) then
-        tc_fail(Mismatch(want_t1_binding, name))
-      else
-        open_selected(name, site, rest)
-    _ :: rest => open_selected(name, site, rest)
+  match selected_binding(name, env) of
+    Some(BValue(_, scheme, local, goals)) =>
+      let chosen = map(fst, picks)
+      let bundle = VTuple(Cons(scheme.body, map(\(g) -> g.arg, goals)))
+      match instantiate({ scheme | body = bundle }) of
+        VTuple(body :: args) =>
+          let fresh = zip_with(\(g, t) -> { g | arg = t }, goals, args)
+          settle_heads(fresh, picks)
+          match local of
+            Global(symbol) =>
+              tell_use(
+                  Use {
+                    at = at,
+                    name = symbol,
+                    local = None,
+                    goals = fresh,
+                    chosen = chosen
+                  },
+                )
+            Mutable(_, _) => tc_fail(Mismatch("cell access", name))
+            Bound(id) =>
+              tell_use(
+                  Use {
+                    at = at,
+                    name = name,
+                    local = Some(id),
+                    goals = fresh,
+                    chosen = chosen
+                  },
+                )
+          body
+        _ => tc_fail(Mismatch("qualified scheme", name))
+    Some(BOperation(_, symbol, scheme)) =>
+      tell_use(
+          Use {
+            at = at,
+            name = symbol,
+            local = None,
+            goals = [],
+            chosen = []
+          },
+        )
+      instantiate(scheme)
+    _ => tc_fail(Mismatch(want_t1_binding, name))
 
 -- A named instance fixes the type its constraint is asked at.
 fn settle_heads(
@@ -323,7 +328,7 @@ pub fn candidates(
     _ :: rest => candidates(rest, goal)
 
 -- | The superclasses a class declares.
-pub fn parents(items : List(Item), key : String) : List(String) =
+pub fn parents(items : List(Item), key : String) : List(String) @ bounded_stack =
   match items of
     [] => []
     IClass { name = cls, supers = supers, .. } :: rest =>
@@ -522,7 +527,17 @@ pub fn prove(
       let goals = settled(u.goals)
       let ds =
         if length(u.chosen) == 0 then
-          solve_goals(items, assumptions, goals, [])
+          handle solve_goals(items, assumptions, goals, []) with
+            never tc_abort(err) =>
+              match err of
+                Mismatch(want, cls) if want == want_instance =>
+                  let code =
+                    match goals of
+                      [Goal { arg = VMeta(_), .. }] => "E3014"
+                      _ => "E3012"
+                  tc_fail(GoalAt(code, u.at, cls))
+                _ => tc_fail(err)
+            return ds => ds
         elif length(u.chosen) == length(goals) then
           selected_goals(items, assumptions, zip(goals, u.chosen))
         else

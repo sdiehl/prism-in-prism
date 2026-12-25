@@ -1,0 +1,397 @@
+-- | Specialize non-suspending callbacks at a single lexical use. Keep the original
+-- callee for all other sites and never discover sites in generated bodies.
+import Core (..)
+import Control.Fresh (Fresh, fresh)
+import Control.State (State, get, put, run_state)
+import Data.Foldable (all, any, length)
+import Data.List (..)
+import Data.Map (map_from_list, map_empty, map_member, map_lookup, map_insert)
+import Data.Name (bound_name)
+import Lower.Analysis (Analysis, analyze, direct, non_suspending)
+import Optimize (describe)
+import Optimize.Facts (Instance, inspect, uses)
+import Optimize.Specialize (Definition, closed)
+import Optimize.Substitute (scope, Simplify)
+import Optimize.Traverse (rewrite_fn)
+import Syntax.Source (Span)
+
+type Plan = Plan {
+  index: Map(String, Definition),
+  functions: FunctionIndex,
+  analysis: Analysis
+}
+
+type Ordering = Ordering { name: String, key_slot: Int }
+
+type Copies = Copies {
+  orders: Map(String, Option(Ordering)),
+  budget: Int,
+  added: List((CoreFn, Span)),
+  stepped: List(String)
+}
+
+type Candidate = Candidate {
+  callback: CoreFn,
+  captures: List(Local),
+  cost: Int,
+  span: Span
+}
+
+type Target = Lifted(CoreFn) | StringOrder
+
+type Site = Site {
+  key: Instance,
+  formal: Local,
+  worker: String,
+  types: List(CoreType),
+  target: Target,
+  captures: List(Value)
+}
+
+let growth_limit = 2048
+
+let body_limit = 128
+
+fn unused(p : Plan) : String ! {Fresh} =
+  let name = "$callback.{fresh()}"
+  if map_member(name, p.index) then
+    unused(p)
+  else
+    name
+
+-- Recheck the lifted body with only its explicit parameters in scope.
+fn eligible(p : Plan, f : CoreFn) =
+  if non_suspending(p.analysis, f.body) then
+    match verify_indexed(p.functions, f) of
+      Ok(_) => true
+      Err(_) => false
+  else
+    false
+
+fn redirects(s : Site, c : Comp) : Comp =
+  let key = bound_name(s.formal.binder)
+  match c.node of
+    App(g, vs) =>
+      match g.node of
+        Force(Var(k, _, [])) if k == key =>
+          match s.target of
+            StringOrder => { c | node = BuiltinCall(compare_text(), vs) }
+            Lifted(cb) =>
+              { c
+              | node = Direct(cb.name, [], [], append(s.captures, vs), cb.row)
+              }
+        _ => c
+    Direct(name, ts, rs, Var(k, _, []) :: rest, row) if k == key && name == s.key.target && ts == s.key.types && rs == s.key.rows =>
+      { c
+      | node = Direct(s.worker, s.types, [], append(s.captures, rest), row)
+      }
+    Bind(a, x, b) => { c | node = Bind(redirects(s, a), x, redirects(s, b)) }
+    IfThenElse(v, a, b) =>
+      { c | node = IfThenElse(v, redirects(s, a), redirects(s, b)) }
+    Switch(v, arms) =>
+      { c
+      | node = Switch(v, map(\(a) -> (fst(a), redirects(s, snd(a))), arms))
+      }
+    _ => c
+
+fn attempt(
+  p : Plan,
+  d : Definition,
+  key : Instance,
+  candidate : Candidate
+) : Option(String) ! {Fresh, State(Copies)} =
+  let cb = candidate.callback
+  let captures = candidate.captures
+  let cost = candidate.cost
+  let copies = get()
+  if (cost > body_limit
+      || cost > copies.budget
+      || d.facts.quantified
+      || not(all(\(x : Local) -> closed(x.ty), captures))
+      || not(eligible(p, cb))) then
+    None
+  else
+    let f = d.fn_body
+    let env = scope(Simplify, d, map_empty, [])
+    let copy = rewrite_fn(
+        { env | types = zip(f.variables, key.types), rows = zip(f.rows, key.rows) },
+        f,
+      )
+    match copy.params of
+      [] => None
+      x :: xs =>
+        let name = unused(p)
+        -- Pass the environment through each recursive edge. The worker has
+        -- its own binders, independent of both the caller and the lifted body.
+        let params = map(\(v : Local) -> local(v.binder.hint, v.ty), captures)
+        let body = redirects(
+            Site {
+              key = key,
+              formal = x,
+              worker = name,
+              target = Lifted(cb),
+              types = [],
+              captures = map(use_local, params)
+            },
+            copy.body,
+          )
+        let facts = inspect(body)
+        let used = any(\(i : Instance) -> i.target == cb.name, facts.calls)
+        -- Escapes, partial applications and unhandled uses retain the closure.
+        if uses(facts, bound_name(x.binder)) > 0 || not(used) then
+          None
+        else
+          let w = { copy | name = name, variables = [], rows = [], params = append(params, xs), body = body }
+          -- A changed callback can make a cycle through the original
+          -- function. Only trust edges already direct before cloning.
+          let unsafe_edge = \(i : Instance) -> not(i.target == cb.name || direct(p.analysis, i.target))
+          let stepped =
+            if any(unsafe_edge, facts.calls) then
+              name :: copies.stepped
+            else
+              copies.stepped
+          put(
+              Copies {
+                orders = copies.orders,
+                budget = copies.budget - cost,
+                added = (w, d.span) :: (cb, candidate.span) :: copies.added,
+                stepped = stepped
+              },
+            )
+          Some(name)
+
+fn site(
+  p : Plan,
+  visible : List(Local),
+  binding : (Local, Comp),
+  call : Comp,
+  span : Span
+) : Option(Comp) ! {Fresh, State(Copies)} =
+  let (x, lam) = binding
+  match (lam.node, lam.result, call.node) of
+    (
+      Lam([], ps, body),
+      TFunction([], _, _, row),
+      Direct(name, ts, rs, Var(k, _, []) :: rest, effects)
+    ) if k == bound_name(x.binder) && closed(lam.result) && all(closed, ts) && all(\(r) -> closed(TRow(r)), rs) =>
+      match map_lookup(name, p.index) of
+        None => None
+        Some(d) =>
+          let facts = inspect(body)
+          let captures = filter(
+              \(v : Local) -> uses(facts, bound_name(v.binder)) > 0,
+              visible,
+            )
+          let edges =
+            match d.fn_body.params of
+              [] => 0
+              first :: _ => uses(d.facts, bound_name(first.binder))
+          let cost = d.facts.cost + facts.cost + length(captures) * (1 + edges)
+          let cb =
+            CoreFn {
+              name = unused(p),
+              variables = [],
+              rows = [],
+              params = append(captures, ps),
+              body = body,
+              row = row
+            }
+          let key = Instance { target = name, types = ts, rows = rs }
+          let candidate = Candidate {
+            callback = cb,
+            captures = captures,
+            cost = cost,
+            span = span
+          }
+          match attempt(p, d, key, candidate) of
+            None => None
+            Some(w) =>
+              Some(
+                  { call | node = Direct(w, [], [], append(map(use_local, captures), rest), effects) },
+                )
+    _ => None
+
+-- Only the literal two-argument primitive in parameter order qualifies.
+-- An Ord dictionary may implement a different ordering at the same type.
+fn string_order(lam : Comp) =
+  match lam.node of
+    Lam([], [a, b], body) =>
+      match body.node of
+        BuiltinCall(op, [Var(x, _, []), Var(y, _, [])]) =>
+          op == compare_text()
+            && x == bound_name(a.binder)
+            && y == bound_name(b.binder)
+        _ => false
+    _ => false
+
+fn without_slot(i, xs) = append(take(i, xs), drop(i + 1, xs))
+
+-- Preserve the step convention when a recursive edge has work left to do.
+fn pending_call(name : String, c : Comp) =
+  match c.node of
+    Bind(a, _, b) =>
+      any(\(i : Instance) -> i.target == name, inspect(a).calls)
+        || pending_call(name, b)
+    IfThenElse(_, a, b) => pending_call(name, a) || pending_call(name, b)
+    Switch(_, arms) => any(\(arm) -> pending_call(name, snd(arm)), arms)
+    _ => false
+
+-- Specialize only the key. The same worker serves every payload type.
+fn order_worker(
+  p : Plan,
+  d : Definition,
+  slot : Int,
+  id : Int
+) : Option(Ordering) ! {Fresh, State(Copies)} =
+  let f = d.fn_body
+  let env = scope(Simplify, d, map_empty, [])
+  let inner = { env | types = [(id, TString)] }
+  let copy = rewrite_fn(inner, f)
+  let formal :: rest = copy.params else None
+  let name = unused(p)
+  let vars = without_slot(slot, f.variables)
+  let types = map(\(v) -> if v == id then TString else TParam(v), f.variables)
+  let site =
+    Site {
+      key = Instance { target = f.name, types = types, rows = [] },
+      worker = name,
+      types = map(TParam, vars),
+      formal = formal,
+      target = StringOrder,
+      captures = []
+    }
+  let body = redirects(site, copy.body)
+  let facts = inspect(body)
+  let recur = \(i : Instance) -> i.target == name
+  if (uses(facts, bound_name(formal.binder)) > 0 || not(any(recur, facts.calls))) then
+    None
+  else
+    let w = { copy | name = name, variables = vars, params = rest, body = body }
+    let copies = get()
+    let stepped =
+      if (pending_call(name, body)
+          || any(
+              \(i) -> not(recur(i) || direct(p.analysis, i.target)),
+              facts.calls,
+            )) then
+        name :: copies.stepped
+      else
+        copies.stepped
+    put(
+        { copies | budget = copies.budget - d.facts.cost, added = (w, d.span) :: copies.added, stepped = stepped },
+      )
+    Some(Ordering { name = name, key_slot = slot })
+
+fn discover_order(
+  p : Plan,
+  name : String,
+  budget : Int
+) : Option(Ordering) ! {Fresh, State(Copies)} =
+  let Some(d) = map_lookup(name, p.index) else None
+  let f = d.fn_body
+  let formal :: _ = f.params else None
+  let TThunk(TFunction([], [TParam(id), TParam(other)], TInt, [])) = formal.ty
+  else
+    None
+  if (id /= other
+      || not(is_nil(f.rows))
+      || d.facts.quantified
+      || d.facts.cost > body_limit
+      || d.facts.cost > budget
+      || not(any(\(i : Instance) -> i.target == name, d.facts.calls))) then
+    None
+  else
+    let slot = length(take_while(\(v) -> v /= id, f.variables))
+    if slot == length(f.variables) then
+      None
+    else
+      order_worker(p, d, slot, id)
+
+fn ordering(
+  p : Plan,
+  name : String
+) : Option(Ordering) ! {Fresh, State(Copies)} =
+  let copies = get()
+  match map_lookup(name, copies.orders) of
+    Some(answer) => answer
+    None =>
+      let answer = discover_order(p, name, copies.budget)
+      let after = get()
+      put({ after | orders = map_insert(name, answer, after.orders) })
+      answer
+
+fn branch_locals(pat : Branch, outer : List(Local)) =
+  match pat of
+    Otherwise => outer
+    Whole(x) => x :: outer
+    Split(xs) => append(xs, outer)
+    Unpack(_, _, slots) => append(filter_map(\(x) -> x, slots), outer)
+
+fn visit(
+  p : Plan,
+  d : Definition,
+  visible : List(Local),
+  c : Comp
+) : Comp ! {Fresh, State(Copies)} =
+  match c.node of
+    Bind(a, x, b) =>
+      let found =
+        match a.node of
+          Return(Thunk(lam)) if uses(d.facts, bound_name(x.binder)) == 1 =>
+            site(p, visible, (x, lam), b, d.span)
+          _ => None
+      match found of
+        Some(out) => out
+        None =>
+          { c
+          | node = Bind(visit(p, d, visible, a), x, visit(p, d, x :: visible, b))
+          }
+    IfThenElse(v, a, b) =>
+      { c
+      | node = IfThenElse(v, visit(p, d, visible, a), visit(p, d, visible, b))
+      }
+    Switch(v, arms) =>
+      { c
+      | node = Switch(
+            v,
+            map(
+                \(a) -> (fst(a), visit(p, d, branch_locals(fst(a), visible), snd(a))),
+                arms,
+              ),
+          )
+      }
+    Direct(name, ts, [], Thunk(lam) :: rest, row) =>
+      if string_order(lam) then
+        match ordering(p, name) of
+          Some(w) if nth(w.key_slot, ts) == Some(TString) =>
+            { c
+            | node = Direct(w.name, without_slot(w.key_slot, ts), [], rest, row)
+            }
+          _ => c
+      else
+        c
+    _ => c
+
+-- | Return the checked-program candidate and workers requiring step calls.
+pub fn callbacks(entries : List((CoreFn, Span))) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
+  let fs = map(fst, entries)
+  match function_index(fs) of
+    Err(_) => (entries, [])
+    Ok(index) =>
+      let ds = map(describe, entries)
+      let plan = Plan {
+        functions = index,
+        analysis = analyze(fs),
+        index = map_from_list(map(\(d) -> (d.fn_body.name, d), ds))
+      }
+      let start = Copies {
+        orders = map_empty,
+        added = [],
+        stepped = [],
+        budget = growth_limit
+      }
+      let (out, copies) = run_state(
+          start,
+          \() -> map(\(d) -> ({ d.fn_body | body = visit(plan, d, d.fn_body.params, d.fn_body.body) }, d.span), ds),
+        )
+      (append(out, reverse(copies.added)), copies.stepped)

@@ -1,5 +1,8 @@
-import Refusal (Refusal, reject, attempt)
+import Reports (Problem, located)
+import Refusal (Refusal, reject, attempt, refuse, capture_problem)
 import Control.Fresh (Fresh)
+import Control.Reader (Reader, ask, run_reader)
+import Data.Scope (Scope, scope_empty, scope_lookup, scope_push)
 import Data.Name (Binder, fresh_binder, render_binder)
 import Data.String (str_join)
 import Data.List (..)
@@ -17,9 +20,12 @@ pub type ModuleSource = ModuleSource { path: String, items: List(Item) }
 
 -- | Project and library dependencies of an entry file.
 pub type Sources = Sources {
+  origin: (String, String),
   entry: String,
   library: List(ModuleSource),
-  modules: List(ModuleSource)
+  modules: List(ModuleSource),
+  files: List((String, String, String)),
+  absent: List(String)
 }
 
 -- The drivers that intercept console output, by module.
@@ -41,6 +47,12 @@ pub fn intercepts_output(modules : List(ModuleSource)) : Bool =
       \(m : ModuleSource) -> any(\(p) -> fst(p) == m.path && any(\(i) -> output_driver(snd(p), i), m.items), output_drivers()),
       modules,
     )
+
+-- | The direct import key used by both checking and invalidation.
+pub fn import_key(i : Item) : List(String) =
+  match i of
+    IImport { path = parts, .. } => [str_join(".", parts)]
+    _ => []
 
 fn imports(items : List(Item)) : List(List(String)) =
   concat_map(import_path, items)
@@ -120,12 +132,22 @@ fn load(
     if not(file_exists(file)) then
       reject("missing module {key}")
     else
-      match parse_source_items(read_file(file)) of
+      let text = read_file(file)
+      match parse_source_items(text) of
         Err(msg) => reject("{file}: {msg}")
         Ok(items) =>
+          let choices =
+            if standard then
+              []
+            else
+              Cons(local, append(map(\(dir) -> "{dir}/{rel}.pr", roots.packages), [
+                  bundled,
+                ]))
+          let probes = earlier(choices, file)
+          let found = { done | files = Cons((key, file, text), done.files), absent = append(probes, done.absent) }
           let deps = foldl(
               \(acc, child) -> load(child, roots, Cons(key, stack), acc, builtin),
-              done,
+              found,
               imports(items),
             )
           let m = ModuleSource { path = key, items = items }
@@ -134,13 +156,25 @@ fn load(
           else
             { deps | modules = Cons(m, deps.modules) }
 
+-- Earlier search locations are inputs too, including a self-importing
+-- candidate ignored on a case-insensitive filesystem.
+fn earlier(paths : List(String), file : String) : List(String) =
+  match paths of
+    [] => []
+    x :: rest =>
+      if x == file then
+        []
+      else
+        Cons(x, earlier(rest, file))
+
 -- | Load the transitive imports of a parsed entry file.
 pub fn read_sources(
-  file : String,
+  origin : (String, String),
   search : Search,
   items : List(Item),
   implicit : List(Item)
 ) : Result(Sources, String) ! {FileSystem} =
+  let file = fst(origin)
   match path(file) of
     Err(_) => Err("invalid source path")
     Ok(p) =>
@@ -162,7 +196,15 @@ pub fn read_sources(
                   name
               Err(_) => name
           None => file
-      let empty = Sources { entry = key, modules = [], library = [] }
+      let empty =
+        Sources {
+          origin = origin,
+          entry = key,
+          modules = [],
+          library = [],
+          files = [],
+          absent = []
+        }
       attempt(\() -> load_roots(root, search, implicit, items, empty))
 
 fn load_roots(
@@ -312,7 +354,7 @@ fn add_tier(
       filter(\(p) -> is_none(map_lookup(fst(p), index)), tier),
     )
 
-type Scope = Scope { locals: List(Binder(Local)), globals: Names }
+type Environment = Environment { locals: Scope(Local), globals: Names }
 
 -- A scope stores branded identities. Only the adapter to the surface
 -- checker renders them. The resulting names are never parsed for identity.
@@ -327,24 +369,19 @@ fn bindings(names : List(String)) : List(Binder(Local)) ! {Fresh, Refusal} =
       else
         Cons(fresh_local(n), bindings(rest))
 
-fn extend(s : Scope, bs : List(Binder(Local))) : Scope =
-  { s | locals = append(bs, s.locals) }
+-- Earlier binders take precedence within a group, including the resumption.
+fn extend(s : Environment, bs : List(Binder(Local))) =
+  { s | locals = foldr(\(b, sc) -> scope_push(sc, b), s.locals, bs) }
 
-fn lookup(n : String, bs : List(Binder(Local))) : Option(Binder(Local)) =
-  match bs of
-    [] => None
-    b :: rest =>
-      if b.hint == n then
-        Some(b)
-      else
-        lookup(n, rest)
+fn reference(n : String, s : Environment) : String ! {Refusal} =
+  reference_at(n, s, None)
 
-fn reference(n : String, s : Scope) : String ! {Refusal} =
-  match lookup(n, s.locals) of
-    Some(b) => render_binder(b)
-    None => global_reference(n, s.globals)
+fn reference_at(n : String, s : Environment, at) : String ! {Refusal} =
+  match scope_lookup(s.locals, n) of
+    Ok(b) => render_binder(b)
+    Err(_) => global_reference(n, s.globals, at)
 
-fn global_reference(n : String, names : Names) : String ! {Refusal} =
+fn global_reference(n : String, names : Names, at) : String ! {Refusal} =
   match map_lookup(n, names.own) of
     Some(key) => key
     None =>
@@ -352,12 +389,15 @@ fn global_reference(n : String, names : Names) : String ! {Refusal} =
         Some(Some(key)) => key
         Some(None) => reject("ambiguous name {n}")
         None if set_member(n, names.available) => n
-        None => reject("unbound name {n}")
+        None =>
+          match at of
+            Some(span) => refuse(located("E2000", "unbound name {n}", "", span))
+            None => reject("unbound name {n}")
 
 fn params(
   ps : List(Param),
   body : Sp(Expr),
-  s : Scope
+  s : Environment
 ) : (List(Param), Sp(Expr)) ! {Fresh, Refusal} =
   let bs = bindings(map(\(p) -> p.name, ps))
   (map(rename_param, zip(ps, bs)), resolve_expr(body, extend(s, bs)))
@@ -385,7 +425,7 @@ fn pat_names(p : Sp(Pat)) : List(String) ! {Refusal} =
 fn same_names(names : List(String), ns : List(String)) : Bool =
   length(names) == length(ns) && all(\(n) -> elem(n, ns), names)
 
-fn resolve_pat(p : Sp(Pat), s : Scope) : Sp(Pat) ! {Refusal} =
+fn resolve_pat(p : Sp(Pat), s : Environment) : Sp(Pat) ! {Refusal} =
   let node =
     match p.node of
       PVar(n) => PVar(reference(n, s))
@@ -401,7 +441,7 @@ fn resolve_pat(p : Sp(Pat), s : Scope) : Sp(Pat) ! {Refusal} =
       other => other
   { p | node = node }
 
-fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Refusal} =
+fn resolve_arm(a : Arm, outer : Environment) : Arm ! {Fresh, Refusal} =
   let s = extend(outer, bindings(pat_names(a.pat)))
   let guard =
     match a.guard of
@@ -413,7 +453,10 @@ fn resolve_arm(a : Arm, outer : Scope) : Arm ! {Fresh, Refusal} =
     body = resolve_expr(a.body, s)
   }
 
-fn resolve_handler(a : HandlerArm, s : Scope) : HandlerArm ! {Fresh, Refusal} =
+fn resolve_handler(
+  a : HandlerArm,
+  s : Environment
+) : HandlerArm ! {Fresh, Refusal} =
   match a of
     HReturn(n, x) =>
       let b = fresh_local(n)
@@ -444,7 +487,7 @@ fn resolve_handler(a : HandlerArm, s : Scope) : HandlerArm ! {Fresh, Refusal} =
     HVal(op, x) => HVal(reference(op, s), resolve_expr(x, s))
     HFinally(x) => HFinally(resolve_expr(x, s))
 
-fn catch_arm(a : CatchArm, s : Scope) : CatchArm ! {Fresh, Refusal} =
+fn catch_arm(a : CatchArm, s : Environment) : CatchArm ! {Fresh, Refusal} =
   let bs = bindings(a.binders)
   CatchArm {
     ..a,
@@ -454,8 +497,8 @@ fn catch_arm(a : CatchArm, s : Scope) : CatchArm ! {Fresh, Refusal} =
 
 fn qualifiers(
   qs : List(Qual),
-  s : Scope
-) : (List(Qual), Scope) ! {Fresh, Refusal} =
+  s : Environment
+) : (List(Qual), Environment) ! {Fresh, Refusal} =
   match qs of
     [] => ([], s)
     QGuard(g) :: rest =>
@@ -468,10 +511,10 @@ fn qualifiers(
       let (tail, inner) = qualifiers(rest, extend(s, [b]))
       (Cons(QBind(render_binder(b), rhs), tail), inner)
 
-fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
+fn resolve_expr(e : Sp(Expr), s : Environment) : Sp(Expr) ! {Fresh, Refusal} =
   let node =
     match e.node of
-      EVar(n) => EVar(reference(n, s))
+      EVar(n) => EVar(reference_at(n, s, Some(e.span)))
       ELet(n, x, y) | EVarDecl(n, x, y) =>
         let rhs = resolve_expr(x, s)
         let b = fresh_local(n)
@@ -524,41 +567,136 @@ fn resolve_expr(e : Sp(Expr), s : Scope) : Sp(Expr) ! {Fresh, Refusal} =
 pub fn resolve_one(
   pair : (Decl, Bool),
   globals : Names
-) : Result((Decl, Bool), String) ! {Fresh} =
-  let s = Scope { locals = [], globals = globals }
-  attempt(\() -> resolve_decl(pair, s))
+) : Result((Decl, Bool), Problem) ! {Fresh} =
+  capture_problem(\() -> resolve_decl(pair, globals))
 
-fn resolve_decl(
-  pair : (Decl, Bool),
-  s : Scope
-) : (Decl, Bool) ! {Refusal, Fresh} =
+-- | A named function and its parameters share a declaration boundary.
+pub fn parameter_problem(d : Decl) =
+  if any(\(p) -> p.name == d.name, d.params) then
+    Some(
+        located(
+            "E6000",
+            "parameter {d.name} hides its own function",
+            "",
+            d.span,
+          ),
+      )
+  else
+    None
+
+fn resolve_decl(pair : (Decl, Bool), globals : Names) =
   let (d, k) = pair
+  match parameter_problem(d) of
+    Some(fault) => refuse(fault)
+    None => ()
   let bs = bindings(map(\(p) -> p.name, d.params))
-  let inner = extend(s, bs)
   let ps = map(rename_param, zip(d.params, bs))
-  let body = resolve_expr(d.body, inner)
-  let pre = map(\(e) -> resolve_expr(e, inner), d.reqs)
-  let post = map(\(c) -> resolve_post(c, inner), d.enss)
-  let measure =
-    match d.measure of
-      None => None
-      Some(e) => Some(resolve_expr(e, inner))
+  let env = extend(Environment { locals = scope_empty, globals = globals }, bs)
+  let inner = run_reader(env, \() -> resolve_body(d))
   (
       Decl {
-        ..d,
-        name = reference(d.name, s),
-        params = ps,
-        body = body,
-        reqs = pre,
-        enss = post,
-        measure = measure
+        ..inner,
+        name = global_reference(d.name, globals, None),
+        params = ps
       },
       k,
     )
 
-fn resolve_post(c : Ensure, s : Scope) =
+-- Read the declaration scope once per expression. The recursive walk uses
+-- persistent snapshots so nested binders do not install another handler.
+fn scoped(e : Sp(Expr)) : Sp(Expr) ! {Fresh, Refusal, Reader(Environment)} =
+  resolve_expr(e, ask())
+
+fn resolve_body(d : Decl) =
+  let body = scoped(d.body)
+  let pre = map(scoped, d.reqs)
+  let post = map(resolve_post, d.enss)
+  let measure =
+    match d.measure of
+      None => None
+      Some(e) => Some(scoped(e))
+  Decl { ..d, body = body, reqs = pre, enss = post, measure = measure }
+
+fn resolve_post(c : Ensure) : Ensure ! {Fresh, Refusal, Reader(Environment)} =
   let binder = fresh_local(c.binder)
   Ensure {
     binder = render_binder(binder),
-    expr = resolve_expr(c.expr, extend(s, [binder]))
+    expr = resolve_expr(c.expr, extend(ask(), [binder]))
   }
+
+-- The resolver has already checked the patterns. Inspect the source binders
+-- before their identities replace the spellings used in diagnostics.
+fn arm_names(a : HandlerArm) =
+  match a of
+    HReturn(n, _) => [n]
+    HOp(_, ns, k, _) => Cons(k, ns)
+    HOnce(_, ns, _) | HNever(_, ns, _) => ns
+    _ => []
+
+fn pattern_binders(p : Sp(Pat)) : List(String) =
+  match p.node of
+    PVar(n) => [n]
+    PCtor(_, ps) | PTuple(ps) => concat_map(pattern_binders, ps)
+    PRecord(_, fs, _) => concat_map(\(f) -> pattern_binders(f.pat), fs)
+    POr(first :: _) => pattern_binders(first)
+    _ => []
+
+fn introduced(e : Sp(Expr)) =
+  match e.node of
+    ELet(n, _, _) | EVarDecl(n, _, _) => [n]
+    ELam(ps, _) => map(\(p) -> p.name, ps)
+    EMatch(_, arms) => concat_map(\(a) -> pattern_binders(a.pat), arms)
+    EHandle(_, arms, _) => concat_map(arm_names, arms)
+    ENamedHandle(n, _, arms) => Cons(n, concat_map(arm_names, arms))
+    ETryCatch(_, arms) => concat_map(\(a) -> a.binders, arms)
+    EFor(n, _, qs, _) | EComp(_, n, _, qs) =>
+      Cons(
+          n,
+          concat_map(\(q) -> match q of { QBind(x, _) => [x], _ => [] }, qs),
+        )
+    _ => []
+
+fn warn_at(names : Names, owner : String, start : Int, acc, n : String) =
+  if n == "_" then
+    acc
+  else
+    let found =
+      match map_lookup(n, names.own) of
+        Some(key) => Some(key)
+        None =>
+          match map_lookup(n, names.opened) of
+            Some(found) => found
+            None if set_member(n, names.available) => Some(n)
+            _ => None
+    match found of
+      Some(key) =>
+        Cons(
+            "warning: {owner} at byte {start}: `{n}` shadows global `{key}`",
+            acc,
+          )
+      None => acc
+
+-- | Collect local bindings hiding a visible top-level definition.
+pub fn shadow_warnings(names : Names, owner : String, d : Decl) =
+  let params = foldl(
+      \(acc, p) -> warn_at(names, owner, d.span.lo, acc, p.name),
+      [],
+      d.params,
+    )
+  warning_walk(names, owner, params, [d.body])
+
+fn warning_walk(
+  names : Names,
+  owner : String,
+  acc : List(String),
+  todo : List(Sp(Expr))
+) : List(String) =
+  match todo of
+    [] => acc
+    e :: rest =>
+      let here = foldl(
+          \(a, n) -> warn_at(names, owner, e.span.lo, a, n),
+          acc,
+          introduced(e),
+        )
+      warning_walk(names, owner, here, append(expr_children(e), rest))

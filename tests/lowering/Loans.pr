@@ -51,9 +51,13 @@ fn main() =
     body = Direct("read", [NamedLocal("z")])
   }
   solve(unit_program(calls, [callback]), ["l", "r"])
-  let temporary = function("tmp", "unused", Direct("first", [Product(1, [])]))
+  let temporary =
+    function("tmp", "unused", Direct("first", [Product(1, None, [])]))
   -- A lost caller loan also invalidates the next callee on a tail edge.
   solve(unit_program(temporary :: calls, []), ["unused", "l", "r"])
+  let x = Owned(NamedLocal("x"))
+  let twice = function("twice", "x", BinaryOp("Add", x, x))
+  solve(unit_program([twice], []), ["x"])
   let write =
     function("write", "v", Primitive("RefSet", [NamedLocal("v"), Immediate(1)]))
   let unknown = forward("missing", "u", "external")

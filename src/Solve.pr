@@ -35,6 +35,7 @@
 -- Bool
 -- ```
 
+import Syntax.Source (Span)
 import Control.Solve (
   Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union
 )
@@ -111,8 +112,13 @@ pub type Scheme = Scheme {
 -- | Why checking refused.
 pub type TcError
   = Mismatch(String, String)
+  | DimensionMismatch(Int, Int)
+  | GoalAt(String, Int, String)
+  | FaultAt(String, Int, Int, String)
+  | MissingOperator(Int, Int, String, String)
   | MismatchAt(Int, Int, String, String)
   | RowMismatch(String, String)
+  | RowMismatchAt(Int, Int, String, String)
   | OccursV(Int, String)
   | OccursRow(Int, String)
   | DuplicateLabel(String)
@@ -124,7 +130,11 @@ pub effect TcFail
   never tc_abort(TcError) : a
 
 -- | Abandon the current check with a structured error.
-pub fn tc_fail(e : TcError) : a ! {TcFail} = tc_abort(e)
+pub fn tc_fail(e : TcError) : a @ bounded_stack ! {TcFail} = tc_abort(e)
+
+-- | Attach a diagnostic at the check that knows the offending expression.
+pub fn fail_at(code : String, span : Span, detail : String) : a ! {TcFail} =
+  tc_fail(FaultAt(code, span.lo, span.hi, detail))
 
 -- | The signed 64-bit integer type.
 pub let long_vty : VTy = VCon("I64", [])
@@ -191,10 +201,12 @@ pub fn merge_sol(kept : Sol, lost : Sol) : Sol =
     (k, _lost) => k
 
 -- | Allocate an unsolved type metavariable.
-pub fn fresh_ty_meta() : VTy ! {Solve(Sol)} = VMeta(sv_fresh(TyUnsolved))
+pub fn fresh_ty_meta() : VTy @ bounded_stack ! {Solve(Sol)} =
+  VMeta(sv_fresh(TyUnsolved))
 
 -- | Allocate an unsolved row metavariable, ready to stand as a row tail.
-pub fn fresh_row_meta() : Tail ! {Solve(Sol)} = TailMeta(sv_fresh(RowUnsolved))
+pub fn fresh_row_meta() : Tail @ bounded_stack ! {Solve(Sol)} =
+  TailMeta(sv_fresh(RowUnsolved))
 
 -- Zonking: chase every solved metavariable to its current knowledge. Zonking
 -- twice is the same as zonking once, because a zonked term contains only
@@ -482,7 +494,7 @@ fn insert_label(l : Label, ls : List(Label)) : List(Label) =
 fn sort_labels(ls : List(Label)) : List(Label) =
   foldl(\(acc, l) -> insert_label(l, acc), Nil, ls)
 
-fn has_dup(ls : List(Label)) : Option(String) =
+fn has_dup(ls : List(Label)) : Option(String) @ bounded_stack =
   match ls of
     [] => None
     [_l] => None
@@ -508,7 +520,7 @@ pub fn row_normalize(r : Row) : Row ! {TcFail} =
 
 -- unify_v has zonked both operands in the same solver state. Every
 -- remaining metavariable is a root, including those under nested binders.
-fn occurs_v(a : Int, ty : VTy) : Bool =
+fn occurs_v(a : Int, ty : VTy) : Bool @ noalloc =
   match ty of
     VMeta(b) => a == b
     VApp(h, args) => occurs_v(a, h) || occurs_each(a, args)
@@ -520,17 +532,17 @@ fn occurs_v(a : Int, ty : VTy) : Bool =
     VThunk(c) => occurs_c(a, c)
     _ => false
 
-fn occurs_each(a : Int, tys : List(VTy)) : Bool =
+fn occurs_each(a : Int, tys : List(VTy)) : Bool @ noalloc =
   match tys of
     [] => false
     t :: rest => occurs_v(a, t) || occurs_each(a, rest)
 
-fn occurs_c(a : Int, c : CTy) : Bool =
+fn occurs_c(a : Int, c : CTy) : Bool @ noalloc =
   match c of
     CRet(v, r) => occurs_v(a, v) || occurs_labels(a, r.labels)
     CFun(params, body) => occurs_each(a, params) || occurs_c(a, body)
 
-fn occurs_labels(a : Int, ls : List(Label)) : Bool =
+fn occurs_labels(a : Int, ls : List(Label)) : Bool @ noalloc =
   match ls of
     [] => false
     l :: rest => occurs_each(a, l.args) || occurs_labels(a, rest)
@@ -565,7 +577,7 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
       if x == y then
         ()
       else
-        mismatch(a, b)
+        tc_fail(DimensionMismatch(x, y))
     (VFloat, VFloat) => ()
     (VBool, VBool) => ()
     (VUnit, VUnit) => ()
@@ -900,7 +912,10 @@ pub fn generalize_with_nodes(
   restore_roots(values, TyUnsolved)
   (result, witnesses)
 
-fn restore_roots(ids : List(Int), unsolved : Sol) : Unit ! {Solve(Sol)} =
+fn restore_roots(
+  ids : List(Int),
+  unsolved : Sol
+) : Unit @ bounded_stack ! {Solve(Sol)} =
   match ids of
     [] => ()
     id :: rest =>

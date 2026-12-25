@@ -29,18 +29,16 @@ def run(*cmd, **kw):
 def build_tool(work):
     src = work / "src"
     stage(src)
-    shutil.copytree(RUST / "packages/compiler-explain/src", src, dirs_exist_ok=True)
-    for name in ("AllocationBody.pr", "WhyAlloc.pr"):
-        shutil.copyfile(HERE / name, src / name)
+    shutil.copyfile(HERE / "WhyAlloc.pr", src / "WhyAlloc.pr")
     exe = work / "observer"
     run(COMPILER, src / "WhyAlloc.pr", "-o", exe)
     return exe
 
 
-def measure(work, sites, opt, repeats, arguments):
+def measure(work, sites, opt, repeats, arguments, runtime=RUNTIME):
     plain = work / "plain"
     instrumented = work / "observed"
-    link = [RUNTIME / "libprism_rt.a", RUNTIME / "libprism_libm.a", "-lm", "-pthread"]
+    link = [runtime / "libprism_rt.a", runtime / "libprism_libm.a", "-lm", "-pthread"]
     flags = ["-Wno-override-module", "-O" + opt]
     run(CC, *flags, work / "plain.ll", *link, "-o", plain)
     run(CC, *flags, work / "observed.ll", HERE / "allocation_probe.c",
@@ -91,11 +89,17 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("-o", "--out", required=True, type=Path)
     parser.add_argument("--backend", choices=("rust", "prism"), default="rust")
+    parser.add_argument("--installed", type=Path, help="take lowered input from this installed Prism driver")
+    parser.add_argument("--store", type=Path, help="record a corresponding frozen definition from this store")
     parser.add_argument("--tool", type=Path, help="already built WhyAlloc client")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--arg", action="append", default=[])
     parser.add_argument("--opt", choices=("0", "2"), default="0")
     args = parser.parse_args()
+    if args.store and not args.installed:
+        parser.error("--store requires --installed")
+    if args.installed and args.backend != "prism":
+        parser.error("--installed requires --backend prism")
     if args.runs < 1:
         parser.error("--runs must be positive")
     if not (RUNTIME / "libprism_rt.a").exists():
@@ -104,21 +108,36 @@ def main():
         work = Path(tmp)
         tool = args.tool or build_tool(work)
         capture = work / "capture.json"
-        phase = "lowered-json" if args.backend == "rust" else "post-effect-json"
-        post = run(COMPILER, "dump", "post-effect-json", args.source, "-O", "0")
-        capture.write_bytes(post if args.backend == "prism" else
-                            run(COMPILER, "dump", phase, args.source, "-O", "0"))
-        command = [tool, args.backend, args.function, capture]
+        if args.installed:
+            installed = args.installed.absolute()
+            post = run(installed, "dump", "lowered", args.source, "-O", "0")
+            capture.write_bytes(post)
+            command = [tool, "installed", args.function, capture]
+            compiler = installed.parent / "compiler"
+        else:
+            compiler = COMPILER
+            post = run(COMPILER, "dump", "post-effect-json", args.source, "-O", "0")
+            capture.write_bytes(post if args.backend == "prism" else
+                                run(COMPILER, "dump", "lowered-json", args.source, "-O", "0"))
+            command = [tool, args.backend, args.function, capture]
         report = json.loads(run(*command, work / "plain.ll", work / "observed.ll"))
         result = measure(work, report["sites"], args.opt, args.runs, args.arg)
         result.update(format="prism-alloc-profile-v1", subject=report["subject"],
                       function=report["function"], backend=report["backend"], sites=report["sites"],
                       target=platform.platform(), clang=run(CC, "--version").decode().splitlines()[0],
-                      compiler=digest(COMPILER.read_bytes()), observer=digest(tool.read_bytes()),
+                      compiler=digest(compiler.read_bytes()), observer=digest(tool.read_bytes()),
                       runtime=digest(b"".join((RUNTIME / name).read_bytes()
                                               for name in ("libprism_rt.a", "libprism_libm.a"))),
                       workload=digest(json.dumps(args.arg).encode()), opt=args.opt,
                       input=digest(post), source=digest(args.source.read_bytes()), capture=digest(capture.read_bytes()))
+        if args.installed:
+            actual = json.loads(run(installed, "why-alloc", args.function, args.source, "-O", "0", "--json"))
+            if actual["subject"] != result["subject"]:
+                raise RuntimeError("installed and instrumented ownership subjects differ")
+            result["frontend"] = digest((installed.parent / "frontend").read_bytes())
+        if args.store:
+            entry = json.loads(run(installed, "store", args.store, args.function, "--json"))
+            result["definition"] = entry["address"]
         profile = work / "result.json"
         profile.write_text(json.dumps(result, indent=2) + "\n")
         ranked = run(*command, profile)

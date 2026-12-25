@@ -1,20 +1,23 @@
 -- | Translate resolved declarations using the signatures published by inference.
 -- Specialize unused ambient row tails to empty at this closed module boundary.
-import Control.Fresh (Fresh)
+import Control.Fresh (Fresh, fresh)
 import Core (..)
+import IntegerRange (fits_signed, fits_unsigned)
+import EffectTrace (trace_effect)
+import Policy (Raw)
+import Elaborate.Visitors (resolve_visitors)
 import Elaborate.Calls (direct_calls)
 import Data.Map (map_empty, map_insert, map_lookup, map_from_list)
 import Data.Set (set_member, set_from_list)
 import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
 import Data.Name (bound_name, name_id)
-import CoreWire (document)
+import CoreWire (document, checked_document)
 import Coverage (
-  ReportMode, CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitGeneral,
-  LowerOnly, GeneralOnly, EmitConfig
+  ReportMode, TraceEffect, CoreCoverage, EmitTrace, EmitOptimized, EmitNative,
+  AllocationSites, EmitSelected, EmitConfig
 )
 import Configure (config_steps, projection)
-import Native (native_module, lower_verified)
-import Json (encode)
+import Native (native_module, selected_core)
 import Optimize.Trace (trace_documents, optimized_document)
 import Data.List (..)
 import Data.Foldable (length, any, elem)
@@ -35,14 +38,15 @@ import Elaborate.Derive (
 )
 import Elaborate.Dictionary (
   DictMethod, Render, Display, Custom, Need, Rule, EvidenceScope, obligations,
-  builtin_method, named_method, method_type, evidence_param, invoke,
-  invoke_from, invoke_at, is_generic, method_variables, custom_method, Shape,
-  dictionaries, class_variable, receiver_of, method_call, comparison
+  builtin_method, class_method, method_index, named_method, method_type,
+  evidence_param, invoke, invoke_from, invoke_at, is_generic, method_variables,
+  custom_method, Shape, dictionaries, class_variable, receiver_of, method_call,
+  comparison
 )
 import Elaborate.Build (
-  comp, bind_result, operands, suspend, while_name, while_call, while_worker,
-  never_name, never_call, never_worker, widen_closure, generalized, pure_bool,
-  pure_int, pure_text, pure_unit
+  comp, bind_result, bind_operands, operands, suspend, while_name, while_call,
+  while_worker, never_name, never_call, never_worker, widen_closure,
+  generalized, pure_bool, pure_int, pure_text, pure_unit
 )
 import HIR (Term, CheckedBody, HirDecl, ModuleInput, build_hir, checked_body)
 import Elaborate.Types (
@@ -80,6 +84,9 @@ type Header = Header {
 }
 
 type Context = Context {
+  owner: Option(String),
+  origin: Option((String, Int, Int)),
+  methods: Map(String, DictMethod),
   scope: List(EnvEntry),
   visitors: List(Traversal),
   ops: List(Operation),
@@ -217,7 +224,10 @@ fn function_in(ctx : Context, key : String) : Header ! {Refusal} =
 fn index_headers(fs : List(Header), fallback : Map(String, Header)) =
   foldr(\(h, acc) -> map_insert(h.key, h, acc), fallback, fs)
 
-fn local_in(xs : List((String, Local)), key : String) : Option(Local) =
+fn local_in(
+  xs : List((String, Local)),
+  key : String
+) : Option(Local) @ bounded_stack =
   match xs of
     [] => None
     (n, x) :: rest =>
@@ -314,7 +324,12 @@ fn packed(
 -- stops the program with the runtime's fault.
 fn root_effect(name : String) = name == "IO" || name == "Fail" || name == "Exn"
 
-fn element_type(ty : CoreType) : CoreType =
+fn vector_type(ty : CoreType) =
+  match ty of
+    TData(n, [_, _]) => n == "Data.Vec.Vec"
+    _ => false
+
+fn element_type(ty : CoreType) : CoreType @ noalloc =
   match ty of
     TData(_, [t]) => t
     _ => ty
@@ -358,6 +373,11 @@ fn reference_value(
       match x.ty of
         TThunk(TFunction(_ :: _, _, _, _)) if same_type(x.ty, ty) =>
           comp(x.ty, Return(use_local(x)))
+        TThunk(TFunction([], _, _, _)) =>
+          let c = widen_closure(ty, comp(x.ty, Return(use_local(x))))
+          if not(same_type(c.result, ty)) then
+            reject("inconsistent local callback type")
+          c
         TThunk(TFunction(ids, args, result, row)) =>
           let template = TThunk(TFunction([], args, result, row))
           let types = instantiation(ids, template, ty)
@@ -602,15 +622,14 @@ fn hidden(ctx : Context, key : String) : Bool =
 
 -- A declaration or a local with the same spelling hides a class method.
 fn is_method(ctx : Context, key : String) : Bool =
-  match named_method(ctx.evidence.rules, key) of
+  match named_method(ctx.methods, key) of
     None => false
     Some(_) => not(hidden(ctx, key))
 
 fn method_named(ctx : Context, key : String) : Option(DictMethod) =
-  if is_method(ctx, key) then
-    named_method(ctx.evidence.rules, key)
-  else
-    None
+  match named_method(ctx.methods, key) of
+    Some(m) if not(hidden(ctx, key)) => Some(m)
+    _ => None
 
 -- A declaration or a local with the same spelling hides a primitive.
 fn builtin_op(
@@ -735,7 +754,7 @@ fn named_call(
     Some(_) => computed(ctx, head, inputs)
     None =>
       match variant_named(ctx.data, ty, key) of
-        Some(v) => packed(v, ty, inputs)
+        Some(v) => packed({ v | origin = ctx.origin }, ty, inputs)
         None =>
           let target = function_in(ctx, key)
           let inputs = zip_with(generalized, target.params, inputs)
@@ -778,7 +797,7 @@ fn selected_call(
 ) : Comp ! {Fresh, Refusal} =
   let (head, chosen) = named
   let EVar(key) = head.expr.node else reject("unsupported instance argument")
-  match (named_method(ctx.evidence.rules, key), chosen) of
+  match (named_method(ctx.methods, key), chosen) of
     (Some(method), [owner]) if is_method(ctx, key) =>
       let Some(t) = receiver_of(method, map(\(arg) -> arg.result, inputs), ty)
       else
@@ -786,11 +805,7 @@ fn selected_call(
       let xs = map(\(arg) -> local("arg", arg.result), inputs)
       let body =
         invoke_from(ctx.evidence, (Need(method, t), owner), map(use_local, xs))
-      foldr(
-          \(p, rest) -> bind_result(fst(p), snd(p), rest),
-          body,
-          zip(inputs, xs),
-        )
+      bind_operands(inputs, xs, body)
     _ =>
       let target = function_in(ctx, key)
       if not(length(target.groups) == length(chosen)) then
@@ -840,7 +855,7 @@ fn partial_call(
         let first = callee(ctx, head)
         let x = local("callee", first.result)
         bind_result(first, x, closure(apply_closure(x, map(use_local, all))))
-  foldr(\(p, k) -> bind_result(fst(p), snd(p), k), made, zip(inputs, held))
+  bind_operands(inputs, held, made)
 
 -- The functions the compiler answers itself rather than calls.
 type Intrinsic
@@ -910,6 +925,11 @@ fn intrinsic_call(
             ),
         )
 
+fn concrete_node(t : CoreType) =
+  match t of
+    TData(_, _) => true
+    _ => false
+
 fn applied(
   ctx : Context,
   head : Term,
@@ -922,7 +942,7 @@ fn applied(
       else
         reject("ambiguous operation")
       perform_call(op, inputs, ty, core_type(head.ty))
-    (EVar(key), [node, visitor]) if key == "traverse_children" =>
+    (EVar(key), [node, visitor]) if key == "traverse_children" && concrete_node(node.result) =>
       visit_call(ctx.visitors, node, visitor)
     (EMarker(marker), [first]) if marker == "interp" =>
       if first.result == TString then
@@ -936,7 +956,7 @@ fn applied(
       let Some(known) = intrinsic(ctx, key) else reject("unknown intrinsic")
       intrinsic_call(ctx, (key, known), head, first, ty)
     (EVar(key), _) if is_method(ctx, key) =>
-      let Some(method) = named_method(ctx.evidence.rules, key)
+      let Some(method) = named_method(ctx.methods, key)
       else
         reject("unknown method")
       let Some(t) = receiver_of(method, map(\(arg) -> arg.result, inputs), ty)
@@ -953,11 +973,7 @@ fn applied(
       else
         let xs = map(\(arg) -> local("arg", arg.result), inputs)
         let body = invoke(ctx.evidence, Need(method, t), map(use_local, xs))
-        foldr(
-            \(p, rest) -> bind_result(fst(p), snd(p), rest),
-            body,
-            zip(inputs, xs),
-          )
+        bind_operands(inputs, xs, body)
     (EVar(key), _) =>
       match (builtin_op(ctx, key, map(\(arg) -> arg.result, inputs), ty)) of
         Some(op) => operands(inputs, \(vs) -> comp(ty, BuiltinCall(op, vs)))
@@ -971,8 +987,6 @@ fn literal(
   ty : CoreType,
   n : Int
 ) : Comp ! {Fresh, Refusal} =
-  let max_long = 9223372036854775807
-  let max_word = 18446744073709551615
   if ty == TInt then
     if n > max_immediate || n < 0 - max_immediate then
       comp(TInt, BuiltinCall(runtime("BigLit", [TString], TInt), [
@@ -982,9 +996,9 @@ fn literal(
       pure_int(n)
   elif ty == TFloat then
     comp(TFloat, BuiltinCall(parse_float(), [TextVal(show(n))]))
-  elif ty == long_type && n <= max_long && n >= 0 - max_long - 1 then
+  elif ty == long_type && fits_signed(n) then
     comp(ty, Return(LongVal(n)))
-  elif ty == word_type && n >= 0 && n <= max_word then
+  elif ty == word_type && fits_unsigned(n) then
     comp(ty, Return(WordVal(n)))
   elif ty == long_type || ty == word_type then
     reject("unsupported literal {show(n)} at {show(ty)}")
@@ -1098,7 +1112,7 @@ fn lower_binary(
         fixed_binary(primitive(symbol), lane, vs)
       else
         comparison(ctx.evidence, primitive(symbol), lane, vs)
-    foldr(\(p, rest) -> bind_result(fst(p), snd(p), rest), body, zip(args, xs))
+    bind_operands(args, xs, body)
 
 -- A literal pattern matches the values equal to it in the lane of the
 -- value it is tested against.
@@ -1255,6 +1269,15 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
     (EField(_, label), [item]) =>
       project_field(ctx, lower(ctx, item), label, ty)
     (ECons(_, _), [a, b]) => lower_cons(ctx, ty, a, b)
+    (EList(_), items) if vector_type(ty) =>
+      let Some(v) = variant_named(ctx.data, ty, "MkVec")
+      else
+        reject("missing vector constructor")
+      let TData(_, args) = ty else reject("expected vector")
+      let [xs] = field_types(v, args) else reject("invalid vector layout")
+      let inputs =
+        map(\(item) -> widen_closure(element_type(xs), lower(ctx, item)), items)
+      packed(v, ty, [operands(inputs, \(vs) -> list_literal(ctx.data, xs, vs))])
     (EList(_), items) =>
       let inputs =
         map(\(item) -> widen_closure(element_type(ty), lower(ctx, item)), items)
@@ -1271,7 +1294,12 @@ fn lower(ctx : Context, e : Term) : Comp ! {Fresh, Refusal} =
           map(\(arg) -> lower(ctx, arg), args),
           ty,
         )
-    (ECall(_, _), head :: args) => call(ctx, head, args, ty)
+    (ECall(_, _), head :: args) =>
+      match ctx.owner of
+        None => call(ctx, head, args, ty)
+        Some(name) =>
+          let origin = Some((name, e.expr.span.lo, e.expr.span.hi))
+          call({ ctx | origin = origin }, head, args, ty)
     _ => lower_control(ctx, e, ty)
 
 -- Loops, branches, handlers and matches.
@@ -1332,6 +1360,8 @@ fn lower_control(
     _ => reject("unsupported Core expression at {at}")
 
 type BodyScope = BodyScope {
+  tracing: Bool,
+  methods: Map(String, DictMethod),
   visitors: List(Traversal),
   ops: List(Operation),
   data: List(DataDef),
@@ -1349,6 +1379,9 @@ fn function_body(
   let ds = map(evidence_param, h.needs)
   let ctx =
     Context {
+      owner = if scope.tracing then Some(h.name) else None,
+      origin = None,
+      methods = scope.methods,
       scope = h.scope,
       visitors = scope.visitors,
       ops = visible_ops(scope.ops, h.scope),
@@ -1508,13 +1541,18 @@ fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
               ),
           ),
       )
-    let rules = append(found, declared_rules(found, input))
+    let rules = with_visitors(
+        append(found, declared_rules(found, input)),
+        visitors_of(derives),
+      )
     let hir = build_hir(input, true)
     let (headers, errors) = available_headers(rules, hir.inputs, [], [])
     let (imports, _) = available_headers(rules, hir.library, [], [])
     let fs = reverse(headers)
     let scope =
       BodyScope {
+        tracing = false,
+        methods = method_index(rules),
         visitors = visitors_of(derives),
         ops = ops,
         data = data,
@@ -1547,6 +1585,32 @@ fn available_derives(
       match attempt(\() -> derive_specs([i], data)) of
         Ok(specs) => append(specs, tail)
         Err(_) => tail
+
+-- Give a derived visitor the same row-polymorphic evidence as a handwritten method.
+fn with_visitors(
+  rules : List(Rule),
+  plans : List(Traversal)
+) : List(Rule) ! {Fresh} =
+  let Some(method) = class_method(rules, "Traverse", "traverse_children")
+  else
+    rules
+  append(rules, map(\(p) -> visitor_rule(method, p), plans))
+
+fn visitor_rule(method : DictMethod, p : Traversal) : Rule ! {Fresh} =
+  let id = fresh()
+  let row = [OpenTail(id)]
+  let f = TThunk(TFunction([], [p.target], p.target, row))
+  let signature = TThunk(TFunction([], [p.target, f], p.target, []))
+  Rule {
+    method = method,
+    receiver = p.target,
+    name = p.name,
+    owner = p.name,
+    standby = false,
+    vars = p.params,
+    needs = [],
+    shape = Some(Shape { rows = [id], declared = signature, latent = row })
+  }
 
 -- A class without an instance in scope still names the evidence a
 -- constrained function takes. Its methods are read from the declaration.
@@ -1906,7 +1970,10 @@ fn emit_module(
     )
   let found =
     append(manual, append(map(\(s) -> s.rule, specs), map(fst, pending)))
-  let rules = append(found, declared_rules(found, input))
+  let rules = with_visitors(
+      append(found, declared_rules(found, input)),
+      visitors_of(derives),
+    )
   let hir = build_hir(input, false)
   let fs =
     append(implementations, map(\(d) -> header(rules, known(d)), hir.inputs))
@@ -1919,6 +1986,8 @@ fn emit_module(
   let derived = map(\(s) -> derive_body(s, rules), specs)
   let scope =
     BodyScope {
+      tracing = match mode of { AllocationSites(_, _) => true, _ => false },
+      methods = method_index(rules),
       visitors = visitors,
       ops = ops,
       data = data,
@@ -1956,25 +2025,27 @@ fn emit_module(
     match endless of
       [] => looped
       s :: _ => Cons((never_worker(), s), looped)
-  output_module(input, mode, data, program)
+  let obligations = map(\(h : Header) -> (h.name, h.needs), append(fs, imports))
+  output_module(
+      input,
+      mode,
+      data,
+      resolve_visitors(program, obligations, visitors),
+    )
 
 fn output_module(input : ModuleInput, mode, data, program) =
   let ops = input.ops
   match mode of
+    TraceEffect(name, label) =>
+      trace_effect(selected_core(Raw, program), name, label)
     EmitTrace => trace_documents(ops, data, program)
     EmitOptimized => optimized_document(ops, data, program)
-    LowerOnly | GeneralOnly =>
-      encode(
-          lower_verified(
-              mode == LowerOnly,
-              cell_names(input),
-              ops,
-              data,
-              program,
-            ),
-        )
-    EmitNative => native_module(true, cell_names(input), ops, data, program)
-    EmitGeneral => native_module(false, cell_names(input), ops, data, program)
+    EmitSelected(level) =>
+      checked_document(ops, data, selected_core(level, program))
+    AllocationSites(level, fast) =>
+      native_module((level, fast, true), cell_names(input), ops, data, program)
+    EmitNative(level, fast, save) =>
+      native_module((level, fast, save), cell_names(input), ops, data, program)
     EmitConfig =>
       match projection(map(fst, program), config_steps()) of
         Ok(json) => json

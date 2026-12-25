@@ -261,7 +261,7 @@ fn decide(
           _ => literal_case(m, columns, rows)
 
 -- A guard spelled `true` cannot fail, so its arm falls through to nothing.
-fn always(guard : Sp(Expr)) : Bool =
+fn always(guard : Sp(Expr)) : Bool @ noalloc =
   match guard.node of
     EBool(true) => true
     _ => false

@@ -3,7 +3,8 @@ import Tool.Host (utility, fresh, setting)
 import Backend.Pipeline (emit_native_ir, link_ir)
 import Backend.Capture (unpack_report)
 import Tool.Package (on_disk, sources_near)
-import Worker (artifact_within)
+import Worker (artifact_at)
+import Policy (Policy)
 import Proc (command, collect, run_proc, text, Exited)
 import Data.List (filter, append)
 import Data.Set (set_from_list, set_to_list)
@@ -15,6 +16,7 @@ let comma = 44
 -- One run: where the suite binary goes, the deadline of a case, the toolchain
 -- and the package directories every test file may import from.
 type Run = Run {
+  opts: Policy,
   binary: String,
   limit: Int,
   home: String,
@@ -78,7 +80,13 @@ fn run_file(run : Run, file : String) =
   elif not(contains("test", read_file(file))) then
     Ok((0, 0))
   else
-    let data = artifact_within(run.worker, "test-suite", file, run.lib, run.roots)?
+    let data = artifact_at(
+        run.worker,
+        if run.opts.general then "test-suite-general" else "test-suite",
+        file,
+        (run.lib, run.roots),
+        run.opts.level,
+      )?
     if data == "" then
       Ok((0, 0))
     else
@@ -90,7 +98,7 @@ fn run_suite(run : Run, file, data) =
   let (header, doc) = unpack_report(data)?
   let names = split(comma, header)
   let ir = emit_native_ir("reuse", doc)?
-  link_ir(runtime, run.binary, cc, "-O0", Some(ir))?
+  link_ir(runtime, run.binary, cc, "-O{run.opts.backend}", Some(ir))?
   Ok((length(names), run_cases(run.binary, file, names, run.limit, 0)))
 
 fn run_files(run : Run, paths : List(String), count : Int, failed : Int) =
@@ -112,7 +120,7 @@ fn run_files(run : Run, paths : List(String), count : Int, failed : Int) =
 
 -- | Discover test declarations and run each with its own deadline. A test
 -- file imports from the package `path` belongs to and from its dependencies.
-pub fn run_tests(path, limit) =
+pub fn run_tests(path, limit, opts) =
   if limit <= 0 then
     Err("expected a positive timeout in milliseconds")
   else
@@ -125,6 +133,7 @@ pub fn run_tests(path, limit) =
     let binary = "{work}/suite"
     let run =
       Run {
+        opts = opts,
         binary = binary,
         limit = limit,
         home = home,

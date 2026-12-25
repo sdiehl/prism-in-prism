@@ -90,7 +90,7 @@ fn codec_of(fs : List(CoreFn)) : Option(String) =
     [] => None
     first :: rest => Some(longest(first.name, rest))
 
-fn longest(best : String, fs : List(CoreFn)) : String =
+fn longest(best : String, fs : List(CoreFn)) : String @ bounded_stack =
   match fs of
     [] => best
     f :: rest =>

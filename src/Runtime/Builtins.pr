@@ -95,6 +95,7 @@ fn builtins2() : List((String, Builtin)) =
       call("Exit", "prism_exit", [Untag], false, false),
       call("FileExists", "prism_prim_file_exists", [PassWord], true, false),
       call("Fmod", "prism_fmod", [Unbox, Unbox], false, false),
+      call("FsCall", "prism_prim_fs_call", [PassWord], false, false),
       call("Getenv", "prism_prim_getenv", [PassWord], false, false),
       call("Hypot", "prism_hypot", [Unbox, Unbox], false, false),
       call("I64Add", "prism_i64_add", [PassWord, PassWord], false, false),

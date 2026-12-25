@@ -1,7 +1,10 @@
 //! Read the independent frontend's schemes on stdin. The Rust checker never
 //! supplies types, syntax, or resolution inputs to the frontend.
-use prism::driver::BuildMode;
-use prism::error::{Error, SourceMap};
+mod store;
+
+use prism::core::{hash_program, typed::interchange};
+use prism::driver::{core_of, BuildMode};
+use prism::error::SourceMap;
 use prism::names::{bare_name, module_of, parse_scoped_escape, var_effect, ScopedEscape};
 use prism::scheme_canon::{decode_scheme, display_scheme, schemes_agree};
 use prism::sym::Sym;
@@ -11,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -53,30 +56,75 @@ fn scoped(ty: &Type) -> Result<Type, String> {
     }
 }
 
+// The two wire formats differ. Compare alpha-normalized, dependency-closed
+// main bodies after verifying and erasing the independent typed module.
+fn compare_core(source: &str) -> Result<ExitCode, String> {
+    let mut bytes = Vec::new();
+    io::stdin()
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let candidate = interchange::decode_module(&bytes)?.program.core.erase();
+    let reference = core_of(source).map_err(|e| format!("{e:?}"))?;
+    for core in [reference, candidate] {
+        let hashes = hash_program(&core, &BTreeMap::new());
+        let (_, digest) = hashes
+            .iter()
+            .find(|(name, _)| name.as_str() == "main")
+            .ok_or("missing main")?;
+        println!("{digest}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> Result<ExitCode, String> {
     let file = env::args().nth(1).ok_or("expected source file")?;
+    if env::args().nth(2).as_deref() == Some("--store-example") {
+        let (hash, bytes) = store::example();
+        fs::write(file, bytes).map_err(|e| e.to_string())?;
+        println!("{hash}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if env::args().nth(2).as_deref() == Some("--decode-store") {
+        let bytes = fs::read(&file).map_err(|e| e.to_string())?;
+        let decoded = prism::store::codec::decode_def(&bytes).map_err(|e| format!("{e:?}"))?;
+        if decoded.rehash().as_ref() != Some(&decoded.contract) {
+            return Err("decoded object has a different semantic identity".into());
+        }
+        println!("{}", decoded.target);
+        return Ok(ExitCode::SUCCESS);
+    }
     let path = Path::new(&file);
     let entry = path.file_stem().unwrap().to_str().unwrap();
     let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if env::args().nth(2).as_deref() == Some("--compare-core") {
+        return compare_core(&source);
+    }
     let roots = default_roots(path.parent().unwrap());
     let full = with_prelude(&source);
     let config = Config::default().with_mode(BuildMode::Test);
-    let result = check_on_in(&full, &roots, &config);
+
     if env::args().nth(2).as_deref() == Some("--diagnostic") {
-        let Err(Error::Type(error)) = result else {
-            return Err("expected type error".into());
+        let Err(error) = prism::driver::check_validated_on_in(&full, &roots, &config) else {
+            println!("accepted");
+            return Ok(ExitCode::SUCCESS);
         };
         let offset = SourceMap::new(&full).prelude_len();
-        let span = error.span().ok_or("missing span")?;
+        let Some(span) = error
+            .primary_span()
+            .filter(|s| s.start >= offset && s.end <= full.len())
+        else {
+            println!("{} outside entry", error.code().as_str());
+            return Ok(ExitCode::SUCCESS);
+        };
         println!(
             "{} at bytes {}..{}",
-            error.code().ok_or("missing code")?,
+            error.code().as_str(),
             span.start - offset,
             span.end - offset
         );
         return Ok(ExitCode::SUCCESS);
     }
-    let checked = result.map_err(|e| format!("{e:?}"))?;
+    let checked = check_on_in(&full, &roots, &config).map_err(|e| format!("{e:?}"))?;
     if env::args().nth(2).as_deref() == Some("--check") {
         println!("{} declarations", checked.defs.decls.len());
         return Ok(ExitCode::SUCCESS);

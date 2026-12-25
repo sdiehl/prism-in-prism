@@ -24,15 +24,15 @@ fn recycles(b) =
 
 fn check_reuse() =
   let c = Immediate(true_word)
-  let small = Product(0, [c])
-  let big = Product(1, [c, c, c])
+  let small = Product(0, None, [c])
+  let big = Product(1, None, [c, c, c])
   let yes = Yield(small)
-  let no = Direct("finish", [Product(1, [c, c])])
+  let no = Direct("finish", [Product(1, None, [c, c])])
   let select = Inspect(c, [(DefaultArm, yes), (DefaultArm, no)])
   let consume = Rebuild("t", small)
   let grow = Rebuild("t", big)
   let shell = \(body) -> matched(Recycle("t", NamedLocal("x"), body))
-  let queued = Bind(BuiltinCall("TaqSnoc", [c, c]), "q", Yield(Product(0, [
+  let queued = Bind(BuiltinCall("TaqSnoc", [c, c]), "q", Yield(Product(0, None, [
       NamedLocal("q"),
     ])))
   recycles(yes)
@@ -47,6 +47,19 @@ fn check_reuse() =
     && not(accepts([], shell(Choose(c, consume, Yield(c)))))
     && not(accepts([], shell(Bind(consume, "v", consume))))
 
+fn check_arithmetic() =
+  let x = NamedLocal("x")
+  let read = Borrowed("x")
+  let both = BinaryOp("Add", read, read)
+  let last = BinaryOp("Add", read, Owned(x))
+  let stale = Bind(Primitive("Drop", [x]), "_", both)
+  accepts(["x"], both)
+    && accepts([], last)
+    && not(accepts([], both))
+    && not(accepts(["x"], last))
+    && not(accepts([], stale))
+    && not(accepts([], BinaryOp("Add", Owned(x), Owned(x))))
+
 fn main() =
   let x = NamedLocal("x")
   let unit = Yield(Immediate(0))
@@ -57,6 +70,7 @@ fn main() =
   let shell = Recycle("shell", x, unit)
   let copy = Bind(Primitive("Dup", [x]), "_", give)
   if (check_reuse()
+      && check_arithmetic()
       && accepts([], give)
       && accepts(["x"], copy)
       && not(accepts(["x"], give))

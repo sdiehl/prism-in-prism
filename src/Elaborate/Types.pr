@@ -363,6 +363,13 @@ pub fn respelled(
       declared,
     )
 
+fn demanded(available : List((Int, List(CoreEffect))), id : Int) =
+  foldl(
+      \(row, p) -> if fst(p) == id then append(row, residual(snd(p), row)) else row,
+      [],
+      available,
+    )
+
 -- | Infer type arguments from the operands and result of a call.
 pub fn call_arguments(
   ids : List(Int),
@@ -381,10 +388,7 @@ pub fn call_arguments(
   let available = row_bindings((replace_types(sub, declared), actual))
   -- Operands that share a row variable may perform different effects.
   -- The variable stands for all of them, and each operand is widened to it.
-  let effects = map(
-      \(id) -> foldl(\(row, p) -> if fst(p) == id then append(row, residual(snd(p), row)) else row, [], available),
-      rows,
-    )
+  let effects = map(\(id) -> demanded(available, id), rows)
   if (not(fits(specialize_type(sub, zip(rows, effects), declared), actual))) then
     reject("inconsistent function instantiation")
   (types, effects)
@@ -407,9 +411,8 @@ pub fn least_rows(
       row_bindings,
       zip(map(\(t) -> replace_types(sub, t), params), held),
     )
-  let demanded = \(id) -> foldl(\(row, p) -> if fst(p) == id then append(row, residual(snd(p), row)) else row, [], available)
   let least = zip_with(
-      \(id, row) -> if elem(id, seen) then demanded(id) else row,
+      \(id, row) -> if elem(id, seen) then demanded(available, id) else row,
       tails,
       wide,
     )
@@ -442,6 +445,7 @@ fn variant(info : CtorInfo, tag : Int) : Variant ! {Refusal} =
       VCon(_, _) => []
       _ => reject("unsupported constructor {info.name}")
   Variant {
+    origin = None,
     symbol = info.symbol,
     name = info.name,
     labels = info.fields,

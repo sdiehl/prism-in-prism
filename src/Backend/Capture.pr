@@ -4,7 +4,7 @@ import Data.Bytes (string_to_bytes, write_bytes)
 
 let newline = 10
 
-fn boundary(s : String, i : Int) : Int =
+fn boundary(s : String, i : Int) : Int @ bounded_stack =
   if i == byte_len(s) || byte_at(s, i) == newline then
     i
   else

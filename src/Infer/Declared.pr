@@ -3,6 +3,7 @@
 -- names and the entry file's functions live in a single namespace across
 -- every loaded module. The program is indexed once by namespace and name,
 -- and a second declaration is reported together with the place of the first.
+import Reports (Problem, problem)
 import Data.Index (Duplicate, index_by)
 import Data.List (..)
 import Syntax.Ast (..)
@@ -18,6 +19,7 @@ type Space
 
 type Declared = Declared {
   space: Space,
+  method: Bool,
   name: String,
   label: String,
   home: String
@@ -34,13 +36,13 @@ fn homed(u : Loaded, name : String) : String =
     "{u.home}.{name}"
 
 fn names_of(u : Loaded, item : Item) : List(Declared) =
-  let named = \(space, name, label) -> Declared { space = space, name = name, label = label, home = u.home }
+  let named = \(space, name, label) -> Declared { method = false, space = space, name = name, label = label, home = u.home }
   match item of
     IClass { name = n, methods = ms, .. } =>
       Cons(
           named(Classes, homed(u, n), "class {n}"),
           map(
-              \(m : Method) -> named(Values, m.name, "method {m.name} of class {n}"),
+              \(m : Method) -> { named(Values, m.name, "method {m.name} of class {n}") | method = true },
               ms,
             ),
         )
@@ -77,32 +79,42 @@ fn supplied(native : List((String, String))) : List(Declared) =
   let home = "the compiler"
   append(
       map(
-          \(e) -> Declared { space = Effects, name = e, label = "effect {e}", home = home },
+          \(e) -> Declared { method = false, space = Effects, name = e, label = "effect {e}", home = home },
           unique_strings(map(fst, native)),
         ),
       map(
-          \(op) -> Declared { space = Operations, name = snd(op), label = "operation {snd(op)} of effect {fst(op)}", home = home },
+          \(op) -> Declared { method = false, space = Operations, name = snd(op), label = "operation {snd(op)} of effect {fst(op)}", home = home },
           native,
         ),
     )
 
-fn first_clash(names : List(Declared)) : List(String) =
+fn first_clash(names : List(Declared)) : List(Problem) =
   match index_by(\(d : Declared) -> (d.space, d.name), names) of
     Ok(_) => []
     Err(Duplicate(_, first, next)) =>
-      ["{next.label} in {next.home} clashes with {first.label} in {first.home}"]
+      let code =
+        if next.method || first.method then
+          "E3020"
+        else
+          "check"
+      [
+          problem(
+              code,
+              "{next.label} in {next.home} clashes with {first.label} in {first.home}",
+            ),
+        ]
 
 -- | The first clash among the classes, effects, operations, class methods
 -- and instance names of the prelude, the loaded modules and the entry file,
 -- whose functions share the namespace of methods and instances.
-pub fn shared_faults(p : Program) : List(String) =
+pub fn shared_faults(p : Program) : List(Problem) =
   let core = Loaded { home = "the prelude", root = true, items = p.prelude }
   let loaded = map(
       \(m : ModuleSource) -> Loaded { home = m.path, root = m.path == p.entry, items = m.items },
       p.modules,
     )
   let own = map(
-      \(n) -> Declared { space = Values, name = n, label = "function {n}", home = p.entry },
+      \(n) -> Declared { method = false, space = Values, name = n, label = "function {n}", home = p.entry },
       p.functions,
     )
   first_clash(flatten([

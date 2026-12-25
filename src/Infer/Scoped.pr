@@ -10,7 +10,8 @@ import Data.Map (
 import Data.Foldable (length, any)
 import Data.List (map, concat_map, append, drop, zip, foldl, is_nil, nth, range)
 import Syntax.Ast (..)
-import Syntax.Walk (expr_children)
+import Syntax.Walk (expr_children, expr_universe)
+import Reports (Problem, problem, located)
 
 let noescape_fact : String = "noescape"
 
@@ -279,7 +280,7 @@ fn flow_clause(
       let _cleanup = flow(world, frame, body)
       ReachNone
 
-fn resumable(arm : HandlerArm) : Bool =
+fn resumable(arm : HandlerArm) : Bool @ noalloc =
   match arm of
     HReturn(_, _) => false
     HFinally(_) => false
@@ -441,7 +442,7 @@ fn flow(world : World, frame : Frame, e : Sp(Expr)) : Reach ! {Writer(Note)} =
       else
         ReachNone
 
-fn note_kept(note : Note) : Bool =
+fn note_kept(note : Note) : Bool @ noalloc =
   match note of
     Kept => true
     Asked(_, _, _) => false
@@ -540,6 +541,22 @@ fn root_bind(frame : Frame, pair : (String, Callee)) : Frame =
       { inner | helpers = map_insert(fst(pair), (name, offset), inner.helpers) }
     CalleeLocal(_) => inner
 
+fn saved_clause(arm : HandlerArm) =
+  match arm of
+    HOp(_, _, k, b) if any(\(e) -> captures(k, e), expr_universe(b)) => [b.span]
+    _ => []
+
+fn escape_site(body : Sp(Expr)) =
+  match body.node of
+    EHandle(_, arms, _) => nth(0, concat_map(saved_clause, arms))
+    _ => None
+
+-- | A closure has a free reference to the local capability.
+pub fn captures(name, e : Sp(Expr)) =
+  match e.node of
+    ELam(_, _) => free_in(name, e)
+    _ => false
+
 -- Check the callback body for the parameter that receives the scoped value.
 fn audit_token(
   world : World,
@@ -547,9 +564,9 @@ fn audit_token(
   params : List(Param),
   body : Sp(Expr),
   position : Int
-) : Unit ! {Writer(String)} =
+) : Unit ! {Writer(Problem)} =
   match nth(position, params) of
-    None => tell(unchecked_callback)
+    None => tell(problem("check", unchecked_callback))
     Some(p) =>
       let inner = bind_params(locals, params)
       let root = frame_bind(
@@ -558,7 +575,10 @@ fn audit_token(
           ReachAlias,
         )
       if token_escapes(world, root, body) then
-        tell("scoped `{p.name}` can outlive the callback that receives it")
+        let msg = "scoped `{p.name}` can outlive the callback that receives it"
+        match escape_site(body) of
+          Some(at) => tell(located("E6061", msg, "", at))
+          None => tell(problem("check", msg))
 
 fn audit_callback(
   world : World,
@@ -566,26 +586,26 @@ fn audit_callback(
   arg : Sp(Expr),
   actual : Callee,
   domain : Int
-) : Unit ! {Writer(String)} =
+) : Unit ! {Writer(Problem)} =
   match (arg.node, actual) of
     (ELam(params, body), _) => audit_token(world, locals, params, body, domain)
     (_, CalleeKnown(name, offset)) =>
       match map_lookup(name, world.fns) of
         Some(decl) =>
           audit_token(world, map_empty, decl.params, decl.body, offset + domain)
-        None => tell(unchecked_callback)
+        None => tell(problem("check", unchecked_callback))
     (_, CalleeLocal(domains)) =>
       if any(\(d) -> d == domain, domains) then
         ()
       else
-        tell(unchecked_callback)
+        tell(problem("check", unchecked_callback))
 
 fn audit_arg(
   world : World,
   locals : Map(String, Callee),
   callee : Callee,
   pair : (Int, Sp(Expr))
-) : Unit ! {Writer(String)} =
+) : Unit ! {Writer(Problem)} =
   let (i, arg) = pair
   let actual = audit(world, locals, arg)
   match callee of
@@ -605,7 +625,7 @@ fn audit_apply(
   locals : Map(String, Callee),
   head : Sp(Expr),
   args : List(Sp(Expr))
-) : Callee ! {Writer(String)} =
+) : Callee ! {Writer(Problem)} =
   let callee = audit_value(world, locals, head)
   let _args = map(
       \(pair) -> audit_arg(world, locals, callee, pair),
@@ -623,7 +643,7 @@ fn audit_arm(
   world : World,
   locals : Map(String, Callee),
   arm : Arm
-) : Unit ! {Writer(String)} =
+) : Unit ! {Writer(Problem)} =
   let inner = bind_plain(locals, pattern_binders(arm.pat))
   let _guard =
     match arm.guard of
@@ -636,7 +656,7 @@ fn audit_clause(
   world : World,
   locals : Map(String, Callee),
   arm : HandlerArm
-) : Callee ! {Writer(String)} =
+) : Callee ! {Writer(Problem)} =
   match arm of
     HReturn(x, body) => audit(world, bind_plain(locals, [x]), body)
     HOp(_, params, k, body) =>
@@ -651,7 +671,7 @@ fn audit_value(
   world : World,
   locals : Map(String, Callee),
   e : Sp(Expr)
-) : Callee ! {Writer(String)} =
+) : Callee ! {Writer(Problem)} =
   match e.node of
     EVar(name) => callee_of(world, locals, name)
     EAnn(inner, _) => audit_value(world, locals, inner)
@@ -682,12 +702,12 @@ fn audit(
   world : World,
   locals : Map(String, Callee),
   e : Sp(Expr)
-) : Callee ! {Writer(String)} =
+) : Callee ! {Writer(Problem)} =
   let found = audit_value(world, locals, e)
   match found of
     CalleeKnown(name, supplied) =>
       if any(scoped_param, drop(supplied, params_of(world, name))) then
-        tell("`{name}`: {lost_contract}")
+        tell(problem("check", "`{name}`: {lost_contract}"))
         found
       else
         found
@@ -703,13 +723,13 @@ fn item_ctors(i : Item) : List(String) =
     IData { ctors = ctors, .. } => map(\(c : Ctor) -> c.name, ctors)
     _ => []
 
-fn audit_decl(world : World, decl : Decl) : Callee ! {Writer(String)} =
+fn audit_decl(world : World, decl : Decl) : Callee ! {Writer(Problem)} =
   audit(world, bind_params(map_empty, decl.params), decl.body)
 
 -- | Every scoped callback of a file that lets its value outlive the call.
 -- | Helpers and constructors of `library` are followed like the file's own,
 -- | and a name the file declares again is the file's.
-pub fn scoped_faults(items : List(Item), library : List(Item)) : List(String) =
+pub fn scoped_faults(items : List(Item), library : List(Item)) : List(Problem) =
   let decls = concat_map(item_decl, items)
   let visible = append(concat_map(item_decl, library), decls)
   if any(\(d : Decl) -> any(scoped_param, d.params), visible) then

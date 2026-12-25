@@ -10,31 +10,43 @@ import Data.Foldable (length, any, elem)
 import Data.List (..)
 import Data.Name (bound_name, name_id)
 import Data.String (starts_with)
+import Syntax.Walk (expr_universe)
 import Syntax.Ast (..)
 import Solve (..)
 import Json (Json, JInt, JNull, JArr, JObj, JStr, encode)
 import Infer.Environment (
-  CtorInfo, Global, EnvEntry, BValue, BGiven, BClosed, env_put, mono,
-  scope_items, Inputs, InferScope, string_member, int_member, Goal,
-  indexed_globals, type_scope
+  CtorInfo, Constructors, index_ctors, Global, EnvEntry, BValue, BGiven,
+  BClosed, env_put, mono, scope_items, Inputs, InferScope, string_member,
+  int_member, Goal, indexed_globals, type_scope
 )
 import Infer.Annotation (
-  AnnotationNames, rowname_get, nominal_name, annot_ty_of, declared_row_of,
-  annotation_names, used_binders, written_row_residuals
+  AnnotationNames, param_rowvars, rowname_get, nominal_name, annot_ty_of,
+  declared_row_of, annotation_names, used_binders, written_row_residuals
 )
 import Infer.Mobility (mobility_check)
 import Infer.Eligibility (
   param_ty_list, variable_names, without_params, can_check
 )
 import Infer.Instance (
-  Evidence, NodeType, CellOps, Aliased, LetScheme, evidence_use, evidence_rule,
-  default_int, Inferred, goal_of, constraint_key, publish, insert_use, prove
+  Evidence, Performed, NodeType, CellOps, Aliased, LetScheme, evidence_use,
+  evidence_rule, default_int, Inferred, goal_of, constraint_key, publish,
+  insert_use, prove
 )
 import Infer.Expression (remove_layer, in_context, infer_annot_params)
 
 -- Named universals must survive solving as distinct, unconstrained tails.
 -- Inference holes may share or close, and never consume a rigid identity.
+fn rigid_site(decl : Decl, name) =
+  let params = filter(\(p) -> elem(name, param_rowvars(p)), decl.params)
+  let names = map(\(p) -> p.name, params)
+  let sites = concat_map(
+      \(e) -> match e.node of { ECall(Sp { node = EVar(n), .. }, _) if elem(n, names) => [e.span], EVar(n) if elem(n, names) => [e.span], _ => [] },
+      expr_universe(decl.body),
+    )
+  unwrap_or(decl.span, head(sites))
+
 fn check_rigid_rows(
+  decl : Decl,
   rows : List((String, Tail)),
   seen : List(Int)
 ) : Unit ! {Solve(Sol), TcFail} =
@@ -42,16 +54,25 @@ fn check_rigid_rows(
     [] => ()
     (name, seed) :: rest =>
       if starts_with("_", name) then
-        check_rigid_rows(rest, seen)
+        check_rigid_rows(decl, rest, seen)
       else
         let solved = zonk_row(row_open([], seed))
         match (solved.labels, solved.tail) of
           ([], TailMeta(id)) =>
             if int_member(id, seen) then
-              tc_fail(RowMismatch(name, "aliased signature row"))
+              fail_at(
+                  "E1998",
+                  rigid_site(decl, name),
+                  "aliased signature row {name}",
+                )
             else
-              check_rigid_rows(rest, Cons(id, seen))
-          _ => tc_fail(RowMismatch(name, show_row(solved)))
+              check_rigid_rows(decl, rest, Cons(id, seen))
+          _ =>
+            fail_at(
+                "E1998",
+                rigid_site(decl, name),
+                "constrained signature row {name}",
+              )
 
 -- | Infer a declaration in its surrounding environment.
 pub fn infer_decl(
@@ -145,13 +166,13 @@ pub fn check_seed(
   env : List(EnvEntry),
   ctors : List(CtorInfo)
 ) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
-  check_body(seed, env, ctors, false)
+  check_body(seed, env, index_ctors(ctors), false)
 
 -- | Check the body against the result and effects of its seed.
 pub fn check_body(
   seed : Seed,
   env : List(EnvEntry),
-  ctors : List(CtorInfo),
+  ctors : Constructors,
   record : Bool
 ) : List(Evidence) ! {Solve(Sol), TcFail, Fresh} =
   let decl = seed.decl
@@ -178,7 +199,7 @@ pub fn check_body(
         declared = declared
       },
       env = Cons(BGiven(seed.goals), self_env),
-      ctors = ctors,
+      constructors = ctors,
       names = annotation.tys
     }
   let (body_ty, evidence) =
@@ -191,8 +212,9 @@ pub fn check_body(
 -- by the runtime body. Proving the propositions belongs to the verifier.
 fn check_contract(seed : Seed, scope : InferScope) =
   let d = seed.decl
-  match (d.reqs, d.enss, d.measure) of
-    ([], [], None) => ()
+  -- Ranking measures are verified separately from runtime contracts.
+  match (d.reqs, d.enss) of
+    ([], []) => ()
     _ =>
       let local = { scope | env = seed.locals, record_types = false }
       let _pre = map(\(e) -> obligation(e, VBool, local), d.reqs)
@@ -200,9 +222,7 @@ fn check_contract(seed : Seed, scope : InferScope) =
           \(c : Ensure) -> obligation(c.expr, VBool, { local | env = env_put(c.binder, mono(seed.result), seed.locals) }),
           d.enss,
         )
-      match d.measure of
-        None => ()
-        Some(e) => obligation(e, VInt, local)
+      ()
 
 fn obligation(e, ty, scope) =
   let _checked =
@@ -228,6 +248,14 @@ pub fn finish_decl(
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   finish_body(seed, evidence, env, false, ctors)
 
+fn effect_site(events : List(Evidence), residual : List(Label)) =
+  head(
+      concat_map(
+          \(event) -> match event of { Performed(at, labels) if any(\(l) -> elem(l, residual), labels) => [at], _ => [] },
+          events,
+        ),
+    )
+
 -- | Finalize inference, optionally retaining expression evidence.
 pub fn finish_body(
   seed : Seed,
@@ -243,8 +271,8 @@ pub fn finish_body(
   let self_ty = seed.signature
   let params = seed.params
   let assumptions = seed.goals
-  check_declared_row(decl, annotation.tys, annotation.rows, ambient)
-  check_rigid_rows(annotation.rows, [])
+  check_declared_row(decl, annotation.tys, annotation.rows, ambient, evidence)
+  check_rigid_rows(decl, annotation.rows, [])
   if decl.is_replayable then
     let allowed = [
         "Console",
@@ -261,7 +289,7 @@ pub fn finish_body(
           zonk_row(ambient).labels,
         )) of
       [] => ()
-      bad :: _ => tc_fail(Mismatch("recordable effect", bad.name))
+      bad :: _ => fail_at("E1998", decl.span, "unrecordable effect {bad.name}")
   check_lent(decl, zonk_row(ambient), zonk_v(VTuple(Cons(seed.result, params))))
   mobility_check(decl, evidence, ctors, env, annotation.tys)
   let written = written_row_residuals(annotation.rows)
@@ -318,15 +346,16 @@ fn check_lent(decl : Decl, row : Solve.Row, interface : VTy) : Unit ! {TcFail} =
         TailMeta(id) => int_member(id, free_row_metas_v(interface))
         _ => false
     if not(length(row.labels) == 0) then
-      tc_fail(
-          RowMismatch("no effects beside a borrowed parameter", show_row(row)),
+      fail_at(
+          "E5003",
+          decl.span,
+          "effects beside a borrowed parameter: {show_row(row)}",
         )
     elif shared then
-      tc_fail(
-          RowMismatch(
-              "no forwarded effects beside a borrowed parameter",
-              decl.name,
-            ),
+      fail_at(
+          "E5012",
+          decl.span,
+          "forwarded effects beside a borrowed parameter",
         )
 
 -- An effect-row annotation is an upper bound, not the reported row: what a
@@ -337,7 +366,8 @@ fn check_declared_row(
   decl : Decl,
   names : List((String, VTy)),
   rows : List((String, Tail)),
-  ambient : Solve.Row
+  ambient : Solve.Row,
+  evidence : List(Evidence)
 ) : Unit ! {Fresh, Solve(Sol), TcFail} =
   match decl.eff of
     None => ()
@@ -357,15 +387,27 @@ fn check_declared_row(
                 )
               unify_row(row_open([], seed), residual)
         promised =>
-          row_absorb(allowed, row_closed(actual.labels))
-          check_forwarded_tail(actual.tail, rows, promised)
+          handle row_absorb(allowed, row_closed(actual.labels)) with
+            never tc_abort(err) =>
+              match err of
+                RowMismatch(a, b) if promised /= None =>
+                  let names = map(\(l) -> l.name, allowed.labels)
+                  let extra =
+                    filter(\(l) -> not(elem(l.name, names)), actual.labels)
+                  match effect_site(evidence, extra) of
+                    Some(at) => tc_fail(RowMismatchAt(at.lo, at.hi, a, b))
+                    None => tc_fail(err)
+                _ => tc_fail(err)
+            return _ => ()
+          check_forwarded_tail(actual.tail, rows, promised, decl)
 
 -- An ambient tail reachable from a named callback must be the tail
 -- promised by the declaration. A fresh residual can still default closed.
 fn check_forwarded_tail(
   actual : Tail,
   rows : List((String, Tail)),
-  promised : Option(String)
+  promised : Option(String),
+  decl : Decl
 ) : Unit ! {Solve(Sol), TcFail} =
   match rows of
     [] => ()
@@ -374,19 +416,39 @@ fn check_forwarded_tail(
       if (not(starts_with("_", name))
           && tail == actual
           && not(promised == Some(name))) then
-        tc_fail(RowMismatch(name, "undeclared forwarded row"))
+        fail_at("E1998", decl.span, "undeclared forwarded row {name}")
       else
-        check_forwarded_tail(actual, rest, promised)
+        check_forwarded_tail(actual, rest, promised, decl)
 
 -- | Preserve every binder, including a latent tail omitted by the printer.
-pub fn wire_scheme(s : Scheme) : String =
+pub fn wire_scheme(s : Scheme) : String = encode_scheme(s, map_empty)
+
+-- | Alpha-normalize quantified names without changing the solver supply.
+-- Negative indices cannot collide with nested binders from Fresh.
+pub fn interface_packet(info : Inferred) =
+  let s = info.scheme
+  let goals = map(\(g) -> VCon(g.cls, [g.arg]), info.predicates)
+  let keys = append(
+      map(\(b) -> name_id(bound_name(b)), s.tyvars),
+      map(\(b) -> name_id(bound_name(b)), s.rowvars),
+    )
+  let (_, ids) = foldl(
+      \(state, key) -> (fst(state) - 1, map_insert(key, fst(state), snd(state))),
+      (-1, map_empty),
+      keys,
+    )
+  encode_scheme({ s | body = VTuple(Cons(s.body, goals)) }, ids)
+
+fn wire_id(ids, key) = JInt(unwrap_or(key, map_lookup(key, ids)))
+
+fn encode_scheme(s : Scheme, ids : Map(Int, Int)) : String =
   encode(JArr([
-      JArr(map(\(b) -> JInt(name_id(bound_name(b))), s.tyvars)),
-      JArr(map(\(b) -> JInt(name_id(bound_name(b))), s.rowvars)),
-      wire_type(s.body),
+      JArr(map(\(b) -> wire_id(ids, name_id(bound_name(b))), s.tyvars)),
+      JArr(map(\(b) -> wire_id(ids, name_id(bound_name(b))), s.rowvars)),
+      wire_type(ids, s.body),
     ]))
 
-fn wire_type(t : VTy) : Json =
+fn wire_type(ids : Map(Int, Int), t : VTy) : Json =
   match t of
     VInt => JStr("Int")
     VNat(n) => JObj([("Nat", JInt(n))])
@@ -395,40 +457,70 @@ fn wire_type(t : VTy) : Json =
     VUnit => JStr("Unit")
     VString => JStr("Str")
     VCon(name, args) =>
-      JObj([("Con", JArr([JStr(name), JArr(map(wire_type, args))]))])
+      JObj([
+          (
+              "Con",
+              JArr([JStr(name), JArr(map(\(x) -> wire_type(ids, x), args))]),
+            ),
+        ])
     VApp(head, args) =>
-      JObj([("App", JArr([wire_type(head), JArr(map(wire_type, args))]))])
+      JObj([
+          (
+              "App",
+              JArr([
+                  wire_type(ids, head),
+                  JArr(map(\(x) -> wire_type(ids, x), args)),
+                ]),
+            ),
+        ])
     VUsage(body, facts) =>
-      JObj([("Usage", JArr([wire_type(body), JArr(map(JStr, facts))]))])
-    VTuple(items) => JObj([("Tuple", JArr(map(wire_type, items)))])
+      JObj([("Usage", JArr([wire_type(ids, body), JArr(map(JStr, facts))]))])
+    VTuple(items) =>
+      JObj([("Tuple", JArr(map(\(x) -> wire_type(ids, x), items)))])
     VRowForall(b, body) =>
       JObj([
-          ("ForallRow", JArr([JInt(name_id(bound_name(b))), wire_type(body)])),
+          (
+              "ForallRow",
+              JArr([
+                  wire_id(ids, name_id(bound_name(b))),
+                  wire_type(ids, body),
+                ]),
+            ),
         ])
     VForall(b, body) =>
-      JObj([("Forall", JArr([JInt(name_id(bound_name(b))), wire_type(body)]))])
-    VVar(v) => JObj([("Var", JInt(name_id(v)))])
-    VRow(r) => JObj([("Row", JArr(wire_row(r)))])
+      JObj([
+          (
+              "Forall",
+              JArr([
+                  wire_id(ids, name_id(bound_name(b))),
+                  wire_type(ids, body),
+                ]),
+            ),
+        ])
+    VVar(v) => JObj([("Var", wire_id(ids, name_id(v)))])
+    VRow(r) => JObj([("Row", JArr(wire_row(ids, r)))])
     VThunk(CFun(params, CRet(result, row))) =>
       JObj([
           (
               "Fun",
-              JArr(Cons(JArr(map(wire_type, params)), append(wire_row(row), [
-                  wire_type(result),
+              JArr(Cons(JArr(map(\(x) -> wire_type(ids, x), params)), append(wire_row(ids, row), [
+                  wire_type(ids, result),
                 ]))),
             ),
         ])
     VThunk(_) => JStr("unsupported computation")
     VMeta(_) => JStr("unsolved type")
 
-fn wire_row(row : Solve.Row) : List(Json) =
+fn wire_row(ids : Map(Int, Int), row : Solve.Row) : List(Json) =
   let tail =
     match row.tail of
       TailClosed => JNull
-      TailVar(v) => JInt(name_id(v))
+      TailVar(v) => wire_id(ids, name_id(v))
       TailMeta(_) => JStr("unsolved row")
-  let labels =
-    map(\(l) -> JArr([JStr(l.name), JArr(map(wire_type, l.args))]), row.labels)
+  let labels = map(
+      \(l) -> JArr([JStr(l.name), JArr(map(\(x) -> wire_type(ids, x), l.args))]),
+      row.labels,
+    )
   [JArr(labels), tail]
 
 -- | Version of the structural scheme encoding.
@@ -472,7 +564,7 @@ fn group_decls(
 fn infer_component(
   group : List((Decl, Bool)),
   env : List(EnvEntry),
-  ctors : List(CtorInfo)
+  ctors : Constructors
 ) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
   infer_group(
       map(
@@ -510,14 +602,17 @@ fn finish_input(
 ) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
   (
       seed.decl.name,
-      finish_body(seed, evidence, input.scope, record, input.ctors),
+      finish_body(seed, evidence, input.scope, record, input.ctors.ordered),
     )
 
 -- | Check declaration groups in dependency order.
-pub fn check_components(
+pub fn check_components(groups, env, ctors) =
+  check_groups(groups, env, index_ctors(ctors))
+
+fn check_groups(
   groups : List(List((Decl, Bool))),
   env : List(EnvEntry),
-  ctors : List(CtorInfo)
+  ctors : Constructors
 ) : List((String, Result(Inferred, TcError))) ! {Fresh} =
   match groups of
     [] => []
@@ -526,18 +621,18 @@ pub fn check_components(
       match run_tc(\() -> infer_component(eligible, env, ctors)) of
         Err(err) =>
           let failures = map(\(p) -> (fst(p).name, Err(err)), eligible)
-          append(failures, check_components(rest, env, ctors))
+          append(failures, check_groups(rest, env, ctors))
         Ok(done) =>
           let next = foldl(\(acc, p) -> publish(fst(p), snd(p), acc), env, done)
           let entries = map(\(p) -> (fst(p), Ok(snd(p))), done)
-          append(entries, check_components(rest, next, ctors))
+          append(entries, check_groups(rest, next, ctors))
 
 -- | A declaration paired with the scope in which to check it.
 pub type SourceDecl = SourceDecl {
   decl: Decl,
   constant: Bool,
   scope: List(EnvEntry),
-  ctors: List(CtorInfo),
+  ctors: Constructors,
   display: Option(String)
 }
 

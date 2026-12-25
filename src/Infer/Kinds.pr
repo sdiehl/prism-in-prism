@@ -2,6 +2,7 @@
 -- the arguments it gives the data types and effects declared in the same
 -- file. Every occurrence of a variable demands one kind from its position;
 -- two occurrences that disagree reject the signature.
+import Reports (Problem, located)
 import Syntax.Ast (..)
 import Data.List (
   map, filter, concat_map, append, foldl, zip, reverse, partition
@@ -13,7 +14,10 @@ type Known = Known {
   effects: List((String, Int))
 }
 
-type Demand = Demand { seen: List((String, String)), faults: List(String) }
+type Demand = Demand {
+  seen: List((String, String)),
+  faults: List((String, String))
+}
 
 let plain_kind : String = "Type"
 
@@ -31,8 +35,8 @@ fn kind_word(k : Kind) : String =
     KNat => nat_kind
     KFun(_, _) => "a type constructor"
 
-fn faulted(d : Demand, fault : String) : Demand =
-  { d | faults = Cons(fault, d.faults) }
+fn faulted(d : Demand, code, fault : String) : Demand =
+  { d | faults = Cons((code, fault), d.faults) }
 
 fn demanded(d : Demand, v : String, kind : String) : Demand =
   match find(\(p) -> fst(p) == v, d.seen) of
@@ -43,6 +47,7 @@ fn demanded(d : Demand, v : String, kind : String) : Demand =
       else
         faulted(
             d,
+            "E1020",
             "kind conflict: type variable `{v}` is used at kind `{prev}` and at kind `{kind}` in the same signature",
           )
 
@@ -88,6 +93,7 @@ fn demand_label(k : Known, d : Demand, l : EffLabel) : Demand =
     Some((_, want)) if supplied > 0 && not(supplied == want) =>
       faulted(
           inner,
+          "E5000",
           "effect `{name}` expects {want} type argument(s), got {supplied}",
         )
     _ => inner
@@ -103,7 +109,7 @@ fn demand_shape(d : Demand, row : Row) : Demand =
     Some(v) => demanded(axes, v, shape_kind)
     None => axes
 
-fn bare_variable(t : Ty) : Bool =
+fn bare_variable(t : Ty) : Bool @ noalloc =
   match t of
     TyVar(_) => true
     _ => false
@@ -117,7 +123,11 @@ fn demand_con(k : Known, d : Demand, n : String, args : List(Ty)) : Demand =
       let takes = length(kinds)
       let supplied = length(args)
       if supplied > takes then
-        faulted(d, "`{n}` takes {takes} type argument(s), got {supplied}")
+        faulted(
+            d,
+            "E1002",
+            "`{n}` takes {takes} type argument(s), got {supplied}",
+          )
       else
         foldl(\(acc, slot) -> demand_arg(k, acc, n, slot), d, zip(kinds, args))
 
@@ -141,12 +151,13 @@ fn demand_arg(k : Known, d : Demand, n : String, slot : (Kind, Ty)) : Demand =
         let wanted = kind_word(kind)
         faulted(
             d,
+            "E1003",
             "kind mismatch: a parameter of `{n}` has kind `{wanted}`, but the argument supplied has another",
           )
       else
         demand_ty(k, d, a)
 
-fn written(t : Option(Ty)) : List(Ty) =
+fn written(t : Option(Ty)) : List(Ty) @ bounded_stack =
   match t of
     Some(ty) => [ty]
     None => []
@@ -165,7 +176,7 @@ fn effect_of(i : Item) : List((String, Int)) =
     IEffect { name = name, params = params, .. } => [(name, length(params))]
     _ => []
 
-fn signature_faults(k : Known, decl : Decl) : List(String) =
+fn signature_faults(k : Known, decl : Decl) : List(Problem) =
   let params = concat_map(\(p : Param) -> written(p.ty), decl.params)
   let start = Demand { seen = [], faults = [] }
   let typed = demand_tys(k, start, append(params, written(decl.ret)))
@@ -176,9 +187,12 @@ fn signature_faults(k : Known, decl : Decl) : List(String) =
   let done =
     foldl(\(acc, l) -> demand_label(k, { acc | seen = [] }, l), typed, labels)
   let name = decl.name
-  map(\(f) -> "in `{name}`: {f}", reverse(done.faults))
+  map(
+      \(f) -> located(fst(f), "in `{name}`: {snd(f)}", "", decl.span),
+      reverse(done.faults),
+    )
 
-fn item_faults(k : Known, i : Item) : List(String) =
+fn item_faults(k : Known, i : Item) : List(Problem) =
   match i of
     IDecl { decl = decl, .. } => signature_faults(k, decl)
     IInstance { decls = decls, .. } =>
@@ -187,9 +201,13 @@ fn item_faults(k : Known, i : Item) : List(String) =
 
 -- | Every signature of a file that asks two kinds of one variable, or
 -- gives a local data type or effect an argument its parameter cannot take.
-pub fn kind_faults(items : List(Item)) : List(String) =
+pub fn kind_problems(items : List(Item)) : List(Problem) =
   let k = Known {
     slots = concat_map(slots_of, items),
     effects = concat_map(effect_of, items)
   }
   concat_map(\(i) -> item_faults(k, i), items)
+
+-- | Render local kind checks for the coverage report.
+pub fn kind_faults(items : List(Item)) : List(String) =
+  map(\(p) -> p.message, kind_problems(items))

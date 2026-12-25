@@ -12,7 +12,8 @@ fn resolve(env, x) =
 fn rename(env, a : Atom) : Atom ! {Refusal} =
   match a of
     NamedLocal(x) => NamedLocal(resolve(env, x))
-    Product(tag, xs) => Product(tag, map(\(v) -> rename(env, v), xs))
+    Product(tag, origin, xs) =>
+      Product(tag, origin, map(\(v) -> rename(env, v), xs))
     Closure(id, xs) => Closure(id, map(\(v) -> resolve(env, v), xs))
     _ => a
 
@@ -61,7 +62,9 @@ fn scope(env : List((String, String)), b : Action) : Action ! {Fresh, Refusal} =
         reject("unexpected ownership operation")
       Primitive(op, args(xs))
     BuiltinCall(op, xs) => BuiltinCall(op, args(xs))
-    BinaryOp(op, a, z) => BinaryOp(op, rename(env, a), rename(env, z))
+    BinaryOp(op, Owned(a), Owned(z)) =>
+      BinaryOp(op, Owned(rename(env, a)), Owned(rename(env, z)))
+    BinaryOp(_, _, _) => reject("unexpected operand loan")
     Bind(Yield(NamedLocal(y)), x, rest) =>
       scope((x, resolve(env, y)) :: env, rest)
     Bind(first, x, rest) =>

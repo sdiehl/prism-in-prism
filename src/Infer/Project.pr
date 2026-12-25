@@ -8,14 +8,19 @@ import Elaborate.Effects (
 import Elaborate (elaborate_module)
 import Core (Operation)
 import HIR (ModuleInput)
-import Refusal (Refusal, reject, attempt)
+import Infer.Validation (validate_body)
+import Refusal (Refusal, reject, attempt, refuse, capture_problem)
+import Reports (Problem, Site, located, problem, render_problem)
+import Syntax.Source (Span)
 import Desugar (desugar_decl)
 import Deriving (derive_unknown)
 import Resolve (
-  ModuleSource, Sources, Names, module_scope, resolve_one, unknown_types,
-  missing_signature_names, intercepts_output
+  ModuleSource, Sources, Names, module_scope, resolve_one, parameter_problem,
+  shadow_warnings, unknown_types, missing_signature_names, intercepts_output,
+  import_key
 )
 import Control.Fresh (Fresh, gensym)
+import Data.Blake3 (digest_hex, hash_text)
 import Data.Map (map_from_list, map_lookup)
 import Data.Maybe (unwrap_or)
 import Data.Set (set_from_list, set_size, set_member, set_insert)
@@ -23,13 +28,14 @@ import Data.Graph (graph_from_edges, graph_reachable)
 import Data.Foldable (length, all, any, elem)
 import Data.List (..)
 import Data.Result (map_result)
-import Data.String (str_join, split)
+import Data.String (str_join, split, contains)
 import Syntax.Ast (..)
 import Primitives (primitive_names)
 import Solve (..)
 import Infer.Environment (
-  CtorInfo, EnvEntry, BScope, lookup_scheme, scope_items, string_member,
-  global_pair, indexed_globals, loop_break_op, loop_continue_op
+  CtorInfo, Constructors, index_ctors, EnvEntry, BScope, lookup_scheme,
+  scope_items, string_member, global_pair, indexed_globals, loop_break_op,
+  loop_continue_op
 )
 import Syntax.Walk (expr_children)
 import Infer.Annotation (
@@ -38,23 +44,30 @@ import Infer.Annotation (
 )
 import Infer.Eligibility (variable_names, refusal)
 import Infer.Handler (handler_ops)
-import Infer.Wellformed (declaration_faults)
+import Parser (parse_written)
+import Infer.Written (
+  boundary_problem, written_problem, derive_problem, header_problem
+)
+import Infer.Kinds (kind_problems)
+import Infer.Wellformed (declaration_faults, alias_problem)
+import Infer.Certificates (certificate_faults)
 import Infer.Scoped (scoped_faults)
 import Infer.Declared (Program, shared_faults)
 import Infer.Instance (Inferred, publish, project)
 import Infer.Expression (generated_call, state_lambda)
 import Infer.Declaration (
-  components, infer_group_nodes, SourceDecl, support_solutions, publish_solution
+  interface_packet, components, infer_group_nodes, SourceDecl,
+  support_solutions, publish_solution
 )
 import Infer.Module (
   Export, forwarded, nominal_names, imported_names, public_value,
   import_spellings, imports_of, imported_scope, exported_ctors,
   exported_operations, method_exports, module_instances, imported_instance,
   instance_items, instance_issues, with_instances, infer_modules, library_pass,
-  diagnostic, failure_status, MethodScope, check_methods, scheme_line,
-  library_audit, ModuleContext, prepare_module, source_item, import_errors,
-  canonical_import, carried, class_methods, primitive_env, with_failure,
-  Implementation, method_bodies, prelude_values
+  diagnostic, goal_site, failure_status, MethodScope, check_methods,
+  scheme_line, library_audit, ModuleContext, prepare_module, source_item,
+  import_errors, canonical_import, carried, class_methods, primitive_env,
+  with_failure, Implementation, method_bodies, prelude_values
 )
 
 -- | Check the entry module against its dependencies and prelude.
@@ -127,10 +140,10 @@ pub fn infer_program(
     globals = None,
     dependencies = deps.library
   }
-  match (attempt(
+  match (capture_problem(
         \() -> solve_project(project, mode, prelude, prelude_scope.env, ctors),
       )) of
-    Err(msg) => Err(msg)
+    Err(fault) => report_fault(fault, deps, mode)
     Ok((plans, run)) =>
       let methods = map(
           \(p) -> check_methods(p.source.items, { p.methods | env = append(run.solved, p.methods.env) }),
@@ -152,21 +165,77 @@ pub fn infer_program(
           prelude_scope,
         )
       let support = Cons(core, library)
-      let failures = append(
-          concat_map(audit_errors, support),
-          concat_map(body_error, foldr(append, [], methods)),
-        )
       if coverage then
         let results = map_from_list(run.statuses)
         let files_checked =
           map(\(p) -> file_report(fst(p), results, snd(p)), zip(plans, methods))
         Ok(render_coverage(append(support, files_checked)))
-      elif not(is_nil(failures)) then
-        Err(str_join("\n", failures))
-      elif elaborates(mode) then
-        emit_report(project, mode, (plans, run), prelude, prelude_scope)
       else
-        Ok(render_lines(mode, support, run))
+        match project_problem(support, plans, methods) of
+          Some(fault) => report_fault(fault, deps, mode)
+          None if elaborates(mode) =>
+            emit_report(project, mode, (plans, run), prelude, prelude_scope)
+          None => Ok(render_lines(mode, support, run))
+
+fn project_problem(support, plans, methods) =
+  match concat_map(method_problems, zip(plans, methods)) of
+    fault :: _ => Some(fault)
+    [] =>
+      let failures = append(
+          concat_map(audit_errors, support),
+          concat_map(body_error, foldr(append, [], methods)),
+        )
+      if is_nil(failures) then
+        None
+      else
+        Some(problem("check", str_join("\n", failures)))
+
+fn method_problems(pair : (FilePlan, List(Finding))) =
+  let (plan, methods) = pair
+  concat_map(
+      \(f) -> match f.verdict of { Located(p) => [in_module({ p | message = "{f.name}: {p.message}" }, plan.source.path)], _ => [] },
+      methods,
+    )
+
+fn in_module(p : Problem, owner) =
+  match p.primary of
+    Some(site) => { p | primary = Some({ site | owner = owner }) }
+    None => p
+
+fn written_fault(fault : Problem, deps : Sources) =
+  let owner =
+    match fault.primary of
+      Some(site) => site.owner
+      None => deps.entry
+  if (owner /= deps.entry
+      || not(elem(fault.code, ["check", "E1017", "E1022", "E2000", "E6000"]))) then
+    fault
+  else
+    match parse_written(snd(deps.origin)) of
+      Err(_) => fault
+      Ok(items) =>
+        match derive_problem(items, []) of
+          Some(p) if fault.code == "check" => in_module(p, owner)
+          _ =>
+            match written_problem(items) of
+              Some(p) =>
+                if (fault.code == "check"
+                    || fault.code == "E1017" && p.code == "E8000"
+                    || fault.code == "E6000" && p.code == "E8005"
+                    || fault.code == "E1022" && elem(p.code, ["E6089", "E8000"])
+                    || fault.code == "E2000" && p.code == "E6030") then
+                  in_module(p, owner)
+                else
+                  fault
+              None => fault
+
+fn report_fault(original : Problem, deps : Sources, mode) =
+  let fault = written_fault(original, deps)
+  let files = Cons((deps.entry, fst(deps.origin), snd(deps.origin)), deps.files)
+  if mode == CheckJson then
+    Ok(Report { complete = false, text = render_problem(fault, files, true) })
+  else
+    Err(render_problem(fault, files, false))
 
 fn emit_report(
   project : Project,
@@ -400,8 +469,7 @@ fn emit_project(
   let world_handler = any(\(d) -> d.decl.name == "run_io", run.extra)
   let reached =
     \(n : String) -> set_member(n, called) && not(set_member(n, own))
-  let wanted =
-    \(op : Operation) -> set_member(op.name, used) || reached(op.name)
+  let wanted = \(op : Operation) -> not(set_member(op.name, own)) && (set_member(op.name, used) || reached(op.name))
   let printing = intercepts_output(project.modules)
   let operations = append(
       ops,
@@ -483,7 +551,8 @@ type FilePlan = FilePlan {
   methods: MethodScope,
   source: ModuleSource,
   members: List((Decl, Result(SourceDecl, Verdict))),
-  issues: List(String)
+  issues: List(String),
+  problems: List(Problem)
 }
 
 -- Reachability follows resolved calls, and the trigger is the spelling: a
@@ -496,7 +565,7 @@ fn world_entry(
   printing : Bool,
   plans : List(FilePlan),
   beyond : (Unit) -> List(FilePlan) ! {Fresh, Refusal}
-) : List(SourceDecl) ! {Fresh, Refusal} =
+) : (Bool, List(SourceDecl)) ! {Fresh, Refusal} =
   let key = "{owner}.main"
   let inputs = concat_map(inputs_of, plans)
   match filter(\(d) -> d.decl.name == key, inputs) of
@@ -523,13 +592,16 @@ fn world_entry(
           && reaches_world(owner, append(printers, wrappers), plans, beyond)) then
         let body =
           generated_call("run_io", [state_lambda(gensym("@"), entry.decl.body)])
-        map(
-            \(d) -> if d.decl.name == key then { d | decl = { d.decl | body = body } } else d,
-            inputs,
+        (
+            true,
+            map(
+                \(d) -> if d.decl.name == key then { d | decl = { d.decl | body = body } } else d,
+                inputs,
+              ),
           )
       else
-        inputs
-    _ => inputs
+        (false, inputs)
+    _ => (false, inputs)
 
 -- The declarations of the project answer first. A call that leaves them
 -- is followed into the modules it reaches only when they did not.
@@ -620,7 +692,7 @@ fn file_report(
       plan.source.path,
       plan.source.items,
       append(findings, methods),
-      plan.issues,
+      append(plan.issues, map(\(p) -> "{p.code} {p.message}", plan.problems)),
     )
 
 fn source_finding(
@@ -636,18 +708,59 @@ fn source_finding(
         None =>
           finding(d, Skipped("missing-result", "solver returned no result"))
 
-fn first_issue(plan : FilePlan) : Option(String) =
-  match plan.issues of
-    msg :: _ => Some(msg)
-    [] => member_issue(plan.members)
-
-fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(String) =
+-- The symbol index has already collapsed equal names. Locate the second
+-- declaration in source order only on the error path.
+fn duplicate_function(
+  members : List((Decl, Result(SourceDecl, Verdict))),
+  seen
+) : Option(Problem) =
   match members of
     [] => None
-    (_, Err(MissingBinding(name))) :: _ => Some("missing binding {name}")
-    (_, Err(Rejected(msg))) :: _ => Some(msg)
+    (d, _) :: rest =>
+      match parameter_problem(d) of
+        Some(fault) => Some(fault)
+        None if set_member(d.name, seen) =>
+          Some(located("E6000", "duplicate declaration {d.name}", "", d.span))
+        None => duplicate_function(rest, set_insert(d.name, seen))
+
+fn first_issue(plan : FilePlan) : Option(Problem) =
+  match (plan.issues, plan.problems) of
+    (msg :: _, _) =>
+      match kind_problems(plan.source.items) of
+        first :: _ => Some(first)
+        [] =>
+          match alias_problem(plan.source.items) of
+            Some(p) => Some(p)
+            None =>
+              Some(
+                  unwrap_or(
+                      problem("check", msg),
+                      duplicate_function(plan.members, set_from_list([])),
+                    ),
+                )
+    (_, fault :: _) => Some(fault)
+    _ =>
+      -- The reference validates declaration headers before resolving any
+      -- body. Only rescan on failure so successful modules stay single-pass.
+      match member_issue(plan.members) of
+        None => None
+        Some(fault) =>
+          Some(
+              unwrap_or(
+                  fault,
+                  duplicate_function(plan.members, set_from_list([])),
+                ),
+            )
+
+fn member_issue(members : List((Decl, Result(SourceDecl, Verdict)))) : Option(Problem) =
+  match members of
+    [] => None
+    (_, Err(Located(fault))) :: _ => Some(fault)
+    (_, Err(MissingBinding(name))) :: _ =>
+      Some(problem("check", "missing binding {name}"))
+    (_, Err(Rejected(msg))) :: _ => Some(problem("check", msg))
     (d, Err(Skipped(_, msg))) :: _ =>
-      Some("unsupported declaration {d.name}: {msg}")
+      Some(problem("check", "unsupported declaration {d.name}: {msg}"))
     _ :: rest => member_issue(rest)
 
 type Run = Run {
@@ -660,11 +773,6 @@ type Run = Run {
 
 -- Only pull library definitions used by the project into executable Core.
 -- Resolve before collecting references, including private helper calls.
-fn import_key(i : Item) : List(String) =
-  match i of
-    IImport { path = parts, .. } => [str_join(".", parts)]
-    _ => []
-
 fn is_import(i : Item) : Bool = not(is_nil(import_key(i)))
 
 -- A type the language provides stands among the prelude's items, though
@@ -923,8 +1031,9 @@ fn prelude_inputs(
     )
   let keys =
     set_from_list(graph_reachable(graph_from_edges(append(start, edges)), root))
+  let index = index_ctors(ctors)
   map(
-      \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = env, ctors = ctors, display = None },
+      \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = env, ctors = index, display = None },
       filter(
           \(p) -> set_member(fst(p).name, keys) && not(elem(fst(p).name, ["not", "fst", "snd"])),
           declarations,
@@ -938,11 +1047,21 @@ fn method_roots(
   env : List(EnvEntry),
   ctors : List(CtorInfo)
 ) : List(SourceDecl) =
-  let rooted = \(d) -> SourceDecl { decl = d, constant = false, scope = env, ctors = ctors, display = None }
+  let index = index_ctors(ctors)
+  let rooted = \(d) -> SourceDecl { decl = d, constant = false, scope = env, ctors = index, display = None }
   concat_map(
       \(i) -> match i of { IInstance { decls = ds, .. } => map(rooted, ds), _ => [] },
       p.source.items,
     )
+
+fn plan_warnings(p : FilePlan) =
+  match p.methods.globals of
+    Some(names) =>
+      concat_map(
+          \(item) -> match item of { IDecl { decl = d, .. } => shadow_warnings(names, p.source.path, d), _ => [] },
+          p.source.items,
+        )
+    None => []
 
 fn solve_project(
   project : Project,
@@ -958,12 +1077,29 @@ fn solve_project(
     else
       sources
   let linked = elaborates(mode)
-  let roots = world_entry(
+  let (wrapped, complete) = world_entry(
       project.entry,
       intercepts_output(project.modules),
       plans,
       \(_) -> if linked then [] else library_plans(prelude, project),
     )
+  let selected =
+    match mode of
+      CheckSlice(names) if not(is_nil(names)) =>
+        let wanted = set_from_list(names)
+        filter(\(p) -> set_member(p.source.path, wanted), plans)
+      _ => plans
+  let roots =
+    match mode of
+      CheckSlice(names) if not(is_nil(names)) =>
+        let wanted = set_from_list(
+            map(
+                \(d : SourceDecl) -> d.decl.name,
+                concat_map(inputs_of, selected),
+              ),
+          )
+        filter(\(d) -> set_member(d.decl.name, wanted), complete)
+      _ => complete
   let extra =
     if elaborates(mode) then
       prelude_inputs(
@@ -977,12 +1113,19 @@ fn solve_project(
   let inputs = append(roots, extra)
   let decls = map(\(p) -> (p.decl, p.constant), inputs)
   let index = map_from_list(map(\(p) -> (p.decl.name, p), inputs))
+  let warnings =
+    if mode == CheckOnly || is_slice(mode) then
+      concat_map(plan_warnings, sources)
+    else
+      []
   let empty =
     Run {
       extra = [],
       checked = [],
       solved = [],
-      lines = [],
+      lines = if is_slice(mode)
+        then Cons(if wrapped then "@wrapped" else "@plain", warnings)
+        else warnings,
       statuses = []
     }
   let run = foldl(
@@ -990,7 +1133,7 @@ fn solve_project(
       empty,
       components(decls),
     )
-  (plans, { run | extra = extra })
+  (selected, { run | extra = extra })
 
 fn plan_file(
   m : ModuleSource,
@@ -1005,9 +1148,63 @@ fn plan_file(
       project.exports,
     )
   let plan = resolve_file(m, context, project)
-  match first_issue(plan) of
-    Some(msg) if not(mode == CheckCoverage) => reject("{m.path}: {msg}")
+  let issue = first_issue(plan)
+  match issue of
+    Some(initial) if not(mode == CheckCoverage) =>
+      let absent = unknown_types(
+          filter(is_header, m.items),
+          append(primitive_names(), nominal_names(scope_items(context.scope))),
+        )
+      let fault =
+        match derive_problem(m.items, absent) of
+          Some(p) => p
+          None =>
+            match header_problem(m.items, project.prelude, absent) of
+              Some(p) if p.code == "E3017" => { p | message = initial.message }
+              other => unwrap_or(initial, other)
+      let primary =
+        match fault.primary of
+          Some(site) => Some({ site | owner = m.path })
+          None => None
+      refuse(
+          { fault | message = "{m.path}: {fault.message}", primary = primary },
+        )
     _ => plan
+
+fn owner_of(d : Decl) =
+  let parts = split(dot_byte, d.name)
+  str_join(".", reverse(drop(1, reverse(parts))))
+
+let dot_byte = 46
+
+fn related(
+  e : Sp(Expr),
+  range : Span,
+  index : Map(String, SourceDecl)
+) : List(Site) =
+  if e.span.hi <= range.lo || e.span.lo >= range.hi then
+    []
+  else
+    match e.node of
+      EVar(n) =>
+        match map_lookup(n, index) of
+          Some(input) =>
+            [Site { owner = owner_of(input.decl), range = input.decl.span }]
+          None => []
+      _ =>
+        concat_map(\(child) -> related(child, range, index), expr_children(e))
+
+fn report_problem(input : SourceDecl, range, index, code, message) =
+  let fault = located(code, message, owner_of(input.decl), range)
+  match related(input.decl.body, range, index) of
+    [site] => refuse({ fault | secondary = Some(site) })
+    _ => refuse(fault)
+
+fn boundary_failure(err : TcError) =
+  match err of
+    RowMismatch(_, _) | Mismatch(_, _) => true
+    FaultAt(code, _, _, _) => code == "E1998"
+    _ => false
 
 fn check_group(
   run : Run,
@@ -1016,20 +1213,77 @@ fn check_group(
   mode : ReportMode
 ) : Run ! {Fresh, Refusal} =
   let inputs = map(\(p) -> source_input(fst(p).name, index, run.solved), group)
-  match run_tc(\() -> infer_group_nodes(inputs, elaborates(mode))) of
+  let validating = mode == CheckOnly || mode == CheckJson || is_slice(mode)
+  match (run_tc(\() -> infer_group_nodes(inputs, elaborates(mode) || validating))) of
     Err(err) if mode == CheckCoverage =>
-      let failures =
-        map(\(d) -> (d.decl.name, failure_status(err, d.ctors, [])), inputs)
+      let failures = map(
+          \(d) -> (d.decl.name, failure_status(err, d.ctors.ordered, [])),
+          inputs,
+        )
       { run | statuses = append(failures, run.statuses) }
     Err(err) =>
       let names = str_join(", ", map(\(input) -> input.decl.name, inputs))
-      reject("{names}: {diagnostic(err)}")
+      let message = "{names}: {diagnostic(err)}"
+      match inputs of
+        [input] if boundary_failure(err) =>
+          match boundary_problem(input.decl) of
+            Some(p) => refuse(in_module(p, owner_of(input.decl)))
+            None => ()
+        _ => ()
+      match (inputs, err) of
+        ([input], GoalAt(code, pos, cls)) =>
+          let site = goal_site(input.decl, pos)
+          report_problem(input, site, index, code, "no instance for {cls}")
+        ([input], FaultAt(code, lo, hi, _)) =>
+          report_problem(input, Span { lo = lo, hi = hi }, index, code, message)
+        ([input], MismatchAt(lo, hi, _, _)) =>
+          report_problem(
+              input,
+              Span { lo = lo, hi = hi },
+              index,
+              "E1022",
+              message,
+            )
+        ([input], MissingOperator(lo, hi, _, _)) =>
+          report_problem(
+              input,
+              Span { lo = lo, hi = hi },
+              index,
+              "E3012",
+              message,
+            )
+        ([input], RowMismatchAt(lo, hi, _, _)) =>
+          report_problem(
+              input,
+              Span { lo = lo, hi = hi },
+              index,
+              "E1998",
+              message,
+            )
+        ([input], RowMismatch(_, _)) =>
+          report_problem(input, input.decl.span, index, "E5004", message)
+        ([input], Mismatch(_, _)) =>
+          report_problem(input, input.decl.body.span, index, "E1022", message)
+        _ => reject(message)
     Ok(done) =>
+      if validating then
+        let _validated = map(
+            \(pair) -> validate_body(fst(pair), snd(snd(pair)), owner_of(fst(pair).decl)),
+            zip(inputs, done),
+          )
+        ()
       let solved =
         foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
       if elaborates(mode) then
         { run | solved = solved, checked = append(done, run.checked) }
-      elif mode == CheckOnly then
+      elif is_slice(mode) then
+        let lines = foldl(
+            \(acc, p) -> Cons(interface_line(fst(p), snd(p)), acc),
+            run.lines,
+            done,
+          )
+        { run | solved = solved, lines = lines }
+      elif mode == CheckOnly || mode == CheckJson then
         { run | solved = solved }
       elif mode == CheckCoverage then
         let statuses = map(\(p) -> (fst(p), Checked), done)
@@ -1045,6 +1299,17 @@ fn check_group(
           else
             report_group(zip(inputs, done), run.lines)
         { run | solved = solved, lines = output }
+
+-- Include inferred predicates and latent effect rows. Fresh solver ids
+-- depend on the set of bodies checked, so number quantifiers locally.
+fn interface_line(name : String, info : Inferred) =
+  let packet = interface_packet(info)
+  if (contains("unsolved type", packet)
+      || contains("unsolved row", packet)
+      || contains("unsupported computation", packet)) then
+    "@incomplete"
+  else
+    "{name}\t{digest_hex(hash_text(packet))}"
 
 fn source_input(
   name : String,
@@ -1146,14 +1411,11 @@ fn resolve_file(
       []
   let issues = append(
       append(
-          append(errors, append(clashes, context.faults)),
+          append(errors, context.faults),
           map(\(c) -> "unknown class in deriving: {c}", underived),
         ),
       append(
-          append(
-              file_issues(m.items, missing, duplicate),
-              scoped_faults(m.items, visible_items(m, project)),
-            ),
+          file_issues(m.items, missing, duplicate),
           instance_issues(
               m.items,
               context.local,
@@ -1172,7 +1434,7 @@ fn resolve_file(
     MemberScope {
       scope = scope,
       env = env,
-      ctors = context.ctors,
+      ctors = index_ctors(context.ctors),
       entry = m.path == project.entry,
       duplicate = duplicate,
       known = known
@@ -1185,6 +1447,17 @@ fn resolve_file(
     source = m,
     members = members,
     issues = issues,
+    problems = flatten([
+        clashes,
+        scoped_faults(m.items, visible_items(m, project)),
+        certificate_faults(
+            m.items,
+            decls,
+            context.ctors,
+            scope,
+            append(project.files, project.modules),
+          ),
+      ]),
     methods = MethodScope {
       env = env,
       ctors = context.ctors,
@@ -1193,7 +1466,7 @@ fn resolve_file(
     }
   }
 
-fn is_header(i : Item) : Bool =
+fn is_header(i : Item) : Bool @ noalloc =
   match i of
     IDecl { .. } => false
     _ => true
@@ -1227,7 +1500,7 @@ fn file_issues(
 type MemberScope = MemberScope {
   scope: Names,
   env: List(EnvEntry),
-  ctors: List(CtorInfo),
+  ctors: Constructors,
   entry: Bool,
   duplicate: Bool,
   known: List(String)
@@ -1247,15 +1520,32 @@ fn resolve_member(
   let missing = missing_signature_names(d, known)
   if not(is_nil(missing)) then
     let names = str_join(", ", missing)
-    Err(Rejected("unknown type or effect {names}"))
+    let effect_missing =
+      match d.eff of
+        Some(row) => any(\(l) -> elem(l.name, missing), row.labels)
+        None => false
+    Err(
+        Located(
+            located(
+                if effect_missing then "E5001" else "E1001",
+                "unknown type or effect {names}",
+                "",
+                d.span,
+              ),
+          ),
+      )
   elif duplicate then
     Err(Skipped("duplicate", "duplicate declaration in module"))
   else
     match refusal(d) of
+      Some((kind, _, reason)) if kind == "impredicative" =>
+        Err(Located(located("E1004", reason, "", d.span)))
+      Some((kind, _, reason)) if kind == "reserved-usage-fact" =>
+        Err(Located(located("E6052", reason, "", d.span)))
       Some((kind, _, reason)) => Err(Skipped(kind, reason))
       None =>
         match resolve_one(p, scope) of
-          Err(msg) => Err(Rejected(msg))
+          Err(fault) => Err(Located(fault))
           Ok((resolved, constant)) =>
             Ok(
                 SourceDecl {

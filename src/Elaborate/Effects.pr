@@ -120,7 +120,7 @@ fn visible_op(op : Operation, scope : List(EnvEntry)) : Operation =
   match operation_get(op.local_name, scope) of
     Some(s) =>
       match s.body of
-        VThunk(CFun(_, CRet(_, row))) if any(\(l) -> l.name == op.owner, row.labels) =>
+        VThunk(CFun(_, CRet(_, row))) if any(\(l) -> l.name == op.owner && length(l.args) == op.arity, row.labels) =>
           op
         _ =>
           { op | local_name = if op.name == op.local_name then "" else op.name }
@@ -184,16 +184,15 @@ fn owns(l : CoreEffect, op : Operation) =
     NamedEffect(n, _) => n == op.owner
     _ => false
 
--- A clause is checked at one instance of each local the operation
--- declares. A row local takes the row the clause body uses it at, and a
--- local the body never observes takes the least instance.
+-- Type locals stay rigid in the clause. Row locals use the observed
+-- callback row, defaulting to the empty row when unused.
 fn local_argument(
   op : Operation,
   seen : List((Int, List(CoreEffect))),
   id : Int
 ) : CoreType =
   if not(elem(id, op.rows)) then
-    TUnit
+    TParam(id)
   else
     match filter(\(p) -> fst(p) == id, seen) of
       (_, row) :: _ => TRow(row)
@@ -226,8 +225,6 @@ fn plan(
   if not(length(ns) == length(op.inputs)) then
     reject("invalid operation clause arity")
   let (params, locals) = split_at(op.arity, op.variables)
-  if any(\(id) -> not(elem(id, op.rows)), locals) && resumes then
-    reject("polymorphic resumption")
   let declared = map(\(x) -> bind_parameters(params, args, x), op.inputs)
   let seen = used_rows(ns, declared, t)
   let r = Request {

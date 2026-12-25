@@ -184,6 +184,7 @@ fn runtime() : List((String, String)) =
       ("prim_args_count", "() -> Int ! \{IO\}"),
       ("prim_entropy", "() -> Int ! \{IO\}"),
       ("prim_file_exists", "(String) -> Bool ! \{IO\}"),
+      ("prim_fs_call", "(Buf) -> Buf ! \{IO\}"),
       ("prim_getenv", "(String) -> String ! \{IO\}"),
       (
           "prim_kont_encode",

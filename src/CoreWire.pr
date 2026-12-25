@@ -6,13 +6,12 @@ import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
 import Data.Foldable (length, elem, any)
 import Data.List (
-  map, split_at, foldl, filter, zip_with, zip, take, is_nil, partition, append,
+  map, split_at, foldl, filter, reverse, zip, take, is_nil, partition, append,
   concat_map
 )
 import Unboxed (unboxed_tuple, unboxed_labels, unboxed_product)
-import Data.Map (map_from_list, map_to_list)
 import Data.Set (set_insert, set_member, set_from_list)
-import Json (Json, JInt, JStr, JBool, JArr, JObj, encode)
+import Json (Json, JInt, JStr, JBool, encode)
 import Syntax.Source (Span)
 import Refusal (Refusal, reject)
 
@@ -241,6 +240,18 @@ fn write_clause(arm : ClauseBody) : Unit ! {Writer(Json)} =
 
 fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
   match c.node of
+    Bind(_, _, _) => write_sequence(c, bind_rows(c))
+    _ => write_sequence(c, [])
+
+fn write_sequence(
+  c : Comp,
+  rows : List(List(CoreEffect))
+) : Unit ! {Writer(Json)} =
+  match c.node of
+    Bind(_, _, _) =>
+      match rows of
+        row :: _ => signature(c.result, row)
+        [] => signature(c.result, effects_of(c))
     -- The node itself performs its label alone. The rows it passes reach
     -- the enclosing computation, whose row may include more than its parts.
     Perform(r, _) => signature(c.result, [request_label(r)])
@@ -270,7 +281,9 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
       tag("Bind")
       write_comp(first)
       write_local(x)
-      write_comp(body)
+      match rows of
+        _ :: rest => write_sequence(body, rest)
+        [] => write_comp(body)
     Mask(names, body) =>
       tag("Mask")
       vector(tag, names)
@@ -479,15 +492,46 @@ fn comma_list(parts : List(String)) =
     [] => ""
     x :: rest => concat_all(x :: map(\(part) -> concat(",", part), rest))
 
-fn encode_document(j : Json) : String =
+let first_printable = 32
+
+let quote_byte = 34
+
+let backslash_byte = 92
+
+let functions_only = 1
+
+let with_data = 2
+
+let with_operations = 3
+
+let with_rows = 4
+
+-- Tokens are scalars. Preserve Json's escaping for strings with quotes,
+-- backslashes or control characters.
+fn plain(s : String, i : Int) : Bool =
+  if i == byte_len(s) then
+    true
+  else
+    let c = byte_at(s, i)
+    c >= first_printable
+      && c /= quote_byte
+      && c /= backslash_byte
+      && plain(s, i + 1)
+
+fn scalar(j : Json) : String =
   match j of
-    JArr(xs) => "[{comma_list(map(encode_document, xs))}]"
-    JObj(fields) =>
-      let ordered = map_to_list(map_from_list(fields))
-      let members =
-        map(\(p) -> "{encode(JStr(fst(p)))}:{encode_document(snd(p))}", ordered)
-      "\{{comma_list(members)}\}"
+    JStr(s) if plain(s, 0) => "\"{s}\""
+    JInt(n) => show_int(n)
     _ => encode(j)
+
+fn encode_document(version : Int, tokens : List(Json), records : List(String)) =
+  let functions = "\"functions\":[{comma_list(reverse(records))}]"
+  let schema = "\"schema\":\"prism.typed-core/{version}\""
+  if version == functions_only then
+    "\{{functions},{schema}\}"
+  else
+    let declarations = comma_list(map(scalar, tokens))
+    "\{\"declarations\":[{declarations}],{functions},{schema}\}"
 
 -- | Check the linked functions and encode a complete module as JSON.
 pub fn document(
@@ -495,37 +539,74 @@ pub fn document(
   declared : List(DataDef),
   entries : List((CoreFn, Span))
 ) : String ! {Refusal} =
+  checked_document(ops, declared, verify_linked(entries))
+
+-- | A successful check belongs to these exact definitions and their siblings.
+opaque type Verified = Verified(List((CoreFn, Span)))
+
+-- | Read the immutable program for lowering.
+pub fn verified_entries(module_ : Verified) =
+  let Verified(entries) = module_
+  entries
+
+-- | Serialize the same verified definitions consumed by lowering.
+pub fn checked_document(
+  ops : List(Operation),
+  declared : List(DataDef),
+  module_ : Verified
+) =
+  let entries = verified_entries(module_)
   let data = filter(\(d) -> not(d.name == wired_nullable), declared)
-  let functions = map(fst, entries)
-  let index = checked_index(functions)
-  let streams = map(\(f) -> linked_tokens(index, f), functions)
-  let owners = set_from_list(map(\(op) -> op.owner, ops))
-  let named = foldl(
-      \(found, tokens) -> foldl(\(acc, t) -> note_owner(owners, acc, t), found, tokens),
-      set_from_list(concat_map(\(f) -> answered(f.body), functions)),
-      streams,
-    )
-  let live = filter(\(op) -> set_member(op.owner, named), ops)
-  let records = zip_with(
-      \(tokens, entry) -> JObj([("span", JArr([JInt(snd(entry).lo), JInt(snd(entry).hi)])), ("tokens", JArr(tokens))]),
-      streams,
+  let owners = (is_nil(ops), set_from_list(map(\(op) -> op.owner, ops)))
+  let (named, records) = foldl(
+      \(state, entry) -> record_function(owners, entry, state),
+      (set_from_list([]), []),
       entries,
     )
+  let live = filter(\(op) -> set_member(op.owner, named), ops)
   let rows = any(\(d) -> not(is_nil(d.rows)), data)
     || any(\(op) -> not(is_nil(op.rows)), live)
-  let fields =
-    match (data, live) of
-      _ if rows =>
-        let tokens = exec_writer(\() -> kinded_declarations(data, live))
-        [("schema", JStr("prism.typed-core/4")), ("declarations", JArr(tokens))]
-      (_, _ :: _) =>
-        let tokens = exec_writer(\() -> declarations(data, live))
-        [("schema", JStr("prism.typed-core/3")), ("declarations", JArr(tokens))]
-      ([], []) => [("schema", JStr("prism.typed-core/1"))]
-      _ =>
-        let tokens = exec_writer(\() -> vector(write_data, data))
-        [("schema", JStr("prism.typed-core/2")), ("declarations", JArr(tokens))]
-  encode_document(JObj(Cons(("functions", JArr(records)), fields)))
+  match (data, live) of
+    _ if rows =>
+      encode_document(
+          with_rows,
+          exec_writer(\() -> kinded_declarations(data, live)),
+          records,
+        )
+    (_, _ :: _) =>
+      encode_document(
+          with_operations,
+          exec_writer(\() -> declarations(data, live)),
+          records,
+        )
+    ([], []) => encode_document(functions_only, [], records)
+    _ =>
+      encode_document(
+          with_data,
+          exec_writer(\() -> vector(write_data, data)),
+          records,
+        )
+
+-- Encode one function at a time so completed functions release their
+-- token arrays before the next body is traversed.
+fn record_function(
+  owners : (Bool, Map(String, Unit)),
+  entry : (CoreFn, Span),
+  state : (Map(String, Unit), List(String))
+) : (Map(String, Unit), List(String)) =
+  let (f, span) = entry
+  let (found, records) = state
+  let tokens = exec_writer(\() -> write_function(f))
+  let next =
+    match owners of
+      (true, _) => found
+      (false, names) =>
+        let handled =
+          foldl(\(acc, name) -> set_insert(name, acc), found, answered(f.body))
+        foldl(\(acc, t) -> note_owner(names, acc, t), handled, tokens)
+  let body = comma_list(map(scalar, tokens))
+  let text = "\{\"span\":[{span.lo},{span.hi}],\"tokens\":[{body}]\}"
+  (next, Cons(text, records))
 
 fn checked_index(functions) =
   match function_index(functions) of
@@ -533,17 +614,20 @@ fn checked_index(functions) =
     Ok(table) => table
 
 -- | Apply the same verification as a wire export without building the tokens.
-pub fn verify_linked(entries : List((CoreFn, Span))) : Unit ! {Refusal} =
+pub fn verify_linked(entries : List((CoreFn, Span))) : Verified ! {Refusal} =
   let functions = map(fst, entries)
   let index = checked_index(functions)
-  let _checked = map(\(f) -> require_valid(index, f), functions)
-  ()
+  check_all(index, functions)
+  Verified(entries)
+
+fn check_all(index : FunctionIndex, fs : List(CoreFn)) : Unit ! {Refusal} =
+  match fs of
+    [] => ()
+    f :: rest =>
+      require_valid(index, f)
+      check_all(index, rest)
 
 fn require_valid(fs : FunctionIndex, f : CoreFn) : Unit ! {Refusal} =
   match verify_indexed(fs, f) of
     Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
     Ok(_) => ()
-
-fn linked_tokens(fs : FunctionIndex, f : CoreFn) : List(Json) ! {Refusal} =
-  require_valid(fs, f)
-  exec_writer(\() -> write_function(f))

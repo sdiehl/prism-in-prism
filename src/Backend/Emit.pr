@@ -6,14 +6,16 @@ import LLVM.IR (..)
 import LLVM.Builder (..)
 import Lowered (..)
 import Backend.ABI (
-  Context, context, externals, words, word, invoke_name, invoke_mode, helper,
-  parameters, cell_tag, cell_field, allocate, fill
+  Context, context, closure_tag, externals, words, word, invoke_name,
+  invoke_mode, helper, parameters, cell_tag, cell_field, allocate, fill
 )
 import Backend.Mangle (native_symbol, lambda_symbol, apply_symbol)
 import Backend.Runtime (
-  binary_op, primitive, release, builtin_call, math_declarations
+  binary_op, primitive, release, rc_guards, builtin_call, math_declarations
 )
-import Data.List (append, filter, map, range, zip, flatten)
+import Data.List (append, map, range, zip, flatten)
+import Data.Index (group_by)
+import Data.Map (map_lookup_default)
 import Data.String (str_of_char)
 import Data.Foldable (length)
 import Data.Set (set_to_list, set_from_list)
@@ -36,16 +38,21 @@ fn operand(
     Immediate(n) => word(n)
     BoxedWord(n) => invoke_name(c, "prism_box", [word(n)])
     TextLiteral(id) => PtrAsInt(literal_name(id), i64)
-    Product(tag, xs) =>
+    Product(tag, _, xs) =>
       allocate(c, "prism_alloc", [], tag, operands(c, env, xs))
     Closure(id, names) =>
       allocate(
           c,
           "prism_alloc_closure",
           [],
-          id,
+          closure_tag(c, id),
           map(\(x) -> lookup_word(env, x), names),
         )
+
+fn release_operand(input, value) =
+  match input of
+    Owned(_) => release(value)
+    Borrowed(_) => ()
 
 fn operands(c, env, xs) = map(\(x) -> operand(c, env, x), xs)
 
@@ -133,7 +140,7 @@ fn emit_term(
       let closure = emit_term(c, env, f, ContinueHere)
       let args = operands(c, env, xs)
       let result = helper(apply_symbol(length(args)), closure :: args)
-      release(c, closure)
+      release(closure)
       deliver(dest, result)
     Choose(a, y, n) =>
       let cond = icmp(IEq, operand(c, env, a), word(true_word))
@@ -141,11 +148,16 @@ fn emit_term(
         emit_term(c, env, n, dest)
     Inspect(a, arms) => inspect(c, env, operand(c, env, a), arms, dest)
     BinaryOp(op, a, b) =>
-      deliver(dest, binary_op(c, op, operand(c, env, a), operand(c, env, b)))
+      let x = operand(c, env, operand_atom(a))
+      let y = operand(c, env, operand_atom(b))
+      let result = binary_op(c, op, x, y)
+      release_operand(a, x)
+      release_operand(b, y)
+      deliver(dest, result)
     BuiltinCall(op, xs) =>
       deliver(dest, builtin_call(c, op, operands(c, env, xs)))
     Primitive(op, xs) => deliver(dest, primitive(c, op, operands(c, env, xs)))
-    Initialize(cell, Product(tag, xs)) =>
+    Initialize(cell, Product(tag, _, xs)) =>
       let p = build(Convert(IntToPtr, operand(c, env, cell), Ptr))
       deliver(dest, fill(c, p, tag, operands(c, env, xs)))
     Initialize(_, _) =>
@@ -153,7 +165,7 @@ fn emit_term(
     Recycle(x, a, rest) =>
       let token = invoke_name(c, "prism_reuse_token", [operand(c, env, a)])
       emit_term(c, (x, token) :: env, rest, dest)
-    Rebuild(x, Product(tag, xs)) =>
+    Rebuild(x, Product(tag, _, xs)) =>
       deliver(
           dest,
           allocate(
@@ -195,15 +207,16 @@ fn dispatch_arm(c, f : Lifted) =
 
 fn dispatch_body(c, fs : List(Lifted)) =
   let tag = cell_tag(c, param(0))
-  let cases = map(\(f : Lifted) -> (word(f.id), arm_label(f)), fs)
+  let cases =
+    map(\(f : Lifted) -> (word(closure_tag(c, f.id)), arm_label(f)), fs)
   finish(Switch(tag, "invalid", cases))
   map(\(f) -> dispatch_arm(c, f), fs)
   start_block("invalid")
   invoke_name(c, "prism_apply_error", [])
   finish(Unreachable)
 
-fn dispatcher(c, fs : List(Lifted), n) =
-  let applicable = filter(\(f : Lifted) -> length(f.params) == n, fs)
+fn dispatcher(c, groups, n) =
+  let applicable = map_lookup_default(n, [], groups)
   or_reject(
       define_with(
           apply_symbol(n),
@@ -229,16 +242,18 @@ fn string_data(layout : Layout, pair) =
   PlacedData(literal_name(id), Private, Constant, cell, placement)
 
 fn generate(p : Program) =
-  let c = context(p)
+  let groups = group_by(\(f : Lifted) -> length(f.params), p.lambdas)
+  let c = context(p, groups)
   let strings = map(\(pair) -> string_data(p.layout, pair), p.strings)
   let entries = map(\(f) -> direct(c, f), p.entries)
   let lambdas = map(\(f) -> lifted(c, f), p.lambdas)
   let arities = set_to_list(set_from_list(p.applications))
-  let dispatchers = map(\(n) -> dispatcher(c, p.lambdas, n), arities)
+  let dispatchers = map(\(n) -> dispatcher(c, groups, n), arities)
   ir_module("prism", flatten([
       externals(c),
       math_declarations(),
       strings,
+      rc_guards(c),
       entries,
       lambdas,
       dispatchers,

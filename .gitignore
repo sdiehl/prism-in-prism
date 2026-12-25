@@ -1,7 +1,3 @@
 /target/
 /src/Stage0.pr
 __pycache__/
-/src/Data/Worklist.pr
-/src/Data/MultiMap.pr
-/src/Data/Index.pr
-/src/Syntax

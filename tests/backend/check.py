@@ -13,7 +13,10 @@ from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-RUST = ROOT.parent / "prism"
+sys.path.insert(0, str(ROOT / "scripts"))
+from build import COMPILER, stage
+from runtime import libraries
+import seed
 TARGET = ROOT / "target" / "backend"
 EMITTER = TARGET / "emit"
 CC = os.getenv("PRISM_CC", "clang")
@@ -31,27 +34,14 @@ def run(*args, data=None, timeout=60):
 
 
 def stage_zero():
-    # Resolve the exact two archives chosen by Cargo, including custom target dirs.
-    with subprocess.Popen(
-        ["cargo", "build", "--locked", "--release", "--bin", "prism",
-         "--message-format=json-render-diagnostics"],
-        cwd=RUST, stdout=subprocess.PIPE,
-    ) as build:
-        compiler = runtime = None
-        for line in build.stdout:
-            event = json.loads(line)
-            if event["reason"] == "build-script-executed" and "prism-native" in event["package_id"]:
-                runtime = Path(event["out_dir"])
-            if event.get("executable") and event["target"]["name"] == "prism":
-                compiler = Path(event["executable"])
-        if build.wait() or not compiler or not runtime:
-            raise RuntimeError("stage zero build did not provide compiler and runtime")
-    return compiler, runtime
+    seed.verify(COMPILER)
+    runtime = TARGET / "runtime"
+    libraries(runtime)
+    return COMPILER, runtime
 
 
 def stage_sources(src):
-    shutil.copytree(ROOT / "src", src, dirs_exist_ok=True)
-    shutil.copytree(RUST / "packages/llvm/src", src, dirs_exist_ok=True)
+    stage(src)
     return src / "Emit.pr"
 
 
@@ -76,12 +66,12 @@ def capture(compiler, mode, source, level):
     return run(compiler, "dump", phase, source, "-O", level, timeout=300)
 
 
-def corpus():
+def corpus(reference):
     output = subprocess.run([
         "cargo", "test", "--locked", "--release", "--test", "native",
         "core_input::runnable_backend_manifest", "--", "--ignored", "--nocapture"
-    ], cwd=RUST, stdout=subprocess.PIPE, check=True, text=True).stdout
-    paths = [RUST / path for path in re.findall(r"\bbackend-source (.+)$", output, re.M)]
+    ], cwd=reference, stdout=subprocess.PIPE, check=True, text=True).stdout
+    paths = [reference / path for path in re.findall(r"\bbackend-source (.+)$", output, re.M)]
     count = re.search(r"\bbackend-count (\d+)", output)
     if not paths or not count or len(set(paths)) != len(paths) or len(paths) != int(count[1]):
         raise RuntimeError("missing or duplicate runnable corpus entries")
@@ -143,6 +133,7 @@ def observe(exe):
 def compare(compiler, runtime, emitter, source, level, tmp, mode):
     if source.name == "RefusalMain.pr":
         shutil.copyfile(ROOT / "src/Refusal.pr", tmp / "Refusal.pr")
+        shutil.copyfile(ROOT / "src/Reports.pr", tmp / "Reports.pr")
         source = Path(shutil.copyfile(source, tmp / source.name))
     path = tmp / "capture.json"
     path.write_bytes(capture(compiler, mode, source, level))
@@ -213,7 +204,10 @@ def main():
     parser.add_argument("-o", "--output", type=Path, help="compile one source to a native executable")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--level", choices=("0", "1", "2", "all"), default="1")
+    parser.add_argument("--reference", type=Path, help="Rust checkout for additional corpora")
     args = parser.parse_args()
+    if (args.sentinels or args.corpus) and not args.reference:
+        parser.error("--reference required for Rust corpora")
     if args.rebuild and (args.files or args.sentinels or args.corpus or args.build_only or args.output):
         parser.error("--rebuild runs only the backend fixed point")
     if args.output and (len(args.files) != 1 or args.level == "all" or args.sentinels or args.corpus or args.build_only):
@@ -230,10 +224,10 @@ def main():
         return
     files = args.files or fixtures()
     if args.corpus:
-        files.extend(corpus())
+        files.extend(corpus(args.reference))
     if args.sentinels:
-        manifest = (RUST / "tests/sentinel_corpus.txt").read_text()
-        sentinels = [RUST / row for row in manifest.splitlines() if row and not row.startswith("#")]
+        manifest = (args.reference / "tests/sentinel_corpus.txt").read_text()
+        sentinels = [args.reference / row for row in manifest.splitlines() if row and not row.startswith("#")]
         if not sentinels:
             raise RuntimeError("empty sentinel manifest")
         files.extend(sentinels)

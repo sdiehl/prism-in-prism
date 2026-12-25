@@ -23,7 +23,8 @@ let max_body = 256
 
 let max_growth = 4096
 
-fn closed(t : CoreType) = is_nil(type_parameters(t)) && is_nil(open_tails(t))
+-- | A closed worker needs neither type variables nor open effect rows.
+pub fn closed(t : CoreType) = is_nil(type_parameters(t)) && is_nil(open_tails(t))
 
 -- | Match the full instantiation. Two different row arguments have
 -- distinct calling conventions even when the result types agree.
@@ -46,17 +47,19 @@ fn unused_name(index : Map(String, Definition)) : String ! {Fresh} =
 fn consider(
   index : Map(String, Definition),
   plan : Budget,
-  key : Instance
+  key : Instance,
+  required : Bool
 ) : Budget ! {Fresh} =
-  if is_nil(key.types) && is_nil(key.rows) || plan.remaining <= 0 then
+  if (is_nil(key.types) && is_nil(key.rows)
+      || not(required) && plan.remaining <= 0) then
     plan
   elif (not(all(closed, key.types)) || not(all(\(r) -> closed(TRow(r)), key.rows))) then
     plan
-  elif length(plan.workers) >= max_workers then
+  elif not(required) && length(plan.workers) >= max_workers then
     plan
   else
     match ((map_lookup(key.target, index), worker_for(plan.workers, key))) of
-      (Some(d), None) if not(d.facts.quantified) && d.facts.cost <= max_body && d.facts.cost <= plan.remaining =>
+      (Some(d), None) if required || not(d.facts.quantified) && d.facts.cost <= max_body && d.facts.cost <= plan.remaining =>
         let w = Worker { key = key, source = d, name = unused_name(index) }
         Budget {
           workers = Cons(w, plan.workers),
@@ -69,9 +72,21 @@ pub fn discover(
   ds : List(Definition),
   index : Map(String, Definition)
 ) : List(Worker) ! {Fresh} =
+  plan_instances(ds, index, false)
+
+-- | Required evidence must not depend on an optimization budget. Only
+-- instances already present in the input participate, never cloned calls.
+pub fn resolve_instances(ds : List(Definition), index : Map(String, Definition)) =
+  plan_instances(ds, index, true)
+
+fn plan_instances(
+  ds : List(Definition),
+  index : Map(String, Definition),
+  required : Bool
+) : List(Worker) ! {Fresh} =
   let start = Budget { remaining = max_growth, workers = [] }
   let plan = foldl(
-      \(acc, d) -> foldl(\(p, key) -> consider(index, p, key), acc, reverse(d.facts.calls)),
+      \(acc, d) -> foldl(\(p, key) -> consider(index, p, key, required), acc, reverse(d.facts.calls)),
       start,
       ds,
     )

@@ -30,6 +30,8 @@ class Case:
 
 
 def language_cases(folder):
+    for name in ("derive_traverse", "nul_byte", "tensor_matmul"):
+        yield Case("tier/" + name, RUST / "tests/fixtures/tier_cross" / (name + ".pr"))
     # The stable bridge cannot validate a forall binder inside a data field.
     # Demand its precise diagnostic AND execute both independent LLVM paths.
     for name in ("list", "option", "rankn_church", "rankn_data_field", "rankn_rank3",
@@ -40,6 +42,11 @@ def language_cases(folder):
             refusal = "Core backend exited 1 codegen: invalid typed Core data declaration"
         yield Case("language/" + name, RUST / "tests/cases" / (name + ".pr"),
                    bridge_refusal=refusal)
+    for name in ("LocalOp", "GenericVisit", "Imported"):
+        yield Case("language/" + name, ROOT / "fixtures/language" / (name + ".pr"))
+    for name in ("handler_partial_forward", "deriving_plate"):
+        yield Case("language/" + name, RUST / "tests/cases/run" / (name + ".pr"))
+    yield Case("language/higher_kind", ROOT / "fixtures/core/Forwarded.pr")
     # The deck is a package entry. Both compilers need the same source roots.
     deck = folder / "deck"
     for package in ("spectra", "typst"):
@@ -49,6 +56,26 @@ def language_cases(folder):
     yield Case("language/deck", deck / "Main.pr")
     yield Case("language/imported", ROOT / "fixtures/project/Imported.pr")
     yield Case("language/variance", RUST / "tests/fixtures/language/soundness/variance_callbacks.pr")
+
+
+def mutation_cases(folder, seed):
+    """Mutate the saved two-shot handler and independently predict each trace."""
+    original = (ROOT / "fixtures/core/Choice.pr").read_text()
+    choice = "if choose() then 17 else 25"
+    clause = "k(true) + k(false)"
+    if original.count(choice) != 1 or original.count(clause) != 1:
+        raise ValueError("Choice fixture changed, review the mutation sites")
+    a, b = hashlib.sha256(str(seed).encode()).digest()[:2]
+    for name, arm, answer in (
+        ("Abort", str(a), a),
+        ("Once", "k(false)", b),
+        ("Repeat", "k(true) + k(true)", a + a),
+        ("Reverse", "k(false) - k(true)", b - a),
+        ("Shadow", "let x = k(true) in let x = x + k(false) in x", a + b),
+    ):
+        path = folder / f"Mutate{name}.pr"
+        path.write_text(original.replace(choice, f"if choose() then {a} else {b}").replace(clause, arm))
+        yield Case(f"mutation/{seed}/{name}", path, f"{answer}\n".encode(), generated=True)
 
 
 def order_cases(folder):
@@ -116,7 +143,7 @@ def fingerprint(compiler):
     digest.update(version)
     digest.update(platform.platform().encode())
     digest.update(json.dumps(sorted(BUILD_ENV.items())).encode())
-    files = [compiler, Path(__file__), ROOT / "src/Refusal.pr", ROOT / "prism.pr"]
+    files = [compiler, Path(__file__), ROOT / "src/Refusal.pr", ROOT / "src/Reports.pr", ROOT / "prism.pr"]
     for root in (ROOT / "fixtures", RUST / "lib", RUST / "runtime"):
         files.extend(sorted(p for p in root.rglob("*") if p.is_file()))
     for path in files:
@@ -206,6 +233,7 @@ def run(compiler, bridge, frontend, fixtures, groups, witness, folder, args):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-j", "--jobs", type=int, default=WORKERS)
     parser.add_argument("--installed", type=Path, help="also check both installed LLVM routes")
+    parser.add_argument("--mutation-seed", type=int, default=1)
     parser.add_argument("--cold", action="store_true", help="bypass reference cache")
     parser.add_argument("cases", nargs="*", help="fixture name, .pr path, or group")
     opts = parser.parse_args(args)
@@ -219,6 +247,9 @@ def run(compiler, bridge, frontend, fixtures, groups, witness, folder, args):
     start = monotonic()
     cases = {n: Case(n, path, value if isinstance(value, bytes) else f"{value}\n".encode()) for n, (path, value) in fixtures.items()}
     groups["fixtures"] = list(cases)
+    mutations = list(mutation_cases(folder, opts.mutation_seed))
+    groups["mutations"] = [c.name for c in mutations]
+    cases.update({c.name: c for c in mutations})
     generated = list(order_cases(folder))
     groups["order"] = [c.name for c in generated]
     cases.update({c.name: c for c in generated})

@@ -3,10 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       prism_ref:
-        description: Optional Prism branch or SHA for a candidate native bootstrap
+        description: Optional Prism branch or SHA for the differential reference
         type: string
 
 permissions:
@@ -65,6 +67,10 @@ jobs:
           sudo swapon /mnt/ci-swap
           free -h
 
+      - name: Check offline input validation and scoreboard arithmetic
+        working-directory: prism-in-prism
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+
       - name: Check source formatting
         working-directory: prism-in-prism
         run: just fmt-check
@@ -73,13 +79,19 @@ jobs:
         working-directory: prism-in-prism
         run: just lint
 
+      - name: Check cross-module duplicates
+        working-directory: prism-in-prism
+        run: just dupes
+
       - name: Run Prism and differential tests
         working-directory: prism-in-prism
         run: just test
 
       - name: Compare structured schemes with the stable compiler library
         working-directory: prism-in-prism
-        run: just schemes
+        run: |
+          just schemes
+          just diagnostic-audit
 
   native:
     name: Native bootstrap on ${{ matrix.runner }}
@@ -130,17 +142,53 @@ jobs:
         working-directory: prism
         run: cargo build --release --locked --features native --bin prism --example core-native
 
-      - name: Assemble the installed compiler
+      # Keep the installed toolchain pinned even when testing a candidate oracle.
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
+        id: stage0
+        with:
+          version: ${{ needs.pin.outputs.version }}
+
+      - name: Assemble the installed compiler outside both checkouts
         working-directory: prism-in-prism
         env:
-          CANDIDATE: ${{ inputs.prism_ref }}
+          PRISM: ${{ steps.stage0.outputs.path }}
         run: |
-          if [[ -n "$CANDIDATE" ]]; then
-            PRISM_VERSION=$("$PRISM" --version | cut -d' ' -f2)
-            export PRISM_VERSION
-          fi
-          just standalone
+          scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
+          tar -xzf "$RUNNER_TEMP/compiler.tar.gz" -C "$RUNNER_TEMP"
+          just --justfile "$RUNNER_TEMP/prism-in-prism/justfile" standalone "$PWD/target/standalone"
           cp target/standalone/bin/frontend target/prism-in-prism
+
+      - name: Replay repaired cases and run scheduled mutations
+        if: matrix.runner == 'ubuntu-24.04'
+        working-directory: prism-in-prism
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone --mutation-seed "$GITHUB_RUN_ID" mutations
+          fi
+          if [[ -d ../prism/packages/compiler-differential ]]; then
+            just replay
+            just sweep
+            if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              if [[ -f ../prism/packages/compiler-differential/tools/Observe.pr ]]; then
+                just matrix target/native-matrix
+                just llvm-audit target/native-matrix
+              else
+                just routes
+              fi
+              just campaign "$GITHUB_RUN_ID"
+            fi
+          else
+            # Older reference checkouts predate the replay package.
+            python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone FieldKeys CallbackRow
+          fi
+
+      - name: Retain minimized disagreements
+        if: failure() && matrix.runner == 'ubuntu-24.04'
+        uses: actions/upload-artifact@v7
+        with:
+          name: regression-cases
+          path: prism-in-prism/target/regressions/*.case
+          if-no-files-found: ignore
 
       - name: Check the pinned reference corpus and rejection boundary
         if: matrix.runner == 'ubuntu-24.04'
@@ -156,26 +204,20 @@ jobs:
 
       - name: Relocate and exercise the installed compiler
         working-directory: prism-in-prism
-        run: python3 tests/standalone.py target/standalone
-
-      - name: Run the compiler's tests and reproduce both executables
-        working-directory: prism-in-prism
-        env:
-          CANDIDATE: ${{ inputs.prism_ref }}
         run: |
-          export PATH="$PWD/target/standalone/bin:$PATH"
-          if [[ -n "$CANDIDATE" ]]; then
-            scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
-            tar -xzf "$RUNNER_TEMP/compiler.tar.gz" -C "$RUNNER_TEMP"
-            cd "$RUNNER_TEMP/prism-in-prism"
-          fi
-          unset PRISM PRISM_CC
-          mkdir -p target
-          prism build -O 0 -o target/frontend
-          prism test
-          prism bootstrap
+          python3 tests/standalone.py target/standalone
+          python3 tests/incremental.py target/standalone
+          python3 tests/diagnostics.py target/standalone
+          python3 tests/explanations.py target/standalone
+          python3 tests/store.py target/standalone
+
+      - name: Test offline edits and two clean fixed points
+        working-directory: prism-in-prism
+        run: python3 tests/offline.py "$RUNNER_TEMP/compiler.tar.gz" target/standalone
 
       - name: Repeat the independent Python comparison on request
         if: github.event_name == 'workflow_dispatch'
         working-directory: prism-in-prism
+        env:
+          PRISM: ${{ steps.stage0.outputs.path }}
         run: python3 scripts/native_bootstrap.py --build --repeat

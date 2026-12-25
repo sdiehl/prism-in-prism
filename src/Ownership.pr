@@ -4,7 +4,7 @@ import Ownership.Names (unique)
 import Ownership.Balance (balanced)
 import Ownership.Borrow (infer)
 import Ownership.Calls (eligible)
-import Ownership.Insert (own_entry, own_lambda)
+import Ownership.Insert (own_entry, own_lambda, Policy)
 import Ownership.Reuse (reuse)
 import Data.List (map)
 import Data.Set (set_size, set_from_list)
@@ -56,7 +56,10 @@ fn transform(mode, raw, evidence) =
       Some(names) => names
       None => eligible(p)
   let info = infer(p, candidates)
-  let owned = insert_program(info, p)
+  let owned = insert_program(
+      Policy { calls = info, arithmetic = not(mode == "conservative") },
+      p,
+    )
   let result =
     if mode == "reuse" then
       reuse_program(owned)

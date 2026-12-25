@@ -8,7 +8,7 @@ pub type Atom
   | Immediate(Int)
   | BoxedWord(Int)
   | TextLiteral(Int)
-  | Product(Int, List(Atom))
+  | Product(Int, Option((String, Int, Int)), List(Atom))
   | Closure(Int, List(String))
 
 -- | Fields without a binder retain their slot.
@@ -18,6 +18,10 @@ pub type Pattern
   | Nullable(Bool, Option(String))
   | Fields(Option(Int), List(Option(String)))
 
+-- | Arithmetic reads both words before releasing either. Only a local
+-- can supply a loan. A freshly allocated temporary always owns its word.
+pub type Operand = Owned(Atom) | Borrowed(String)
+
 -- | Ownership operations become explicit before emission.
 pub type Action
   = Yield(Atom)
@@ -26,7 +30,7 @@ pub type Action
   | Apply(Action, List(Atom))
   | Choose(Atom, Action, Action)
   | Inspect(Atom, List((Pattern, Action)))
-  | BinaryOp(String, Atom, Atom)
+  | BinaryOp(String, Operand, Operand)
   | Primitive(String, List(Atom))
   | BuiltinCall(String, List(Atom))
   | Initialize(Atom, Atom)
@@ -85,7 +89,7 @@ pub fn tagged(n : Int) = n + n + 1
 fn names(a : Atom, s : Map(String, Unit)) : Map(String, Unit) =
   match a of
     NamedLocal(x) => set_insert(x, s)
-    Product(_, xs) => foldl(\(acc, x) -> names(x, acc), s, xs)
+    Product(_, _, xs) => foldl(\(acc, x) -> names(x, acc), s, xs)
     Closure(_, xs) => foldl(\(acc, x) -> set_insert(x, acc), s, xs)
     _ => s
 
@@ -105,6 +109,12 @@ fn arm_free(arm) =
     Nullable(_, slot) => remove_field(s, slot)
     Fields(_, slots) => foldl(remove_field, s, slots)
 
+-- | Recover the value independently of its release policy.
+pub fn operand_atom(input) =
+  match input of
+    Owned(a) => a
+    Borrowed(x) => NamedLocal(x)
+
 fn free(body : Action) : Map(String, Unit) =
   match body of
     Yield(a) => names(a, set_empty)
@@ -116,7 +126,8 @@ fn free(body : Action) : Map(String, Unit) =
     Choose(a, y, n) => names(a, set_union(free(y), free(n)))
     Inspect(a, arms) =>
       foldl(\(s, arm) -> set_union(s, arm_free(arm)), names(a, set_empty), arms)
-    BinaryOp(_, a, b) => names(a, names(b, set_empty))
+    BinaryOp(_, a, b) =>
+      names(operand_atom(a), names(operand_atom(b), set_empty))
     Initialize(cell, product) => names(cell, names(product, set_empty))
     Recycle(x, a, rest) => names(a, set_delete(x, free(rest)))
     Rebuild(x, a) => set_insert(x, names(a, set_empty))

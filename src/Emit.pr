@@ -1,5 +1,5 @@
 -- | Emit LLVM for a program the reference compiler captured after effect lowering.
-import LLVM (render)
+import LLVM.Print (render)
 import LoweredWire (read_lowered, read_post_effect)
 import Ownership (own)
 import Backend.Emit (emit_module)

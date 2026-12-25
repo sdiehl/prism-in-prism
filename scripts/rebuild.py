@@ -11,7 +11,7 @@ from statistics import median
 import subprocess
 from tempfile import mkdtemp
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 
 from frozen_stage import copy_inputs, inputs, packaged, seat
 from native_bootstrap import CC, OUT, PHASES, UNITS, compare, environment, link_tools, run_stage
@@ -117,11 +117,71 @@ def trial(stage, work, tools, cc, opt, expected):
     return {"units": records, "total": totals}
 
 
+# Report competition from other builds, excluding this trial's subprocesses.
+BUILD_TOOLS = re.compile(r"(?:cargo|rustc|clang(?:\+\+)?(?:-\d+)?|ld|lld|prism|frontend|compiler|cc1|observed|plain|[a-zA-Z0-9_-]+-[a-f0-9]{16})")
+POLL_SECONDS = 2
+
+
+def competitors(table, own):
+    parents = {}
+    tasks = {}
+    for row in table.splitlines():
+        pid, parent, cpu, cmd = row.strip().split(None, 3)
+        parents[int(pid)] = int(parent)
+        name = Path(cmd).name
+        if name == "cargo" or (float(cpu) >= 1 and BUILD_TOOLS.fullmatch(name)):
+            tasks[int(pid)] = name
+
+    def related(pid):
+        while pid in parents and pid > 1:
+            if pid == own:
+                return True
+            pid = parents[pid]
+        return False
+
+    return sorted({cmd for pid, cmd in tasks.items() if not related(pid)})
+
+
+def busy():
+    table = subprocess.check_output(["ps", "-axo", "pid=,ppid=,pcpu=,comm="], text=True,
+                                    env=dict(os.environ, LC_ALL="C"))
+    return competitors(table, os.getpid())
+
+
+def monitor(stop, seen):
+    while not stop.wait(POLL_SECONDS):
+        try:
+            seen.update(busy())
+        except Exception as error:
+            seen.add(f"sampling failed: {error}")
+            return
+
+
+def quiet_trial(stage, work, tools, cc, opt, expected):
+    if jobs := busy():
+        print("waiting for", jobs, flush=True)
+        while jobs:
+            sleep(POLL_SECONDS)
+            jobs = busy()
+    stop, seen = Event(), set()
+    thread = Thread(target=monitor, args=(stop, seen))
+    thread.start()
+    try:
+        result = trial(stage, work, tools, cc, opt, expected)
+    finally:
+        stop.set()
+        thread.join()
+    seen.update(busy())
+    return result, sorted(seen)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage2", type=Path)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--opt", choices=["0", "2"], default="0")
+    parser.add_argument("--idle", action="store_true",
+                        help="wait for other builds and repeat overlapping samples")
     args = parser.parse_args()
     stage = seat(args.stage2)
     cc = shutil.which(CC)
@@ -142,13 +202,29 @@ def main():
               "cc": cc, "version": subprocess.check_output([cc, "--version"], text=True),
               "opt": opt, "expected": expected, "runs": [],
               "inputs": {str(p.relative_to(root)): tree_digest(p) for p in paths}}
-    for i in range(args.runs):
-        row = trial(stage, run / f"run-{i + 1}", tools, cc, opt, expected)
+    report.update(idle=args.idle, excluded=[])
+    attempt = 0
+    while len(report["runs"]) < args.runs:
+        attempt += 1
+        work = run / f"run-{attempt}"
+        if args.idle:
+            row, jobs = quiet_trial(stage, work, tools, cc, opt, expected)
+            if jobs:
+                print("excluded overlapping run", attempt, jobs, flush=True)
+                report["excluded"].append(dict(attempt=attempt, tools=jobs, total=row["total"]))
+                (run / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+                shutil.rmtree(work)
+                continue
+        else:
+            row = trial(stage, work, tools, cc, opt, expected)
+        row["attempt"] = attempt
         report["runs"].append(row)
         report["median"] = {key: median(r["total"][key] for r in report["runs"])
                             for key in row["total"]}
         (run / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print("median", report["median"], flush=True)
+    times = [r["total"]["seconds"] for r in report["runs"]]
+    print(f"{len(times)} runs: {min(times):.3f}..{max(times):.3f}s, median {median(times):.3f}s")
 
 
 if __name__ == "__main__":

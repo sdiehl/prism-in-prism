@@ -22,6 +22,8 @@ GENERATED = 1 << 30
 
 
 EFFECTS = {
+    "CallbackRow": "probe",
+    "FieldKeys": "row\ncolumn\nrhs\n12",
     "Masked": "1\n42", "VisitState": 42,
     "Poly": 42, "Ask": 42, "Abort": 42, "Branches": 21, "Cell": 42, "Choice": 42, "Cleanup": 0,
     "Fresh": 42, "Install": "1\n2\n42", "Once": 42, "Reader": 42,
@@ -44,7 +46,7 @@ CASES = {
     "Arithmetic": 42, "Derived": 22, "Dictionaries": 35, "Instance": 42,
     "Render": "Score { points = 42, live = true }",
     "Manual": 42, "Point": 23, "Products": 42, "Main": 42,
-    "Factorial": 720, "Generic": 40, "Identity": 17, "List": 25,
+    "Factorial": 720, "Optimization": 42, "Generic": 40, "Identity": 17, "List": 25,
     "Local": 31, "Map": 6, "Maybe": 13, "Result": 110, "Tree": 42,
     "Partial": "make\nbound\napply\n3\napply\n4", "CallOrder": "arg\nmake\napply\n3",
     "Containers": "1\n3\n1\n10\n7\ntrue",
@@ -70,6 +72,7 @@ def fixture(name):
 def effect_modules(folder):
     # Exercise the actual compiler module without maintaining a fixture copy.
     copyfile(ROOT / "src/Refusal.pr", folder / "Refusal.pr")
+    copyfile(ROOT / "src/Reports.pr", folder / "Reports.pr")
     for name in MODULES:
         path = folder / f"{name}.pr"
         copyfile(ROOT / "fixtures/effects" / path.name, path)
@@ -216,7 +219,7 @@ def check_frontend():
         assert {"$instance.plateTree.children", "$instance.plateTree.rebuild"} <= names
         path.write_text("type Tree = Tip deriving (Unknown)\nfn main() = println(1)\n")
         bad = emit(path, empty)
-        assert bad.returncode and not bad.stdout and b"unknown class in deriving" in bad.stderr, bad
+        assert bad.returncode and not bad.stdout and b"[E6017] DerivedTree: unknown derived class Unknown" in bad.stderr, bad
         # A linked Foldable function serves every instance, not only List.
         path = empty / "NonList.pr"
         path.write_text("import Data.Foldable (length)\nfn main() = println(length(Some(1)))\n")

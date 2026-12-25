@@ -1,7 +1,7 @@
 -- | Write the instances a deriving clause asks for as ordinary declarations.
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import Data.List (map, filter, append, concat_map, foldr, zip)
+import Data.List (map, filter, append, concat_map, foldr, zip, range)
 import Data.Foldable (any, length)
 import Data.String (chars, str_of_char, to_lower)
 import Data.Char (is_upper, is_lower, is_digit)
@@ -75,20 +75,15 @@ fn derived_decl(name : String, param : String, body : Sp(Expr)) : Decl =
     span = body.span
   }
 
-fn derive_indices(n : Int) : List(Int) = derive_indices_from(0, n)
-
-fn derive_indices_from(i : Int, n : Int) : List(Int) =
-  if i >= n then
-    []
-  else
-    Cons(i, derive_indices_from(i + 1, n))
+fn derive_indices(n : Int) : List(Int) = range(0, n)
 
 fn ctor_arity(c : Ctor) : Int =
   match c.shape of
     CPositional(args) => length(args)
     CRecord(fields) => length(fields)
 
-fn ctor_field_types(c : Ctor) : List(Ty) =
+-- | Constructor argument types in declaration order.
+pub fn ctor_field_types(c : Ctor) : List(Ty) =
   match c.shape of
     CPositional(args) => args
     CRecord(fields) => map(\(f : CField) -> f.ty, fields)
@@ -776,7 +771,8 @@ pub fn derive_unknown(items : List(Item), missing : List(String)) : List(String)
 
 fn certified_class(name : String) : Bool = name == "Portable"
 
-fn written_class(d : Deriving) : Bool =
+-- | Whether a deriving request has a built-in expansion.
+pub fn written_class(d : Deriving) : Bool =
   match structural_methods(d.name, 0, "", []) of
     Some(_) => true
     None =>

@@ -32,7 +32,7 @@ pub fn arguments(info : Loans, name, xs) =
 fn consume(bad, a : Atom) : Map(String, Unit) =
   match a of
     NamedLocal(x) => set_insert(x, bad)
-    Product(_, xs) => reduce(consume, bad, xs)
+    Product(_, _, xs) => reduce(consume, bad, xs)
     Closure(_, xs) => reduce(\(s, x) -> set_insert(x, s), bad, xs)
     _ => bad
 
@@ -57,6 +57,13 @@ fn constrain(info : Loans, loans, tail, bad, pair) =
       TextLiteral(_) => bad
       _ => set_insert(param, bad)
 
+-- An arithmetic read never transfers a local to the result. Constructing
+-- a temporary can still consume the values it contains.
+fn arithmetic_use(bad, input) =
+  match operand_atom(input) of
+    NamedLocal(_) => bad
+    a => consume(bad, a)
+
 fn scan(
   info : Loans,
   loans : Map(String, Unit),
@@ -68,7 +75,8 @@ fn scan(
     Yield(a) => consume(bad, a)
     Primitive(_, xs) => reduce(consume, bad, xs)
     BuiltinCall(_, xs) => reduce(consume, bad, xs)
-    Initialize(a, z) | BinaryOp(_, a, z) => consume(consume(bad, a), z)
+    Initialize(a, z) => consume(consume(bad, a), z)
+    BinaryOp(_, a, z) => arithmetic_use(arithmetic_use(bad, a), z)
     Apply(f, xs) => scan(info, loans, false, reduce(consume, bad, xs), f)
     Direct(name, xs) =>
       reduce(

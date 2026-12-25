@@ -1,5 +1,6 @@
 -- | Classify unsupported syntax and distinguish missing coverage from type errors.
 
+import Desugar (is_named)
 import Syntax.Walk (expr_children)
 import Data.Foldable (any)
 import Data.List (..)
@@ -36,13 +37,8 @@ pub fn kind_of_expr(e : Expr) : String =
       "surface-sugar"
     EPathJoin(_, _) => "surface-sugar"
     -- An argument still written by name is one its callee has no place for.
-    ECall(_, args) if any(named_argument, args) => "named-argument"
+    ECall(_, args) if any(is_named, args) => "named-argument"
     _ => "supported"
-
-fn named_argument(arg : Sp(Expr)) : Bool =
-  match arg.node of
-    EAssign(_, _) => true
-    _ => false
 
 fn first_unsupported(sp : Sp(Expr)) : Option((String, Span, String)) =
   let own = kind_of_expr(sp.node)
@@ -140,7 +136,7 @@ fn unsupported_params(params : List(Param)) : Option((String, Span, String)) =
     Some(found) => Some(found)
     None => unsupported_param_types(params)
 
-fn unsupported_param_shapes(params : List(Param)) : Option((String, Span, String)) =
+fn unsupported_param_shapes(params : List(Param)) : Option((String, Span, String)) @ bounded_stack =
   match params of
     [] => None
     p :: rest =>
@@ -315,7 +311,7 @@ fn unsupported_pat_fields(xs : List(PatField)) : Option((String, Span, String)) 
       first_some(unsupported_pat(x.pat), unsupported_pat_fields(rest))
 
 -- | Extract the expression from a guard or generator.
-pub fn qual_value(q : Qual) : Sp(Expr) =
+pub fn qual_value(q : Qual) : Sp(Expr) @ noalloc =
   match q of
     QGuard(g) => g
     QBind(_, value) => value
@@ -331,7 +327,7 @@ pub fn field_writes(updates : List(PathUpdate)) : Option(List(NamedExpr)) =
           Some(Cons(NamedExpr { name = name, value = value }, fields))
     _ => None
 
-fn supported_constraints(cs : List(Constraint)) : Bool =
+fn supported_constraints(cs : List(Constraint)) : Bool @ {bounded_stack, noalloc} =
   match cs of
     [] => true
     Constraint { ty = TyVar(_), .. } :: rest => supported_constraints(rest)
@@ -398,6 +394,13 @@ pub let index_tensor : IndexCalls =
     write = "Data.Tensor.tensor_set"
   }
 
+-- | Hidden coordinate access for named axes.
+pub let index_static_path : String = "Data.StaticTensor"
+
+-- | Private readers and writers for static tensors.
+pub let index_static : IndexCalls =
+  IndexCalls { read = "at_static", write = "static_set" }
+
 -- | The module whose private members index a grid.
 pub let index_grid_path : String = "Data.Grid"
 
@@ -432,15 +435,21 @@ pub fn index_spelling(path : String, name : String) : String = "@{path}.{name}"
 
 -- A private member is listed under the name the compiler gives it and
 -- under the name its module defines.
-fn index_member(member : String) : List(String) =
-  [index_spelling(index_grid_path, member), "{index_grid_path}.{member}"]
+fn index_member(path : String, member : String) : List(String) =
+  [index_spelling(path, member), "{path}.{member}"]
 
 -- The functions an indexed access may call, whichever container the
 -- receiver turns out to be.
 fn index_callees(pick : (IndexCalls) -> String) : List(String) =
   append(
       map(pick, index_public),
-      concat_map(\(c) -> index_member(pick(c)), index_hidden),
+      append(
+          index_member(index_static_path, pick(index_static)),
+          concat_map(
+              \(c) -> index_member(index_grid_path, pick(c)),
+              index_hidden,
+            ),
+        ),
     )
 
 fn index_readers() : List(String) =

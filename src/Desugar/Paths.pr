@@ -4,7 +4,7 @@ import Desugar.Place (
   minted, minted_pat, minted_var, minted_call, minted_param, minted_stride,
   settled, redeclared
 )
-import Data.List (map, filter, append, concat_map, zip)
+import Data.List (map, filter, append, concat_map, zip, foldl, map_accum)
 import Data.Foldable (all, any, length, elem)
 
 -- Each path expression owns the block of generated positions its own end
@@ -94,7 +94,7 @@ fn leads_with(name : String, u : PathUpdate) : Bool =
     PSCase(other) :: _ => other == name
     _ => false
 
-fn path_ends(u : PathUpdate) : Bool =
+fn path_ends(u : PathUpdate) : Bool @ noalloc =
   match u.path of
     [] => true
     _ => false
@@ -105,7 +105,10 @@ fn path_distinct(names : List(String)) : List(String) =
     name :: rest =>
       Cons(name, path_distinct(filter(\(other) -> not(other == name), rest)))
 
-fn shape_of(built : List(Built), name : String) : Option(Built) =
+fn shape_of(
+  built : List(Built),
+  name : String
+) : Option(Built) @ bounded_stack =
   match built of
     [] => None
     b :: rest =>
@@ -288,9 +291,51 @@ fn slot_written(
         ])))
       minted(EDefault(minted(ELet(old, read, stored)), minted_var(held)))
 
+-- Compound statements contain a synthetic read of the same path. Bind the
+-- keys left to right after the root, and share them between read and write.
+type Access = Access {
+  focus: Sp(Expr),
+  keys: List((String, Sp(Expr))),
+  next: Int
+}
+
+fn access_step(s : Site, a : Access, step : PathStep) : (Access, PathStep) =
+  match step of
+    PSField(label) => ({ a | focus = minted(EField(a.focus, label)) }, step)
+    PSIndex(key) =>
+      let name = path_binder(s, "key{show(a.next)}")
+      let slot = minted_var(name)
+      let read = minted(EIndex(a.focus, slot))
+      (
+          Access {
+            focus = read,
+            keys = Cons((name, key), a.keys),
+            next = a.next + 1
+          },
+          PSIndex(slot),
+        )
+    _ => (a, step)
+
+fn update_body(s : Site, root : Sp(Expr), ups : List(PathUpdate)) : Sp(Expr) =
+  match ups of
+    [
+      PathUpdate {
+        path = steps,
+        op = POSet(Sp { node = EBin(op, read, rhs), synth = true, .. }),
+      }
+    ] if read.synth =>
+      let start = Access { focus = root, keys = [], next = 0 }
+      let (a, path) =
+        map_accum(\(acc, step) -> access_step(s, acc, step), start, steps)
+      let value = minted(EBin(op, a.focus, rhs))
+      let body =
+        path_written(s, root, [PathUpdate { path = path, op = POSet(value) }])
+      foldl(\(inner, k) -> minted(ELet(fst(k), snd(k), inner)), body, a.keys)
+    _ => path_written(s, root, ups)
+
 fn path_update(s : Site, base : Sp(Expr), ups : List(PathUpdate)) : Sp(Expr) =
   let held = path_binder(s, "path")
-  minted(ELet(held, base, path_written(s, minted_var(held), ups)))
+  minted(ELet(held, base, update_body(s, minted_var(held), ups)))
 
 -- The foci a path selects, as a list.
 fn path_foci(s : Site, focus : Sp(Expr), steps : List(PathStep)) : Sp(Expr) =
@@ -318,7 +363,7 @@ fn field_binder(
   labels : List(String),
   binders : List(String),
   label : String
-) : String =
+) : String @ bounded_stack =
   match (labels, binders) of
     (l :: ls, b :: bs) =>
       if l == label then

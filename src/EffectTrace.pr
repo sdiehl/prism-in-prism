@@ -1,0 +1,147 @@
+-- | Trace checked effects before erasure. A declared row is an upper bound.
+import Core (..)
+import CoreWire (verified_entries)
+import Data.Map (map_from_list, map_lookup)
+import Data.Set (set_empty, set_member, set_insert)
+import Data.List (map, append, reverse, filter)
+import Data.Foldable (any, elem)
+import Json (Json, JArr, JObj, JBool, JInt, JStr, encode)
+import Refusal (reject)
+
+let budget = 4096
+
+type Step = Step { name: String, body: Comp, parent: Int, latent: Bool }
+
+fn matches(label, row : List(CoreEffect)) =
+  any(
+      \(e) -> match e of { NamedEffect(n, _) => n == label, OpenTail(_) => false },
+      row,
+    )
+
+fn open_row(row : List(CoreEffect)) =
+  any(\(e) -> match e of { OpenTail(_) => true, _ => false }, row)
+
+fn disposition(label, row) =
+  if matches(label, row) then
+    "required"
+  elif open_row(row) then
+    "open"
+  else
+    "absent"
+
+fn event(id, parent, name, observation, latent) =
+  let (kind, detail) = observation
+  JObj([
+      ("id", JInt(id)),
+      ("parent", JInt(parent)),
+      ("function", JStr(name)),
+      ("kind", JStr(kind)),
+      ("detail", JStr(detail)),
+      ("latent", JBool(latent)),
+    ])
+
+fn cause(c : Comp, label) =
+  match c.node of
+    Perform(r, _) if r.op.owner == label => Some(("perform", r.op.name))
+    Direct(name, _, _, _, row) if matches(label, row) || open_row(row) =>
+      Some(("call", name))
+    App(f, _) =>
+      match f.result of
+        TFunction(_, _, _, row) if matches(label, row) || open_row(row) =>
+          Some(("callback", disposition(label, row)))
+        _ => None
+    Handle(_, _, _, _, arms, forwarded, _) =>
+      if any(\(r) -> r.op.owner == label, forwarded) then
+        Some(("forwarded", label))
+      elif any(\(arm) -> arm.request.op.owner == label, arms) then
+        Some(("handled", label))
+      else
+        None
+    Mask(names, _) if elem(label, names) => Some(("mask", label))
+    BuiltinCall(op, _) if matches(label, effects_of(c)) =>
+      Some(("builtin", op.name))
+    PrintInt(_) | PrintText(_) | Newline | Trap(_) if matches(label, effects_of(c)) =>
+      Some(("primitive", label))
+    _ => None
+
+type Walk = Walk {
+  pending: List(Step),
+  seen: Map((String, Bool), Unit),
+  events: List(Json),
+  next: Int
+}
+
+fn advance(
+  w : Walk,
+  index : Map(String, CoreFn),
+  label : String,
+  fuel : Int
+) : (List(Json), Bool) =
+  match w.pending of
+    [] => (w.events, false)
+    _ if fuel == 0 => (w.events, true)
+    item :: rest =>
+      let c = item.body
+      let (events, parent, next) =
+        match cause(c, label) of
+          None => (w.events, item.parent, w.next)
+          Some((kind, detail)) =>
+            let e =
+              event(w.next, item.parent, item.name, (kind, detail), item.latent)
+            (Cons(e, w.events), w.next, w.next + 1)
+      let latent =
+        match c.node of
+          Lam(_, _, _) | Return(_) => true
+          _ => item.latent
+      let children = map(
+          \(b) -> Step { name = item.name, body = b, parent = parent, latent = latent },
+          nested_comps(c),
+        )
+      let (pending, seen) =
+        match c.node of
+          Direct(n, _, _, _, _) if parent == w.next && not(set_member((n, latent), w.seen)) =>
+            match map_lookup(n, index) of
+              Some(f) =>
+                let child = Step {
+                  name = n,
+                  body = f.body,
+                  parent = parent,
+                  latent = latent
+                }
+                (Cons(child, rest), set_insert((n, latent), w.seen))
+              None => (rest, w.seen)
+          _ => (rest, w.seen)
+      let more = append(children, pending)
+      advance(
+          Walk { pending = more, seen = seen, events = events, next = next },
+          index,
+          label,
+          fuel - 1,
+        )
+
+-- | Follow direct calls once per context. Preserve open tails and handlers.
+pub fn trace_effect(verified, name, label) =
+  let entries = verified_entries(verified)
+  let index = map_from_list(map(\(p) -> (fst(p).name, fst(p)), entries))
+  let Some(f) = map_lookup(name, index) else reject("unknown function {name}")
+  let [(_, span)] = filter(\(p) -> fst(p).name == name, entries)
+  else
+    reject("ambiguous function {name}")
+  let first = Step { name = name, body = f.body, parent = 0, latent = false }
+  let root = event(0, -1, name, ("row", disposition(label, f.row)), false)
+  let w = Walk {
+    pending = [first],
+    seen = set_insert((name, false), set_empty),
+    events = [root],
+    next = 1
+  }
+  let (rows, truncated) = advance(w, index, label, budget)
+  encode(JObj([
+      ("format", JStr("prism-why-effect-v1")),
+      ("function", JStr(name)),
+      ("effect", JStr(label)),
+      ("row", JStr(disposition(label, f.row))),
+      ("span", JArr([JInt(span.lo), JInt(span.hi)])),
+      ("truncated", JBool(truncated)),
+      ("steps", JArr(reverse(rows))),
+    ]))

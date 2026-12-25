@@ -3,7 +3,8 @@
 import Control.Fresh (Fresh)
 import Core (..)
 import Data.List (..)
-import Data.String (starts_with, ends_with, str_slice)
+import Data.String (str_slice)
+import Data.Map (map_from_list, map_lookup)
 import Data.Foldable (length, elem)
 import Data.Name (bound_name)
 import Elaborate.Build (
@@ -104,8 +105,34 @@ pub fn obligations(rules : List(Rule), g : Goal) : List(Need) ! {Refusal} =
     Some(m) => [Need(m, t)]
     None => custom_needs(rules, g, t)
 
+-- A class A.B@C makes both A.key and A.B.key visible to importers.
+-- Slice only at ASCII separators, even when the owner contains Unicode.
+fn qualified(cls : String, key : String, method : DictMethod, i : Int) =
+  if i == byte_len(cls) then
+    []
+  else
+    let c = byte_at(cls, i)
+    if c == ord('.') || c == ord('@') then
+      let owner = str_slice(cls, 0, i)
+      Cons(("{owner}.{key}", method), qualified(cls, key, method, i + 1))
+    else
+      qualified(cls, key, method, i + 1)
+
+fn spellings(r : Rule) =
+  match r.method of
+    Custom(cls, key, _, _, _) =>
+      Cons((key, r.method), qualified(cls, key, r.method, 0))
+    _ => []
+
+-- | Index spellings once per module. The first rule wins each collision.
+pub fn method_index(rules : List(Rule)) =
+  map_from_list(reverse(concat_map(spellings, rules)))
+
 -- | Resolve a source method name against the available rules.
-pub fn named_method(rules : List(Rule), name : String) : Option(DictMethod) =
+pub fn named_method(
+  methods : Map(String, DictMethod),
+  name : String
+) : Option(DictMethod) =
   if name == "eq" then
     Some(EqualTo)
   elif name == "cmp" then
@@ -113,22 +140,7 @@ pub fn named_method(rules : List(Rule), name : String) : Option(DictMethod) =
   elif name == "show" then
     Some(Render)
   else
-    match (filter(
-          \(r) -> match r.method of { Custom(cls, key, _, _, _) => method_spelling(cls, key, name), _ => false },
-          rules,
-        )) of
-      r :: _ => Some(r.method)
-      [] => None
-
--- An importer spells a method with the module of its class in front.
-fn method_spelling(cls : String, key : String, name : String) : Bool =
-  if key == name then
-    true
-  elif ends_with(".{key}", name) then
-    let owner = str_slice(name, 0, byte_len(name) - byte_len(key) - 1)
-    starts_with("{owner}.", cls) || starts_with("{owner}@", cls)
-  else
-    false
+    map_lookup(name, methods)
 
 -- | Find a method of a named class among the available rules.
 pub fn class_method(

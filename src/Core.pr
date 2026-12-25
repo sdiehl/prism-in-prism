@@ -35,6 +35,7 @@ pub type CoreType
 
 -- | Constructor tag and field order within a nominal type.
 pub type Variant = Variant {
+  origin: Option((String, Int, Int)),
   symbol: String,
   name: String,
   labels: List(String),
@@ -280,7 +281,10 @@ fn row_tails(row : List(CoreEffect)) : List(Int) =
       row,
     )
 
-fn replacement(n : Int, env : List((Int, CoreType))) : CoreType =
+fn replacement(
+  n : Int,
+  env : List((Int, CoreType))
+) : CoreType @ bounded_stack =
   match env of
     [] => TParam(n)
     (k, ty) :: rest =>
@@ -322,7 +326,7 @@ pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
 pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
 
 -- | Whether an operator answers with a truth value.
-pub fn is_comparison(op : IntOp) : Bool =
+pub fn is_comparison(op : IntOp) : Bool @ noalloc =
   match op of
     IntEq | IntLt | IntNe | IntLe | IntGe | IntGt => true
     IntAdd | IntSub | IntMul | IntDiv | IntRem => false
@@ -505,6 +509,18 @@ pub fn effects_of(c : Comp) : List(CoreEffect) =
     Trap(_) => [NamedEffect("Exn", [])]
     _ => []
 
+-- | Rows for consecutive Bind nodes in prefix order. Fold from the right
+-- because row merging preserves the order of equal labels.
+pub fn bind_rows(c : Comp) : List(List(CoreEffect)) = snd(binding_rows(c))
+
+fn binding_rows(c : Comp) : (List(CoreEffect), List(List(CoreEffect))) =
+  match c.node of
+    Bind(first, _, rest) =>
+      let (tail, rows) = binding_rows(rest)
+      let row = merge_rows(effects_of(first), tail)
+      (row, Cons(row, rows))
+    _ => (effects_of(c), [])
+
 effect InvalidCore
   never reject_core(CoreError) : a
 
@@ -663,9 +679,25 @@ fn arguments(
     _ => reject_core(WrongArity)
 
 fn check_comp(scope : Scope, c : Comp) : CoreType ! {InvalidCore} =
+  match c.node of
+    Bind(_, _, _) => check_sequence(scope, c, bind_rows(c))
+    _ => check_sequence(scope, c, [])
+
+fn check_sequence(
+  scope : Scope,
+  c : Comp,
+  rows : List(List(CoreEffect))
+) : CoreType ! {InvalidCore} =
   check_type_rows(scope, c.result)
-  check_row(scope, effects_of(c))
-  let actual = node_type(scope, c.result, c.node)
+  let actual =
+    match (c.node, rows) of
+      (Bind(first, x, body), row :: rest) =>
+        check_row(scope, row)
+        expect_type(x.ty, check_comp(scope, first))
+        check_sequence(extend(scope, x), body, rest)
+      _ =>
+        check_row(scope, effects_of(c))
+        node_type(scope, c.result, c.node)
   match c.node of
     Lam(_, _, _) => expect_answer(TThunk(c.result), TThunk(actual))
     _ => expect_type(c.result, actual)

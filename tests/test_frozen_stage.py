@@ -3,10 +3,11 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from frozen_stage import copy_inputs, seat
-from rebuild import COUNTERS, worker_counts
+from rebuild import COUNTERS, competitors, quiet_trial, worker_counts
 
 
 class FrozenStage(unittest.TestCase):
@@ -25,6 +26,25 @@ class FrozenStage(unittest.TestCase):
         (where / "compiler").write_text("compiler")
         (where / "src/Main.pr").write_text("main")
         return where
+
+    def test_external_builds(self):
+        processes = """10 1 0.0 python3
+11 10 0.0 bin/compiler
+12 11 96.0 bin/frontend
+13 10 88.0 /opt/tools/clang-22
+14 1 0.0 /usr/bin/cargo
+15 14 90.0 /tool chain/rustc
+16 1 12.0 /opt/bin/prism
+17 14 98.0 /build/out/tooling-8c85968a9c2cf2fd
+"""
+        self.assertEqual(competitors(processes, 10), ["cargo", "prism", "rustc", "tooling-8c85968a9c2cf2fd"])
+
+    def test_quiet_trial_waits_and_flags_overlap(self):
+        with patch("rebuild.busy", side_effect=[["rustc"], [], ["clang"]]), \
+                patch("rebuild.sleep") as pause, patch("rebuild.trial", return_value="matched"):
+            result, jobs = quiet_trial(self.stage, self.live, None, None, None, {})
+        pause.assert_called_once()
+        self.assertEqual((result, jobs), ("matched", ["clang"]))
 
     def test_package(self):
         package = self.tool(self.stage / "prism-in-prism")

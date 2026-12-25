@@ -31,6 +31,10 @@ pub fn operands(
 ) : Comp ! {Fresh, Refusal} =
   let slots = map(\(arg) -> local("arg", arg.result), args)
   let body = finish(map(use_local, slots))
+  bind_operands(args, slots, body)
+
+-- | Bind already allocated slots in source order, including partially applied calls.
+pub fn bind_operands(args : List(Comp), slots : List(Local), body : Comp) =
   foldr(
       \(pair, rest) -> bind_result(fst(pair), snd(pair), rest),
       body,
@@ -138,7 +142,7 @@ pub fn generalized(want : CoreType, c : Comp) : Comp ! {Fresh, Refusal} =
         _ => reject("unsupported polymorphic argument")
     _ => c
 
-fn result_of(fn_ty : CoreType) : CoreType =
+fn result_of(fn_ty : CoreType) : CoreType @ noalloc =
   match fn_ty of
     TFunction(_, _, answer, _) => answer
     _ => fn_ty

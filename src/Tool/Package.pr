@@ -334,7 +334,8 @@ fn placed(dir : String, rel : String) : String =
     (Ok(base), Ok(inner)) => path_str(join(base, inner))
     _ => "{dir}/{rel}"
 
-fn folder(file : String) : String =
+-- | Directory containing a source or manifest, defaulting to the working directory.
+pub fn folder(file : String) : String =
   match path(file) of
     Ok(p) =>
       match parent(p) of

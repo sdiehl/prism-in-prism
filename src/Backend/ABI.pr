@@ -4,15 +4,19 @@
 -- lint: allow-file(L0106)
 import LLVM.IR (..)
 import LLVM.Builder (..)
-import Lowered (Layout, Program, Entry)
+import Lowered (Layout, Program, Entry, Lifted)
 import Backend.Mangle (native_symbol)
-import Data.Map (map_lookup, map_from_list)
-import Data.List (map, replicate, range, zip, append)
+import Data.Map (map_lookup, map_from_list, map_values, map_size)
+import Data.List (map, replicate, range, zip, append, flatten, map_accum)
 import Data.Foldable (length)
 import Refusal (reject)
 
 -- | Physical function declarations, including forward references.
-pub type Context = Context { layout: Layout, functions: Map(String, Signature) }
+pub type Context = Context {
+  layout: Layout,
+  functions: Map(String, Signature),
+  tags: Map(Int, Int)
+}
 
 fn physical(s) =
   if s == "Word" then
@@ -35,11 +39,25 @@ pub fn words(n) = signature(i64, replicate(n, i64))
 
 fn entry(f : Entry) = (native_symbol(f.name), words(length(f.params)))
 
--- | Bind the same signatures at declarations and calls.
-pub fn context(p : Program) =
+-- Keep symbolic IDs stable. Each arity gets a disjoint, contiguous range
+-- so a wrong-arity application still reaches the invalid switch arm.
+fn number(tag, f : Lifted) = (tag + 1, (f.id, tag))
+
+-- | Bind the same signatures and closure tags at definitions and uses.
+pub fn context(p : Program, groups : Map(Int, List(Lifted))) =
+  let (next, pairs) = map_accum(number, 1, flatten(map_values(groups)))
+  let tags = map_from_list(pairs)
+  if not(map_size(tags) == next - 1) then
+    reject("duplicate lifted function")
   let declarations = map(prototype, p.layout.runtime)
   let all = append(map(entry, p.entries), declarations)
-  Context { layout = p.layout, functions = map_from_list(all) }
+  Context { layout = p.layout, functions = map_from_list(all), tags = tags }
+
+-- | Runtime discriminant shared by closure construction and application.
+pub fn closure_tag(c : Context, id) =
+  match map_lookup(id, c.tags) of
+    Some(tag) => tag
+    None => invalid_ir("unknown lifted function {id}")
 
 -- | External runtime declarations.
 pub fn externals(c : Context) =

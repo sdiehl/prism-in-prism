@@ -271,7 +271,7 @@ fn relayed(p : Param) : Bool =
     Some(TyUsage(TyFun(_, _, _), facts)) => string_member(portable_fact, facts)
     _ => false
 
-fn immediate(v : Sp(Expr)) : Bool =
+fn immediate(v : Sp(Expr)) : Bool @ noalloc =
   match v.node of
     EInt(_, _) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EStr(_) => true
     _ => false
@@ -341,8 +341,9 @@ fn judge_sent(
         match admitted_at(granted, body, arg) of
           Some(found) => found
           None => granted
-      let _judged = map(\(held) -> judge_held(world, ok, held), locals)
-      ()
+      handle map(\(held) -> judge_held(world, ok, held), locals) with
+        never tc_abort(err) => fail_at("E6060", arg.span, show(err))
+        return _ => ()
     _ => tc_fail(Mismatch(written_closure, "a computed closure"))
 
 fn carried_item(ev : Evidence) : List((Sp(Expr), List((String, VTy)))) =

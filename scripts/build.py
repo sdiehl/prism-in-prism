@@ -1,5 +1,6 @@
 """Build the frontend and the native driver with the reference compiler."""
 from pathlib import Path
+import seed
 import os
 import shutil
 import subprocess
@@ -10,17 +11,18 @@ RUST = ROOT.parent / "prism"
 OUT = ROOT / "target/native"
 DRIVER = OUT / "driver"
 FRONT = ROOT / "target/prism-in-prism"
-COMPILER = Path(os.environ.get("PRISM", RUST / "target/release/prism")).resolve()
+COMPILER = Path(shutil.which(os.environ.get("PRISM", "prism")) or "prism").resolve()
 
 
 def stage(src):
-    """Copy the compiler sources and the LLVM printer into one directory."""
-    shutil.copytree(ROOT / "src", src)
-    shutil.copytree(RUST / "packages/llvm/src", src, dirs_exist_ok=True)
+    """Copy the compiler sources and the pinned packages into one directory."""
+    shutil.copytree(ROOT / "src", src, dirs_exist_ok=True)
+    seed.packages(src)
 
 
 def build():
     """Build each unit where it stands: the manifest names what it imports."""
+    seed.verify(COMPILER)
     OUT.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=OUT) as folder:
         units = [("Driver.pr", DRIVER), ("Main.pr", FRONT)]

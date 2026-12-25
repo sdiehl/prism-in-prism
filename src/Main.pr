@@ -1,19 +1,22 @@
+import Reports (problem, render_problem)
+import Policy (Standard, parse_level)
 import Refusal (Refusal, attempt, or_reject, reject)
 import Data.Result (map_err)
 import Tool.Suite (suite)
 import Data.String (str_join, starts_with)
-import Parser (surface, parse_source_items)
+import Parser (surface, parse_source_items, parse_checked)
 import Resolve (Search, read_sources)
 import Infer (infer_sources)
 import Coverage (
-  Report, ReportMode, CheckOnly, ParseOnly, ShowTypes, CheckCoverage,
-  ShowSchemes, EmitCore, CoreCoverage, EmitTrace, EmitOptimized, EmitNative,
-  EmitGeneral, LowerOnly, GeneralOnly, EmitConfig
+  Report, ReportMode, CheckOnly, CheckJson, ParseOnly, ShowTypes, CheckCoverage,
+  ShowSchemes, TraceEffect, EmitCore, CoreCoverage, EmitTrace, EmitOptimized,
+  EmitNative, AllocationSites, EmitSelected, EmitConfig
 )
 import Configure (entry_declared, with_codec)
 import Primitives (primitive_signatures, primitive_names)
 import Data.List (map, filter)
 import Data.Foldable (length, any)
+import Incremental (incremental, why_rebuild)
 
 fn report_failure(message : String) =
   eprintln(message)
@@ -35,9 +38,9 @@ fn check_source(
   if mode == EmitConfig then
     or_reject(entry_declared(items))
     let encoding = or_reject(parse_source_items(with_codec(text)))
-    check_items(file, lib, encoding, mode)
+    check_items((file, text), lib, encoding, mode)
   else
-    check_items(file, lib, items, mode)
+    check_items((file, text), lib, items, mode)
 
 fn check_items(file, lib : Search, items, mode) =
   let prelude = "{lib.library}/prelude.pr"
@@ -93,11 +96,13 @@ let reports : List((String, ReportMode)) =
       ("core-coverage", CoreCoverage),
       ("trace", EmitTrace),
       ("optimized", EmitOptimized),
-      ("native", EmitNative),
-      ("lowered", LowerOnly),
-      ("lowered-general", GeneralOnly),
+      ("sites", AllocationSites(Standard, true)),
+      ("sites-general", AllocationSites(Standard, false)),
+      ("native", EmitNative(Standard, true, true)),
+      ("lowered", EmitNative(Standard, true, false)),
+      ("lowered-general", EmitNative(Standard, false, false)),
       ("check", CheckOnly),
-      ("native-general", EmitGeneral),
+      ("native-general", EmitNative(Standard, false, true)),
       ("config", EmitConfig),
     ]
 
@@ -108,7 +113,7 @@ fn report_mode(command : String) =
     p :: _ => snd(p)
     [] => ShowTypes
 
-fn test_module(file, lib, roots : List(String)) =
+fn test_module(file, lib, roots : List(String), mode) =
   let items = parse_source_items(read_file(file))?
   let (names, program) = suite(items)?
   match names of
@@ -119,7 +124,9 @@ fn test_module(file, lib, roots : List(String)) =
           "src/TestEntry.pr"
         else
           file
-      let report = attempt(\() -> check_items(entry, Search(lib, roots), program, LowerOnly))?
+      let report = attempt(
+          \() -> check_items((entry, read_file(file)), Search(lib, roots), program, mode),
+        )?
       if report.complete then
         let header = str_join(",", names)
         Ok("{header}\n{report.text}")
@@ -139,18 +146,73 @@ fn package_roots(rest : List(String)) : Option((List(String), String)) =
         None => None
     _ => None
 
-fn test_suite(lib : String, rest : List(String)) =
+fn test_suite(lib : String, rest : List(String), mode) =
   match package_roots(rest) of
     None => report_failure(usage)
     Some((dirs, file)) =>
-      match test_module(file, lib, dirs) of
+      match test_module(file, lib, dirs, mode) of
         Ok(output) => print(output)
         Err(message) => report_failure("{file}: {message}")
 
+fn configured(cmd, level, lib, rest) =
+  if cmd == "test-suite" || cmd == "test-suite-general" then
+    test_suite(lib, rest, EmitNative(level, cmd == "test-suite", false))
+  else
+    let Some((dirs, path)) = package_roots(rest) else report_failure(usage)
+    let mode =
+      match report_mode(cmd) of
+        EmitNative(_, fast, save) => EmitNative(level, fast, save)
+        AllocationSites(_, fast) => AllocationSites(level, fast)
+        EmitCore => EmitSelected(level)
+        _ => report_failure(usage)
+    process_file(path, Some(Search(lib, dirs)), mode)
+
+fn check_cached(cmd, lib, rest, place) =
+  let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
+  let search = Search(lib, dirs)
+  let result =
+    if cmd == "check-cached" then
+      incremental(file, search, wired_types, place)
+    else
+      why_rebuild(file, search, wired_types, place, cmd == "why-rebuild-json")
+  match result of
+    Err(msg) => report_failure("{file}: {msg}")
+    Ok(stats) => print(stats)
+
+fn check_json(lib, rest) =
+  let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
+  let text = read_file(file)
+  match parse_checked(text) of
+    Err(fault) => print(render_problem(fault, [("", file, text)], true))
+    Ok(items) =>
+      let result = attempt(
+          \() -> check_items((file, text), Search(lib, dirs), items, CheckJson),
+        )
+      match result of
+        Err(msg) => print(render_problem(problem("check", msg), [], true))
+        Ok(report) =>
+          let output =
+            if report.complete then
+              "[]"
+            else
+              report.text
+          print(output)
+
 fn main() =
   match args() of
+    cmd :: name :: label :: flag :: lib :: rest if cmd == "why-effect" && flag == "--lib" =>
+      let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
+      process_file(file, Some(Search(lib, dirs)), TraceEffect(name, label))
+    cmd :: flag :: place :: libflag :: lib :: rest if (cmd == "check-cached" || cmd == "why-rebuild" || cmd == "why-rebuild-json") && flag == "--receipt" && libflag == "--lib" =>
+      check_cached(cmd, lib, rest, place)
+    cmd :: flag :: lib :: rest if cmd == "check-json" && flag == "--lib" =>
+      check_json(lib, rest)
+    cmd :: opt :: value :: flag :: lib :: rest if opt == "--opt" && flag == "--lib" =>
+      match parse_level(value) of
+        Some(level) => configured(cmd, level, lib, rest)
+        None => report_failure(usage)
     cmd :: flag :: lib :: rest if cmd == "test-suite" && flag == "--lib" =>
-      test_suite(lib, rest)
+      test_suite(lib, rest, EmitNative(Standard, true, false))
     [flag] if flag == "--primitives" => print_primitives()
     [path] => process_file(path, None, ShowTypes)
     [command, path] if is_report(command) =>

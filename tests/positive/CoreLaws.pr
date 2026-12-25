@@ -136,3 +136,14 @@ test fn duplicate_and_unknown_signatures() =
       Err(UnknownFunction("missing")),
       verify_in([f], entry(int_result(Direct("missing", [], [], [], [])))),
     )
+
+test fn bind_rows_match_independent_suffixes() =
+  let io = NamedEffect("IO", [])
+  let state = NamedEffect("State", [TInt])
+  let step = int_result(Direct("step", [], [], [], [state, io]))
+  let last = int_result(Direct("end", [], [], [], [io]))
+  let x = run_fresh(\() -> local("x", TInt))
+  let tail = int_result(Bind(step, x, last))
+  let chain = int_result(Bind(last, x, tail))
+  expect_equal([effects_of(chain), effects_of(tail)], bind_rows(chain))
+  expect_equal([], bind_rows(last))

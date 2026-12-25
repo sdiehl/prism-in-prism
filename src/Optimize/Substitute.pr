@@ -30,6 +30,7 @@ pub type Scope = Scope {
   locals: Map(Name(LocalSpace), Replacement),
   types: List((Int, CoreType)),
   rows: List((Int, List(CoreEffect))),
+  methods: Map(Name(LocalSpace), (String, List(CoreType), Bool)),
   callbacks: Map(Name(LocalSpace), Unit),
   available: List(Available)
 }
@@ -50,6 +51,7 @@ pub fn scope(
     types = [],
     rows = [],
     callbacks = set_empty,
+    methods = map_empty,
     available = []
   }
 

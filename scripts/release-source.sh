@@ -1,6 +1,5 @@
 #!/bin/bash
-# Prepare compiler sources for the matching offline installation. The working
-# manifest continues to follow the sibling LLVM package during development.
+# Package a working source tree, including the generated stage-zero version.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 if [[ $# != 1 || -e "$1" ]]; then
@@ -10,13 +9,11 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/prism-in-prism"
-git -C "$repo" archive HEAD | tar -xf - -C "$work/prism-in-prism"
-compiler=${PRISM:-"$repo/../prism/target/release/prism"}
-if [[ "$compiler" != /* ]]; then compiler=$(pwd)/$compiler; fi
 (
-    cd "$work/prism-in-prism"
-    "$compiler" pkg vendor llvm "$repo/../prism/packages/llvm"
-    test -s prism.lock
-    test -d vendor
-)
+    cd "$repo"
+    just stage0 >&2
+    COPYFILE_DISABLE=1 tar --exclude=__pycache__ --exclude='*.pyc' -cf - \
+      README.md LICENSE prism-version prism.pr prism.lock justfile vendor/*.bundle \
+      vendor/seed.tar.gz src tests fixtures scripts assets benches
+) | tar -xf - -C "$work/prism-in-prism"
 COPYFILE_DISABLE=1 tar -czf "$1" -C "$work" prism-in-prism

@@ -30,7 +30,10 @@ pub type AnnotationNames = AnnotationNames {
 -- immutable environment without occupying a source name.
 
 -- | Look up an annotation’s type variable by source name.
-pub fn tyname_get(name : String, names : List((String, VTy))) : Option(VTy) =
+pub fn tyname_get(
+  name : String,
+  names : List((String, VTy))
+) : Option(VTy) @ bounded_stack =
   match names of
     [] => None
     (key, value) :: rest =>
@@ -40,7 +43,10 @@ pub fn tyname_get(name : String, names : List((String, VTy))) : Option(VTy) =
         tyname_get(name, rest)
 
 -- | Look up an annotation’s row variable by source name.
-pub fn rowname_get(name : String, names : List((String, Tail))) : Option(Tail) =
+pub fn rowname_get(
+  name : String,
+  names : List((String, Tail))
+) : Option(Tail) @ bounded_stack =
   match names of
     [] => None
     (key, value) :: rest =>
@@ -64,7 +70,7 @@ type AnnotationScope = AnnotationScope {
   substitutions: List((String, Ty))
 }
 
-fn synonym(item : Item) : Bool =
+fn synonym(item : Item) : Bool @ noalloc =
   match item of
     ISynonym { .. } => true
     _ => false
@@ -223,12 +229,12 @@ fn decl_entry(item : Item, data : AnnotationScope) : List((Decl, Bool)) =
 -- | Extract data declarations from the module items.
 pub fn item_data(items : List(Item)) : List(Item) = filter(is_data_item, items)
 
-fn is_data_item(item : Item) : Bool =
+fn is_data_item(item : Item) : Bool @ noalloc =
   match item of
     IData { .. } => true
     _ => false
 
-fn has_row_kind(kinds : List(Kind)) : Bool =
+fn has_row_kind(kinds : List(Kind)) : Bool @ {bounded_stack, noalloc} =
   match kinds of
     [] => false
     KShape :: _rest => true
@@ -380,15 +386,22 @@ pub fn annot_ty_of(
           map(\(field) -> annot_ty_of(field.ty, names, rows), fields),
         )
 
+fn annotation_labels(
+  row : Syntax.Ast.Row,
+  names : List((String, VTy)),
+  rows : List((String, Tail))
+) : List(Label) ! {Fresh, Solve(Sol), TcFail} =
+  map(
+      \(label) -> Label { name = nominal_name(label.name, names), args = map(\(t) -> annot_ty_of(t, names, rows), label.args) },
+      row.labels,
+    )
+
 fn annot_row_of(
   row : Syntax.Ast.Row,
   names : List((String, VTy)),
   rows : List((String, Tail))
 ) : Solve.Row ! {Fresh, Solve(Sol), TcFail} =
-  let labels = map(
-      \(label) -> Label { name = nominal_name(label.name, names), args = map(\(t) -> annot_ty_of(t, names, rows), label.args) },
-      row.labels,
-    )
+  let labels = annotation_labels(row, names, rows)
   match row.tail of
     None => row_closed(labels)
     Some(name) =>
@@ -407,12 +420,7 @@ pub fn declared_row_of(
   names : List((String, VTy)),
   rows : List((String, Tail))
 ) : Solve.Row ! {Fresh, Solve(Sol), TcFail} =
-  row_closed(
-      map(
-          \(label) -> Label { name = nominal_name(label.name, names), args = map(\(t) -> annot_ty_of(t, names, rows), label.args) },
-          row.labels,
-        ),
-    )
+  row_closed(annotation_labels(row, names, rows))
 
 -- | An omitted trailing phantom in a stored field cannot be generalized
 -- over the enclosing datatype. Pin it to the same default as the prelude.
@@ -527,7 +535,7 @@ fn ctors_of_item(
       map(\(c) -> bind_ctor_rows(c, rows), cs)
     _ => []
 
-fn is_row_kind(k : Kind) : Bool =
+fn is_row_kind(k : Kind) : Bool @ noalloc =
   match k of
     KShape => true
     KRow => true
@@ -598,7 +606,10 @@ fn ctor_info(
   }
 
 -- | Extend the environment with constructor schemes.
-pub fn ctor_env(ctors : List(CtorInfo), env : List(EnvEntry)) : List(EnvEntry) =
+pub fn ctor_env(
+  ctors : List(CtorInfo),
+  env : List(EnvEntry)
+) : List(EnvEntry) @ bounded_stack =
   match ctors of
     [] => env
     info :: rest =>
@@ -737,7 +748,7 @@ pub fn operation_declared(
     (_effect, op) :: rest => op == name || operation_declared(name, rest)
 
 -- | Return the first available result in order.
-pub fn first_some(x : Option(a), y : Option(a)) : Option(a) =
+pub fn first_some(x : Option(a), y : Option(a)) : Option(a) @ noalloc =
   match x of
     Some(_) => x
     None => y

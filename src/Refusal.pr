@@ -1,12 +1,24 @@
 -- | Stop at the first source error within one checking boundary. Solver
 -- errors stay structured until the caller chooses how to report them.
+import Reports (Problem, problem)
+
+-- | Abort with a structured problem or a legacy message.
 pub effect Refusal
   never reject(String) : a
+  never refuse(Problem) : a
+
+-- | Retain source locations across a checking boundary.
+pub fn capture_problem(action : () -> a ! {Refusal | e}) : Result(a, Problem) ! { | e} =
+  handle action() with
+    never reject(msg) => Err(problem("check", msg))
+    never refuse(p) => Err(p)
+    return value => Ok(value)
 
 -- | Return the first refusal as an error.
 pub fn attempt(action : () -> a ! {Refusal | e}) : Result(a, String) ! { | e} =
   handle action() with
     never reject(msg) => Err(msg)
+    never refuse(p) => Err(p.message)
     return value => Ok(value)
 
 -- | Propagate an error through the surrounding refusal handler.

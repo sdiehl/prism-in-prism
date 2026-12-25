@@ -116,8 +116,13 @@ pub fn traversal(
     span = span
   }
 
-fn active(plan : Traversal) =
+-- | Whether the visitor can be called for this datatype.
+pub fn active(plan : Traversal) =
   not(is_nil(plan.workers)) || elem(plan.target, plan.root.fields)
+
+-- | Look up a derived traversal by its nominal receiver.
+pub fn traversal_for(plans : List(Traversal), owner : String) =
+  filter(\(p) -> p.target == TData(owner, map(TParam, p.params)), plans)
 
 -- | Invoke a visitor at a recursive field.
 pub fn visit_call(
@@ -126,8 +131,7 @@ pub fn visit_call(
   visitor : Comp
 ) : Comp ! {Fresh, Refusal} =
   let TData(owner, args) = node.result else reject("expected Traverse receiver")
-  let [plan] =
-    filter(\(p) -> p.target == TData(owner, map(TParam, p.params)), plans)
+  let [plan] = traversal_for(plans, owner)
   else
     reject("missing Traverse for {owner}")
   let TThunk(TFunction([], [input], result, row)) = visitor.result

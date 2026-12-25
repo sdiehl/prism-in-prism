@@ -369,7 +369,11 @@ fn span_end(lo : Int, hi : Int, n : Int) : Int ! {Halt} =
   else
     halt(Trapped("range {lo} to {hi} is outside a length of {n}"))
 
-fn joined(items : Array(Datum), i : Int, out : Buf) : String ! {Halt} =
+fn joined(
+  items : Array(Datum),
+  i : Int,
+  out : Buf
+) : String @ bounded_stack ! {Halt} =
   if i >= array_len(items) then
     string_of_buf(out)
   else

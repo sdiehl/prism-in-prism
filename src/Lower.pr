@@ -1,7 +1,7 @@
 -- | Reify checked Core into the post-effect input of the ownership pass.
 import Core (..)
 import Optimize.Facts (inspect)
-import Lower.Analysis (Analysis, analyze, unknown, direct)
+import Lower.Analysis (Analysis, analyze_with, unknown, direct)
 import Lower.Resume (Tail, Answer, Before, strict, tail_resume)
 import Lower.Terms (
   node, term, ref, number, flag, unit, ret, tuple, bound, invoke, closure, call,
@@ -18,7 +18,7 @@ import Data.Name (Name, bound_name, name_id)
 import Data.List (..)
 import Data.Map (map_lookup, map_from_list)
 import Data.Foldable (length, elem, any)
-import Syntax.Source (Span)
+import CoreWire (Verified, verified_entries)
 
 type Context = Context {
   facts: Analysis,
@@ -86,7 +86,12 @@ fn atom(ctx : Context, v : Value) : Json ! {Refusal} =
     AsChar(x) | AsInt(x) => atom(ctx, x)
     Product(_, vs) | Unboxed(_, vs) => tuple(atoms(ctx, vs))
     Packed(vr, _, vs) =>
-      term("Ctor", [JStr(symbol(vr)), JInt(vr.tag), JArr(atoms(ctx, vs))])
+      let product =
+        term("Ctor", [JStr(symbol(vr)), JInt(vr.tag), JArr(atoms(ctx, vs))])
+      match vr.origin of
+        None => product
+        Some((owner, lo, hi)) =>
+          term("Located", [JStr(owner), JInt(lo), JInt(hi), product])
     Thunk(c) =>
       match c.node of
         Lam(_, params, body) => closure(map(binder, params), lower(ctx, body))
@@ -246,19 +251,12 @@ fn emit_body(ctx : Context, c : Comp, raw : Bool) : Json ! {Refusal} =
 
 fn application(ctx, g, vs) = term("App", [lower(ctx, g), JArr(atoms(ctx, vs))])
 
-fn definition(
-  ctx : Context,
-  fs : FunctionIndex,
-  f : CoreFn
-) : Json ! {Refusal} =
-  match verify_indexed(fs, f) of
-    Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
-    Ok(_) =>
-      entry(
-          target(f.name),
-          map(binder, f.params),
-          emit_body(ctx, f.body, direct(ctx.facts, f.name)),
-        )
+fn definition(ctx : Context, f : CoreFn) : Json ! {Refusal} =
+  entry(
+      target(f.name),
+      map(binder, f.params),
+      emit_body(ctx, f.body, direct(ctx.facts, f.name)),
+    )
 
 fn layout(v : Variant) =
   (symbol(v), JArr([JInt(v.tag), JInt(length(v.fields))]))
@@ -269,12 +267,13 @@ pub fn lower_module(
   cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
-  entries : List((CoreFn, Span))
+  selected : (Verified, List(String))
 ) : Json ! {Refusal} =
-  let fs = map(fst, entries)
+  let (program, stepped) = selected
+  let fs = map(fst, verified_entries(program))
   let facts =
     if optimized then
-      analyze(fs)
+      analyze_with(fs, stepped)
     else
       unknown()
   -- A request can escape through thunks and indirect calls. Only drop
@@ -295,14 +294,8 @@ pub fn lower_module(
       [],
       if direct(facts, "main") then invoke_main else finish(invoke_main),
     )
-  let index =
-    match function_index(fs) of
-      Err(problem) => reject(show(problem))
-      Ok(table) => table
-  let bodies = append(
-      start :: helpers(cleanup),
-      map(\(f) -> definition(ctx, index, f), fs),
-    )
+  let bodies =
+    append(start :: helpers(cleanup), map(\(f) -> definition(ctx, f), fs))
   let cs = concat_map(\(d) -> map(layout, d.variants), data)
   JObj([
       ("constructors", JObj(queue_layout :: append(layouts(), cs))),

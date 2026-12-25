@@ -2,9 +2,9 @@
 
 import Control.Fresh (Fresh, gensym)
 import Control.Solve (Solve)
-import Data.Foldable (any)
+import Data.Foldable (any, length)
 import Data.List (..)
-import Data.Name (Binder, bound_name)
+import Data.Name (Binder, bound_name, name_id)
 import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
@@ -46,7 +46,7 @@ fn uses_all(effect_name : String) : OpUses =
 fn opset_get(
   effect_name : String,
   known : List((String, OpSet))
-) : Option(OpSet) =
+) : Option(OpSet) @ bounded_stack =
   match known of
     [] => None
     (name, ops) :: rest =>
@@ -393,7 +393,7 @@ pub fn forwards_effect(
       any(\(p) -> string_member(fst(p), effects), scheme_row_uses(scheme).known)
 
 -- | Detect an explicit handler return clause.
-pub fn has_return_arm(arms : List(HandlerArm)) : Bool =
+pub fn has_return_arm(arms : List(HandlerArm)) : Bool @ {bounded_stack, noalloc} =
   match arms of
     [] => false
     arm :: rest =>
@@ -401,7 +401,7 @@ pub fn has_return_arm(arms : List(HandlerArm)) : Bool =
         HReturn(_name, _body) => true
         _ => has_return_arm(rest)
 
-fn arm_op(arm : HandlerArm) : Option(String) =
+fn arm_op(arm : HandlerArm) : Option(String) @ bounded_stack =
   match arm of
     HReturn(_name, _body) => None
     HOp(op, _params, _resume, _body) => Some(op)
@@ -480,7 +480,7 @@ fn require_same_effect(
   ops : List(String),
   effect_name : String,
   env : List(EnvEntry)
-) : Unit ! {TcFail} =
+) : Unit @ bounded_stack ! {TcFail} =
   match ops of
     [] => ()
     op :: rest =>
@@ -511,7 +511,7 @@ pub fn handled_effects(
 fn op_scheme_label(
   name : String,
   env : List(EnvEntry)
-) : (Scheme, Label) ! {TcFail} =
+) : (Scheme, Label) @ bounded_stack ! {TcFail} =
   match operation_get(name, env) of
     None => tc_fail(Mismatch(want_t1_binding, name))
     Some(scheme) => (scheme, op_scheme_label_of(name, scheme))
@@ -523,9 +523,15 @@ pub fn op_parts_in(
   name : String,
   frame : List((String, List(VTy))),
   env : List(EnvEntry)
-) : (List(VTy), VTy, String) ! {Solve(Sol), TcFail} =
+) : (List(VTy), VTy, List(Int)) ! {Solve(Sol), TcFail} =
   match op_scheme_label(name, env) of
-    (scheme, _label) => op_parts_with(name, scheme, frame)
+    (scheme, label) =>
+      -- Only the owner's parameters come from the handler frame. Each
+      -- clause must work for every instantiation chosen by callers.
+      let (owner, locals) = split_at(length(label.args), scheme.tyvars)
+      let (inputs, output, _) =
+        op_parts_with(name, { scheme | tyvars = owner }, frame)
+      (inputs, output, map(\(b) -> name_id(bound_name(b)), locals))
 
 -- | Instantiate operation parameters and result in the given frame.
 pub fn op_parts_with(
@@ -545,7 +551,7 @@ pub fn op_parts_with(
 -- | The single effect label an operation's entry performs, read without
 -- refusing, so the evidence walk can also classify a callee that turns out
 -- not to be an operation at all.
-pub fn op_label_of(scheme : Scheme) : Option(Label) =
+pub fn op_label_of(scheme : Scheme) : Option(Label) @ bounded_stack =
   match scheme.body of
     VThunk(CFun(_params, CRet(_ret, row))) =>
       match row.labels of
@@ -553,7 +559,10 @@ pub fn op_label_of(scheme : Scheme) : Option(Label) =
         _ => None
     _ => None
 
-fn op_scheme_label_of(name : String, scheme : Scheme) : Label ! {TcFail} =
+fn op_scheme_label_of(
+  name : String,
+  scheme : Scheme
+) : Label @ bounded_stack ! {TcFail} =
   match op_label_of(scheme) of
     Some(label) => label
     None => tc_fail(Mismatch(want_t1_operation, name))

@@ -130,6 +130,7 @@ fn declarations4() : List((String, String, List(String))) =
 fn declarations5() : List((String, String, List(String))) =
   [
       words("prism_prim_file_exists", unary),
+      words("prism_prim_fs_call", unary),
       words("prism_prim_getenv", unary),
       words("prism_prim_kont_encode", unary),
       words("prism_prim_kont_resume", unary),

@@ -123,6 +123,14 @@ fn call(
         _ => original
     _ => original
 
+fn known_method(s : Scope, f : CompNode) =
+  match f of
+    Force(Var(k, _, [TRow(row)])) =>
+      match map_lookup(k, s.methods) of
+        Some((name, ts, active)) => Some((name, ts, row_in(s, row), active))
+        None => None
+    _ => None
+
 fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
   let make = \(op) -> Comp { result = result, node = op }
   match n of
@@ -137,7 +145,12 @@ fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
             { inner | index = map_empty }
           _ => inner
       make(Lam(ids, xs, rewrite({ nested | available = [] }, body)))
-    App(f, vs) => make(App(rewrite(s, f), values(s, vs)))
+    App(f, vs) =>
+      let args = values(s, vs)
+      match known_method(s, f.node) of
+        Some((name, ts, row, active)) =>
+          make(Direct(name, ts, [row], args, if active then row else []))
+        None => make(App(rewrite(s, f), args))
     Direct(target, ts, rs, vs, row) =>
       let key = Instance {
         target = target,

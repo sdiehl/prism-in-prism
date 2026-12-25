@@ -10,6 +10,9 @@ import Data.Set (
   set_difference, set_to_list
 )
 
+-- | Keep the conservative convention available for differential checks.
+pub type Policy = Policy { calls: Loans, arithmetic: Bool }
+
 type Flow = Flow { code: Action, live: Map(String, Unit) }
 
 fn prefix(op, x, b) = Bind(Primitive(op, [NamedLocal(x)]), "_", b)
@@ -26,12 +29,25 @@ fn take_name(loans, flow : Flow, x) =
 fn take_atom(loans : Map(String, Unit), flow : Flow, a : Atom) : Flow =
   match a of
     NamedLocal(x) => take_name(loans, flow, x)
-    Product(_, xs) => take_args(loans, flow, xs)
+    Product(_, _, xs) => take_args(loans, flow, xs)
     Closure(_, xs) => reduce(\(s, x) -> take_name(loans, s, x), flow, xs)
     _ => flow
 
 fn take_args(loans, flow, xs) =
   reduce(\(s, a) -> take_atom(loans, s, a), flow, xs)
+
+-- Walk right to left so the last occurrence of an owned local pays
+-- for its release. Earlier aliases only read it, as do protected loans.
+fn read_operand(loans, live, input) =
+  match input of
+    Owned(NamedLocal(x)) if set_member(x, live) || set_member(x, loans) =>
+      Borrowed(x)
+    _ => input
+
+fn take_operand(loans, flow : Flow, input) =
+  match input of
+    Borrowed(x) => { flow | live = set_insert(x, flow.live) }
+    Owned(a) => take_atom(loans, flow, a)
 
 fn loan_name(pair) =
   match pair of
@@ -92,7 +108,7 @@ fn finish_arm(loans, needed, arm) =
   (pat, foldr(\(x, rest) -> prefix("Dup", x, rest), code, retain))
 
 fn insert(
-  info : Loans,
+  info : Policy,
   loans : Map(String, Unit),
   after : Map(String, Unit),
   b : Action
@@ -102,8 +118,15 @@ fn insert(
     Yield(a) => take_atom(loans, flow, a)
     Primitive(_, xs) => take_args(loans, flow, xs)
     BuiltinCall(_, xs) => take_args(loans, flow, xs)
-    Initialize(a, z) | BinaryOp(_, a, z) => take_args(loans, flow, [a, z])
-    Direct(name, xs) => call_flow(info, loans, after, name, xs)
+    Initialize(a, z) => take_args(loans, flow, [a, z])
+    BinaryOp(op, a, z) if info.arithmetic =>
+      let right = read_operand(loans, after, z)
+      let left = read_operand(loans, observed(operand_atom(z), after), a)
+      let op_flow = { flow | code = BinaryOp(op, left, right) }
+      take_operand(loans, take_operand(loans, op_flow, right), left)
+    BinaryOp(_, a, z) =>
+      take_args(loans, flow, [operand_atom(a), operand_atom(z)])
+    Direct(name, xs) => call_flow(info.calls, loans, after, name, xs)
     Apply(f, xs) =>
       let args = take_args(loans, flow, xs)
       let fun = insert(info, loans, args.live, f)
@@ -145,5 +168,5 @@ pub fn own_lambda(info, f : Lifted) =
   finish(info, f.params, set_from_list(f.captures), f.body)
 
 -- | Direct entries agree with every caller on the parameter convention.
-pub fn own_entry(info, f : Entry) =
-  finish(info, f.params, param_loans(info, f.params), f.body)
+pub fn own_entry(info : Policy, f : Entry) =
+  finish(info, f.params, param_loans(info.calls, f.params), f.body)

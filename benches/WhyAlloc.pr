@@ -10,6 +10,7 @@ import Compiler.Explain (
 )
 import AllocationBody (action_body)
 import Backend.Mangle (native_symbol)
+import Backend.Pipeline (verified_program)
 import Backend.Emit (emit_module)
 import Lowered (Entry)
 import LoweredWire (read_lowered, read_post_effect)
@@ -91,8 +92,12 @@ fn load(mode, name, text) =
   if mode == "rust" then
     (or_reject(read_lowered(text)), or_reject(query(name, "capture", text)))
   else
-    let (raw, pure) = or_reject(read_post_effect(text))
-    let p = or_reject(own("reuse", raw, pure))
+    let p =
+      if mode == "installed" then
+        or_reject(verified_program("reuse", text))
+      else
+        let (raw, pure) = or_reject(read_post_effect(text))
+        or_reject(own("reuse", raw, pure))
     match find(\(f : Entry) -> f.name == name, p.entries) of
       Some(f) =>
         (

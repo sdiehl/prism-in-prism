@@ -1,44 +1,23 @@
 checkout := "../prism"
-compiler := env("PRISM", checkout + "/target/release/prism")
+compiler := env("PRISM", `command -v prism || echo prism`)
 backend := env("PRISM_SCC_BACKEND", "1")
 
-# Build the development checkout unless an explicit stage-zero binary was supplied.
+# Validate the installed release and all offline inputs.
 stage0:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ -z "${PRISM:-}" ]]; then
-        just --justfile "{{checkout}}/justfile" build-release
-    fi
     stamp=$("{{compiler}}" --version)
     if [[ ! "$stamp" =~ ^prism[[:space:]][0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "Invalid Prism version: $stamp" >&2
         exit 1
     fi
-    expected=${PRISM_VERSION:-$(cat prism-version)}
+    expected=$(cat prism-version)
     if [[ "$stamp" != "prism $expected" ]]; then
         echo "Expected prism $expected, got $stamp" >&2
         exit 1
     fi
     printf -- '-- | Version of the compiler used to build this frontend.\npub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
-    # Older distributions lack the indexed analysis helpers. Only manage
-    # links to our own copies, leaving real source files alone.
-    for name in MultiMap Worklist Index; do
-        path="src/Data/$name.pr"
-        fallback="../../compat/Data/$name.pr"
-        if [[ -L "$path" && "$(readlink "$path")" == "$fallback" ]]; then
-            unlink "$path"
-        fi
-        if [[ ! -f "{{checkout}}/lib/std/Data/$name.pr" ]]; then
-            mkdir -p src/Data
-            ln -s "$fallback" "$path"
-        fi
-    done
-    if [[ -L src/Syntax && "$(readlink src/Syntax)" == ../compat/Syntax ]]; then
-        unlink src/Syntax
-    fi
-    if [[ ! -f "{{checkout}}/lib/std/Syntax/Format.pr" ]]; then
-        ln -s ../compat/Syntax src/Syntax
-    fi
+    python3 scripts/seed.py "{{compiler}}"
     echo "Stage 0: {{compiler}} ($stamp)"
 
 build: stage0
@@ -58,7 +37,24 @@ lint: stage0
 
 # Compare the built frontend with the Rust library from the same checkout.
 schemes:
+    python3 scripts/store_tags.py --check
     python3 tests/differential/structured.py "{{compiler}}"
+
+# Report code and location gaps separately from the elaboration verdict gate.
+diagnostic-audit:
+    python3 tests/differential/diagnostic_audit.py
+
+[private]
+parity-tools:
+    cd "{{checkout}}" && cargo build --locked --release --bin prism --example core-native
+
+# Compare specification witnesses or pass --all for the runnable corpus.
+parity *flags: parity-tools
+    python3 tests/differential/parity.py "{{checkout}}/target/release/prism" {{flags}}
+
+# Exercise colliding declarations and imports before and after diagnostic pruning.
+module-campaign *flags: build parity-tools
+    python3 tests/differential/modules.py "{{checkout}}/target/release/prism" {{flags}}
 
 # Run after just build and just schemes. Select rust, stage1, incremental, frontend or all.
 benchmark phase="frontend" runs="3":
@@ -131,8 +127,8 @@ native-bootstrap: native-tools
     python3 scripts/native_bootstrap.py
 
 # Measure clean rebuilds of both tools from a frozen stage-two directory.
-native-rebuild stage2 runs="5" opt="0":
-    python3 scripts/rebuild.py "{{stage2}}" --runs "{{runs}}" --opt "{{opt}}"
+native-rebuild stage2 runs="5" opt="0" *args:
+    python3 scripts/rebuild.py "{{stage2}}" --runs "{{runs}}" --opt "{{opt}}" {{args}}
 
 # Attribute allocations in the installed native compiler on a frozen input.
 bootstrap-sites stage2 *args:
@@ -143,10 +139,85 @@ optimizer-check *flags: build core-backend
     python3 tests/optimizer/check.py {{flags}}
 
 # Compare the Prism emitter with the reference backend on captured programs.
-backend-check *flags:
+backend-check *flags: stage0
     python3 tests/backend/check.py {{flags}}
 
 # Build an offline toolchain in a new directory. It can be moved as a unit.
 [positional-arguments]
 standalone prefix="target/standalone": stage0
     PRISM="{{compiler}}" python3 scripts/distribution.py "$1"
+
+# Record cold builds, warm edits, program output and raw LLVM differences.
+scoreboard *args: stage0
+    PRISM="{{compiler}}" python3 benches/scoreboard.py {{args}}
+
+# Compare execution using the installed image made by just standalone.
+[positional-arguments]
+diff file:
+    python3 scripts/regression.py "{{compiler}}" run "$1" 0
+
+# Print the smallest reproducer found and save its replay record.
+[positional-arguments]
+reduce file budget="48":
+    python3 scripts/regression.py "{{compiler}}" run "$1" "$2"
+
+replay:
+    python3 scripts/regression.py "{{compiler}}" replay
+
+sweep:
+    python3 scripts/regression.py "{{compiler}}" sweep
+
+routes:
+    python3 scripts/regression.py "{{compiler}}" routes
+
+# Use a fresh directory. Keep both raw modules and every observation.
+# Pass --alpha for generated multi-module shadowing and capture controls.
+matrix output *cases:
+    python3 scripts/native_matrix.py "{{compiler}}" "${PRISM_HOST:-target/standalone/bin/prism}" "{{output}}" {{cases}}
+
+llvm-audit output:
+    python3 scripts/llvm_audit.py "{{compiler}}" "{{output}}"
+
+# Replay trusted matrix pairs with one runtime and report RC traffic as JSON.
+rc-audit output runtime="target/standalone/runtime":
+    python3 benches/rc_audit.py "{{output}}" "{{runtime}}"
+
+dogfood:
+    python3 scripts/regression.py "{{compiler}}" dogfood
+
+dupes: stage0
+    python3 tests/differential/test_dupes.py "{{compiler}}"
+    python3 tests/differential/dupes.py "{{compiler}}"
+
+[positional-arguments]
+fuzz count="100" seed="1":
+    python3 scripts/regression.py "{{compiler}}" generate "$1" "$2"
+
+[positional-arguments]
+mutate file budget="12":
+    python3 scripts/regression.py "{{compiler}}" mutate "$1" "$2"
+
+[positional-arguments]
+campaign seed="1" count="100":
+    python3 scripts/regression.py "{{compiler}}" campaign "$1" "$2"
+
+# Rank exact, alpha-equivalent and near matches for manual review.
+[positional-arguments]
+clones limit="50":
+    mkdir -p target
+    "{{compiler}}" "{{checkout}}/packages/compiler-clones/src/Main.pr" -o target/compiler-clones
+    target/compiler-clones src 12 "$1"
+
+# Show only groups that differ in local binder spelling.
+alpha:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just clones 10000 | awk '/^(alpha|exact|near) / { keep = $1 == "alpha" } keep'
+
+# Check one commit in an exported tree and record the verdict.
+candidate *args:
+    python3 scripts/candidate.py {{args}}
+
+# Reproduce a frontend allocation finding with four installed queries.
+rebuild-evidence baseline image out *args:
+    python3 benches/rebuild_evidence.py "{{baseline}}" "{{image}}" "{{out}}" {{args}}

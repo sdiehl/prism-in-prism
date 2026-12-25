@@ -171,23 +171,23 @@ reject_project("type Marker = Marker\ntype Key = Key(Marker) deriving (Eq)\n"
                "fn same_key(x : Key, y : Key) = x == y", "cannot derive Eq for Key")
 reject_project("type Marker = Marker\ntype Key(a) = Key(a) deriving (Eq)\n"
                "fn same_key(x : Key(Marker), y : Key(Marker)) = x == y",
-               'Solve.Mismatch("known instance", "Eq")')
+               '[E3012] no instance for Eq')
 reject_project("type Foo = Foo(Int) deriving (Ord)\nfn has_order(x : Foo, y : Foo) = x < y",
-               'Solve.Mismatch("known instance", "Eq")')
+               '[E3012] no instance for Eq')
 reject_project("import LeftSide as L\nimport RightSide as R\nfn same(x : R.Tag, y : R.Tag) = x == y",
-               'Solve.Mismatch("known instance", "Eq")',
+               '[E3012] no instance for Eq',
                LeftSide="pub type Tag = LTag(Int) deriving (Eq)",
                RightSide="pub type Tag = RTag(Int)")
-reject_project("fn negate(x : U64) = -x", 'Solve.Mismatch("signed operand", "U64")')
+reject_project("fn negate(x : U64) = -x", '[E1015] Entry.negate: expected a signed operand, found U64')
 reject_project("type Flag = Flag\ninstance eqFlag : Eq(Flag)\n  fn eq(x, y) = 42",
                "eqFlag.eq: Solve.Mismatch")
 reject_project("import Dep (Flag)\nfn demo() = 1", "eqFlag.eq: Solve.Mismatch",
                Dep="pub type Flag = Flag\ninstance eqFlag : Eq(Flag)\n  fn eq(x, y) = 42")
 reject_project("type Flag = Flag\ninstance eqFlag : Eq(Flag)\n"
-               "  fn eq(x, y) = prim_args_count() == 0", "eqFlag.eq: Solve.RowMismatch")
+               "  fn eq(x, y) = prim_args_count() == 0", "[E3006] eqFlag.eq: method effects {IO} exceed {}")
 reject_project("type Box(a) = Box(a)\ninstance eqBox : Eq(Box(a))\n"
                "  fn eq(x, y) =\n    match (x, y) of\n      (Box(a), Box(b)) => a == b",
-               'eqBox.eq: Solve.Mismatch("known instance", "Eq")')
+               '[E3012] eqBox.eq: no instance for Eq')
 reject_project("class Measure(a)\n  size : (a) -> Int\n  cost : (a) -> Int\n"
                "instance measureInt : Measure(Int)\n  fn size(n) = n",
                "missing method measureInt.cost")
@@ -197,7 +197,7 @@ reject_project("type Res(a, b) = Bad(a) | Good(b)\ninstance mapRes : Functor(Res
 reject_project("import Data.List (map)\nclass Visit(f)\n"
                "  visit : ((a) -> b ! {| e}, f(a)) -> f(b) ! {| e}\n"
                "instance visitList : Visit(List)\n  fn visit(g, xs) =\n"
-               "    let n = prim_args_count()\n    map(g, xs)", "visitList.visit: Solve.RowMismatch")
+               "    let n = prim_args_count()\n    map(g, xs)", "[E3006] visitList.visit: method effects {IO} exceed {}")
 reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mismatch")
 reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
 # A local binding takes two types only as a value that mentions no enclosing local.

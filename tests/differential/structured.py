@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -75,20 +76,122 @@ def check_comparator():
     test(name, packet, False)
 
 
+def check_store_wire():
+    files = json.loads((ROOT / "fixtures/store/snapshot.json").read_text())
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        shutil.copytree(ROOT / "src", work / "src")
+        client = work / "src/StoreWire.pr"
+        shutil.copyfile(Path(__file__).with_name(client.name), client)
+        tool = work / "roundtrip"
+        subprocess.run([sys.argv[1], client, "-o", tool], check=True)
+        example = work / "all-tags"
+        h = subprocess.check_output([ORACLE, example, "--store-example"], text=True).strip()
+        files[f"objects/{h[:2]}/{h[2:]}"] = example.read_bytes().hex()
+        count = 0
+        for path, value in files.items():
+            if not path.startswith("objects/"):
+                continue
+            address = "".join(path.split("/")[1:])
+            original, rebuilt = work / "input", work / "output"
+            original.write_bytes(bytes.fromhex(value))
+            rebuilt.unlink(missing_ok=True)
+            subprocess.run([tool, address, original, rebuilt], check=True, timeout=15)
+            assert rebuilt.read_bytes() == original.read_bytes(), address
+            subprocess.run([ORACLE, rebuilt, "--decode-store"], check=True, capture_output=True)
+            count += 1
+        assert count > 0
+        print(f"{count} definitions re-encoded byte-for-byte and decoded in Rust")
+
+
+def operator_cases(root):
+    # Exercise both directions. Checking a literal against a concrete type
+    # and selecting a class for an already concrete operand fail differently.
+    (root / "Leaf.pr").write_text("pub fn get_value() = true\n")
+    for i, operand in enumerate(("get_value()", "true", '"text"')):
+        for j, op in enumerate(("+", "-", "*", "/", "%")):
+            path = root / f"Arithmetic{i}{j}.pr"
+            prefix = "import Leaf (get_value)\n" if i == 0 else ""
+            path.write_text(f"{prefix}fn main() = {operand} {op} 1\n")
+            yield path
+    for i, expr in enumerate(("1 + true", '1 + "text"', "true == 1", "true < 1", "true + true")):
+        path = root / f"Mixed{i}.pr"
+        path.write_text(f"fn main() = {expr}\n")
+        yield path
+
+
+def certificate_cases(root):
+    (root / "Leaf.pr").write_text('pub fn zero(x : Int) : Bool @ {bounded_stack, noalloc} = x == 0\n')
+    body = """import Leaf (zero)
+let limit : Int = 0
+fn done(x : Int) : Bool @ {bounded_stack, noalloc} = zero(x) || x == limit
+fn any_zero(xs : List(Int)) : Bool @ bounded_stack =
+  match xs of
+    [] => false
+    n :: rest => done(n) || any_zero(rest)
+fn copy(xs : List(Int)) : List(Int) @ bounded_stack =
+  match xs of
+    [] => []
+    n :: rest => Cons(n, copy(rest))
+fn main() = any_zero(copy([0]))
+"""
+    valid = root / "Accept.pr"
+    valid.write_text(body)
+    subprocess.run([sys.argv[1], "check", valid], check=True)
+    if json.loads(subprocess.check_output([BINARY, "check-json", "--lib", RUST / "lib", valid])):
+        sys.exit("valid imported cost and tail positions rejected")
+    left = root / "Left.pr"
+    left.write_text(body.replace("done(n) || any_zero(rest)", "any_zero(rest) || done(n)"))
+    shadow = root / "Shadow.pr"
+    shadow.write_text(body.replace("done(x : Int)", "done(x : Int, zero : (Int) -> Bool)")
+                      .replace("done(n)", "done(n, zero)"))
+    for path, code in [(left, "E6080"), (shadow, "E6076")]:
+        ref = subprocess.run([sys.argv[1], "check", path], capture_output=True, text=True)
+        actual = json.loads(subprocess.check_output([BINARY, "check-json", "--lib", RUST / "lib", path]))
+        if not ref.returncode or code not in ref.stderr or [d["code"] for d in actual] != [code]:
+            sys.exit(f"{path}: expected {code}, got {ref.stderr!r} and {actual!r}")
+
+
 def check_diagnostics():
-    for path in Path("tests/negative").glob("*type_error.pr.in"):
+    with TemporaryDirectory() as root:
+        compare_diagnostics(list(operator_cases(Path(root).resolve())))
+    with TemporaryDirectory() as root:
+        certificate_cases(Path(root).resolve())
+
+
+def compare_diagnostics(generated):
+    negatives = sorted(Path("tests/negative").glob("*error.pr.in"))
+    rows = Path(__file__).with_name("certificate-codes.tsv").read_text().splitlines()[1:]
+    certificates = {RUST / entry: code for entry, code in (row.split("\t") for row in rows)}
+    for path in [*negatives, *certificates, *generated]:
+        if path.name in {"lex_error.pr.in", "parse_error.pr.in"}:
+            # The validated checker wraps lexer failures as parse failures.
+            raw = subprocess.check_output([sys.argv[1], "dump", "syntax-diagnostics", path])
+            first = json.loads(raw)["diagnostics"][0]
+            lo, hi = first["span"]
+            raw_error = f"{first['code']} at bytes {lo}..{hi}"
+        else:
+            raw_error = None
         expected = subprocess.check_output([ORACLE, path, "--diagnostic"], text=True).strip()
         with TemporaryDirectory() as empty:
-            result = subprocess.run([BINARY, "infer", "--lib", RUST / "lib", path.resolve()],
-                                    cwd=empty, env={"PATH": empty}, text=True, capture_output=True)
-        if result.returncode != 1 or result.stdout or not result.stderr.rstrip().endswith(expected):
-            sys.exit(f"{path}: expected {expected!r}, got {result!r}")
-        print(f"{path}: {expected}")
+            payload = subprocess.check_output(
+                [BINARY, "check-json", "--lib", RUST / "lib", path.resolve()],
+                cwd=empty, env={"PATH": empty}, text=True)
+        diagnostic, = json.loads(payload)
+        if raw_error and diagnostic["message"] != raw_error:
+            sys.exit(f"{path}: expected syntax detail {raw_error!r}, got {diagnostic!r}")
+        primary = diagnostic["primary"]
+        actual = f"{diagnostic['code']} at bytes {primary['start']}..{primary['end']}"
+        if (actual != expected or Path(primary["file"]) != path.resolve()
+                or diagnostic["code"] != certificates.get(path, expected.split()[0])):
+            sys.exit(f"{path}: expected {expected!r}, got {diagnostic!r}")
+    print(f"{len(negatives) + len(certificates) + len(generated)} matching diagnostic codes and byte spans")
 
 
 if __name__ == "__main__":
     build_oracle()
     check_comparator()
+    check_store_wire()
     check_diagnostics()
     for entry in ["src/CoreWire.pr", "src/Main.pr"]:
         compare(Path(entry))

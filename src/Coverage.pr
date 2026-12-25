@@ -1,14 +1,17 @@
 -- Inference covers bodies. Imports and declaration headers have separate
 -- diagnostics so that a module with no functions cannot hide a failure.
+import Reports (Problem)
 import Data.List (..)
 import Data.Foldable (length)
 import Data.Map (map_from_list, map_insert, map_lookup, map_to_list)
+import Policy (Level)
 import Syntax.Ast (..)
 
 -- | Whether a body checked, failed or used unsupported syntax.
 pub type Verdict
   = Checked
   | Rejected(String)
+  | Located(Problem)
   | Skipped(String, String)
   | MissingBinding(String)
 
@@ -19,25 +22,35 @@ pub type Finding = Finding { name: String, offset: Int, verdict: Verdict }
 pub type ReportMode
   = ParseOnly
   | CheckOnly
+  | CheckJson
+  | CheckSlice(List(String))
   | ShowTypes
   | CheckCoverage
   | ShowSchemes
   | EmitCore
+  | TraceEffect(String, String)
   | EmitTrace
   | EmitOptimized
-  | EmitNative
-  | EmitGeneral
-  | LowerOnly
-  | GeneralOnly
+  | EmitSelected(Level)
+  | AllocationSites(Level, Bool)
+  | EmitNative(Level, Bool, Bool)
   | CoreCoverage
   | EmitConfig
   deriving (Eq)
+
+-- | Only the incremental checker consumes per-declaration interfaces.
+pub fn is_slice(mode : ReportMode) =
+  match mode of
+    CheckSlice(_) => true
+    _ => false
 
 -- | Whether a run links the program and elaborates it to Core.
 pub fn elaborates(mode : ReportMode) : Bool =
   not(
       mode == ParseOnly
         || mode == CheckOnly
+        || mode == CheckJson
+        || is_slice(mode)
         || mode == ShowTypes
         || mode == CheckCoverage
         || mode == ShowSchemes,
@@ -123,7 +136,7 @@ type Counts = Counts { checked: Int, rejected: Int, skipped: Int, errors: Int }
 fn add(c : Counts, f : Finding) : Counts =
   match f.verdict of
     Checked => { c | checked = c.checked + 1 }
-    Rejected(_) => { c | rejected = c.rejected + 1 }
+    Rejected(_) | Located(_) => { c | rejected = c.rejected + 1 }
     Skipped(_, _) | MissingBinding(_) => { c | skipped = c.skipped + 1 }
 
 fn counts(m : Audit) : Counts =
@@ -154,6 +167,7 @@ fn detail(owner : String, f : Finding) : String =
   let key = "{owner}\t{f.name}\t{f.offset}"
   match f.verdict of
     Checked => "{key}\tchecked\t"
+    Located(p) => "{key}\trejected\t{p.message}"
     Rejected(msg) => "{key}\trejected\t{msg}"
     MissingBinding(n) => "{key}\tskipped\tmissing binding {n}"
     Skipped(kind, msg) => "{key}\tskipped\t{kind}: {msg}"
@@ -175,7 +189,7 @@ fn bump(index : Map(String, Int), key : String) : Map(String, Int) =
 fn reason(index : Map(String, Int), f : Finding) : Map(String, Int) =
   match f.verdict of
     Checked => index
-    Rejected(_) => bump(index, "rejected")
+    Rejected(_) | Located(_) => bump(index, "rejected")
     MissingBinding(_) => bump(index, "missing binding")
     Skipped(kind, _) => bump(index, kind)
 

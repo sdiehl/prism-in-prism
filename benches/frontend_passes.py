@@ -29,7 +29,10 @@ DRIVER = [
     ("config_request", "Worker.request"),
     ("native_request", "Worker.request"),
     ("transfer", "Backend.Capture.capture"),
-    ("emission", "Backend.Pipeline.emit_native_ir"),
+    ("decode", "Backend.Pipeline.emit_native_ir"),
+    ("ownership", "Ownership.own_native"),
+    ("llvm", "Backend.Emit.emit_module"),
+    ("render", "LLVM.Print.render"),
     ("linker", "Backend.Pipeline.link_ir"),
 ]
 # First entry through the named function starts an interval. The two library
@@ -54,9 +57,9 @@ BOUNDARIES = [
     ("hir_headers", "HIR.build_hir"),
     ("bodies", "Elaborate.function_body"),
     ("link", "Elaborate.link_methods"),
-    ("core", "CoreWire.document"),
+    ("optimize", "Native.selected_core"),
+    ("core", "CoreWire.checked_document"),
     ("core_encoding", "CoreWire.encode_document"),
-    ("simplify", "Native.simplified"),
     ("lower", "Lower.lower_module"),
     ("config_projection", "Configure.projection"),
 ]
@@ -139,7 +142,7 @@ def parse(log, mode, expected, timed):
     boundaries = DRIVER if mode == "driver" else BOUNDARIES
     order = [name for name, _ in boundaries]
     if mode == "config":
-        order = order[:order.index("core")] + ["config_projection"]
+        order = order[:order.index("optimize")] + ["config_projection"]
     elif mode == "native":
         order.remove("config_projection")
     rows, seconds, seen = {}, {}, []
@@ -175,7 +178,7 @@ def parse(log, mode, expected, timed):
 def measure(work, env, unit, source, reference, timed):
     log = work / (unit + ".log")
     with log.open("wb") as out:
-        subprocess.run(["bin/compiler", "build", "--save-temps", source, "-o", unit, "-O", "0"],
+        subprocess.run(["bin/compiler", "build", "--save-temps", source, "-o", unit, "--backend-opt", "0"],
                        env=dict(env, WORKER_LOG=str(work / (unit + ".worker"))), cwd=work,
                        stdout=out, stderr=out, check=True, timeout=1800)
     for suffix, phase in PHASES:
@@ -243,7 +246,8 @@ def profile(report, runtime, timed):
         env.update(PRISM_FRONTEND=str(wrapper), PRISM_ALLOC_STATS="1", PRISM_RC_STATS="1",
                    PRISM_CHECK_LEAKS="1", PRISM_HOME=str(work), PRISM_CC=cc)
         profiles = {}
-        for unit, source in (("compiler", "src/Compiler.pr"), ("frontend", "src/Main.pr")):
+        # Replay in build order. Only the first unit unpacks the LLVM bundle.
+        for unit, source in (("frontend", "src/Main.pr"), ("compiler", "src/Compiler.pr")):
             profiles[unit] = measure(work, env, unit, source, frozen["runs"][0]["units"][unit], timed)
             print(f"{unit}: all four artifacts and runtime counters match", flush=True)
         return dict(format="prism-frontend-passes-v1", baseline=digest(report),

@@ -1,0 +1,70 @@
+-- | Reuse the typed match matrix during checking, before an entry point or
+-- code generation is required. Only materialize layouts for inspected types.
+import Elaborate.Coverage (match_gap)
+import Elaborate.Types (layouts, core_type)
+import HIR (checked_body, Term)
+import Syntax.Ast (..)
+import Data.List (map)
+import Data.Map (map_values, map_from_list)
+import Infer.Environment (CtorInfo)
+import Data.Foldable (any)
+import Reports (located)
+import Refusal (Refusal, attempt, refuse)
+import Solve (VMeta, VVar)
+import Infer.Instance (Inferred)
+import Infer.Declaration (SourceDecl)
+
+fn inspect(term : Term, data, owner) : Unit ! {Refusal} =
+  match (term.expr.node, term.children) of
+    (EMatch(_, arms), scrutinee :: _) =>
+      match attempt(\() -> core_type(scrutinee.ty)) of
+        Ok(ty) =>
+          match match_gap(data, ty, term.expr.span, arms) of
+            Some((code, span)) =>
+              let msg =
+                if code == "E4000" then
+                  "unreachable match arm"
+                else
+                  "non-exhaustive match"
+              refuse(located(code, msg, owner, span))
+            None => ()
+        Err(_) => ()
+    (ECall(_, _), [head, arg]) =>
+      match (head.expr.node, arg.ty) of
+        (EMarker(_), VVar(_)) | (EMarker(_), VMeta(_)) =>
+          refuse(
+              located(
+                  "E1998",
+                  "interpolation needs a concrete type",
+                  owner,
+                  arg.expr.span,
+                ),
+            )
+        _ => ()
+    _ => ()
+  let _checked = map(\(t) -> inspect(t, data, owner), term.children)
+  ()
+
+fn relevant(expr : Sp(Expr)) =
+  match expr.node of
+    EMatch(_, _) | EMarker(_) => true
+    _ => false
+
+fn distinct_ctors(cs : List(CtorInfo)) =
+  -- Aliases share a symbol. Local and prelude layouts may also share
+  -- a source spelling. Neither adds a variant to the pattern matrix.
+  let symbols =
+    map_values(map_from_list(map(\(c) -> ((c.parent, c.symbol), c), cs)))
+  map_values(map_from_list(map(\(c) -> ((c.parent, c.name), c), symbols)))
+
+-- | Partial evidence is left to the existing elaboration checks.
+pub fn validate_body(source : SourceDecl, info : Inferred, owner) =
+  if any(\(n) -> relevant(fst(n)), info.nodes) then
+    match attempt(\() -> checked_body(source, info)) of
+      Err(_) => ()
+      Ok(body) =>
+        match (attempt(
+              \() -> layouts([], distinct_ctors(source.ctors.ordered), [info]),
+            )) of
+          Err(_) => ()
+          Ok(data) => inspect(body.body, data, owner)

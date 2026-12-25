@@ -23,6 +23,14 @@ CASES = Path(__file__).parent / "cases"
 
 def examples(folder, suite):
     paths = sorted(CASES.glob("*.pr"))
+    # Exercise repeated local contractions between two observable operands.
+    deep = folder / "DeepRewrite.pr"
+    steps = 256
+    deep.write_text("fn mark(n : Int) =\n  println(n)\n  n\n\n"
+                    "fn main() =\n  let first = mark(1)\n  let x0 = 0\n"
+                    + "".join(f"  let x{i+1} = x{i} + 1\n" for i in range(steps))
+                    + f"  println(first + x{steps} + mark(2))\n")
+    paths.append(deep)
     names = core.CASES if suite else ["Identity", "Map", "Poly", "Ask", "Cell", "Cleanup"]
     paths.extend(core.fixture(n) for n in names)
     if suite:
@@ -39,6 +47,10 @@ def bodies(doc):
 def engagement(path, docs):
     before = bodies(docs["input"])
     after = bodies(docs["share"])
+    if path.name == "DeepRewrite.pr":
+        simplified = bodies(docs["simplify"])["main"]
+        assert before["main"].count("Add") > 200
+        assert simplified.count("Add") == 2 and simplified.count("mark") == 2
     if path.parent == CASES:
         main = after["main"]
         if path.stem == "Arithmetic":

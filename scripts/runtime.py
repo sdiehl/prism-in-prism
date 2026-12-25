@@ -6,7 +6,8 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-from build import OUT, RUST
+from build import OUT
+import seed
 
 RUNTIME = OUT / "runtime-libs"
 CC = os.environ.get("PRISM_CC", "clang")
@@ -14,9 +15,10 @@ CC = os.environ.get("PRISM_CC", "clang")
 
 def libraries(dest=RUNTIME):
     dest.mkdir(parents=True, exist_ok=True)
-    root = RUST / "runtime"
     with TemporaryDirectory(dir=dest) as tmp:
         work = Path(tmp)
+        root = work / "runtime"
+        seed.sources("runtime", root)
 
         def archive(name, units, flags):
             def compile_unit(source):
