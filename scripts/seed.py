@@ -7,13 +7,14 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-# git archive refs/tags/v0.37.0 lib runtime LICENSE | gzip -n
-SEED = "91d251d7185055c7b45bd4898c8a14d756bd3ad02588176445c7580e6e9e10a7"
+# git archive refs/tags/v0.38.0 lib runtime LICENSE | gzip -n
+SEED_VERSION = "0.38.0"
+SEED = "9f1256994cc2cfa447b58ace125de2b3008c143fe70a1afef0ed6262d7bd212c"
 BUNDLES = {
     "compiler-explain": "e7405528399b89e633d7c10fedac72c3b21ec827a15680c96b1bb7b4303f5f96",
-    "llvm": "d1588865e68e0a9f7afae640f484ef4aad755bf49dabdc901de697236e8c6c28"
+    "llvm": "32828c16974f2e0a26f75736dc71a873e06105af0698566aae4256f8ec0cf848"
 }
-LOCK = "5ea886b10c4d61464e67cef304596c275a36d8cdfaec5ca22c9b04447d882bd9"
+LOCK = "cf19982b3a9e366a8caf3471895bb3181de949218c53bb5863c1c2d9e0584f61"
 
 
 def checked(path, digest):

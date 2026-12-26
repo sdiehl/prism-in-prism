@@ -28,12 +28,15 @@ pub type ReportMode
   | CheckCoverage
   | ShowSchemes
   | EmitCore
+  | Identify(String)
+  | SemanticBundle(List((String, String)), List(String))
   | TraceEffect(String, String)
   | EmitTrace
   | EmitOptimized
   | EmitSelected(Level)
   | AllocationSites(Level, Bool)
   | EmitNative(Level, Bool, Bool)
+  | EmitMachine(Level, Bool, Bool)
   | CoreCoverage
   | EmitConfig
   deriving (Eq)

@@ -78,12 +78,10 @@ fn same_node(a, b) =
     _ => encode(a) == encode(b)
 
 -- | The first change in the recorded ownership sites, independent of timings.
-pub fn site_change(a, b) =
-  match (first_tree_diff(
-        json_children,
-        same_node,
-        field(a, "sites"),
-        field(b, "sites"),
-      )) of
+pub fn site_change(a, b) = first_change(field(a, "sites"), field(b, "sites"))
+
+-- | Compare ordered optimizer facts with the same tree oracle as sites.
+pub fn first_change(a, b) =
+  match first_tree_diff(json_children, same_node, a, b) of
     None => JNull
     Some(change) => JArr(map(JInt, change.path))

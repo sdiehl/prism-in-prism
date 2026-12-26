@@ -21,10 +21,10 @@ import Resolve (
 )
 import Control.Fresh (Fresh, gensym)
 import Data.Blake3 (digest_hex, hash_text)
-import Data.Map (map_from_list, map_lookup)
+import Data.Map (map_from_list, map_lookup, map_empty, map_insert)
 import Data.Maybe (unwrap_or)
-import Data.Set (set_from_list, set_size, set_member, set_insert)
-import Data.Graph (graph_from_edges, graph_reachable)
+import Data.Set (set_from_list, set_size, set_member, set_insert, set_to_list)
+import Data.Graph (graph_from_edges, graph_reachable, graph_successors)
 import Data.Foldable (length, all, any, elem)
 import Data.List (..)
 import Data.Result (map_result)
@@ -33,9 +33,9 @@ import Syntax.Ast (..)
 import Primitives (primitive_names)
 import Solve (..)
 import Infer.Environment (
-  CtorInfo, Constructors, index_ctors, EnvEntry, BScope, lookup_scheme,
-  scope_items, string_member, global_pair, indexed_globals, loop_break_op,
-  loop_continue_op
+  CtorInfo, Constructors, index_ctors, EnvEntry, BPublished, BScope,
+  lookup_scheme, scope_items, string_member, global_pair, indexed_globals,
+  loop_break_op, loop_continue_op
 )
 import Syntax.Walk (expr_children)
 import Infer.Annotation (
@@ -53,7 +53,7 @@ import Infer.Wellformed (declaration_faults, alias_problem)
 import Infer.Certificates (certificate_faults)
 import Infer.Scoped (scoped_faults)
 import Infer.Declared (Program, shared_faults)
-import Infer.Instance (Inferred, publish, project)
+import Infer.Instance (Inferred, published_entry, project)
 import Infer.Expression (generated_call, state_lambda)
 import Infer.Declaration (
   interface_packet, components, infer_group_nodes, SourceDecl,
@@ -767,6 +767,7 @@ type Run = Run {
   extra: List(SourceDecl),
   checked: List((String, Inferred)),
   solved: List(EnvEntry),
+  published: Map(String, EnvEntry),
   lines: List(String),
   statuses: List((String, Verdict))
 }
@@ -991,12 +992,17 @@ fn link_inputs(
             ),
         ),
     )
-  let fixed = append(start, edges)
-  let found = \(called) -> called_edges(root, called, prelude, project, library)
-  let reach = \(called) -> graph_reachable(graph_from_edges(append(found(called), fixed)), root)
-  let called = settled_calls(prelude, reach, set_from_list([]))
-  let used = set_from_list(reach(called))
+  -- Only the synthetic root gains edges as methods become reachable.
+  -- Retain the other adjacency lists across all fixed-point rounds.
+  let graph = graph_from_edges(append(start, edges))
+  let initial = graph_successors(graph, root)
+  let reach = \(called) -> reached_from(graph, root, initial, called_edges(root, called, prelude, project, library))
+  let (called, used) = settled_calls(prelude, reach, set_from_list([]))
   append(sources, concat_map(\(p) -> library_slice(p, used, called), library))
+
+fn reached_from(graph, root, initial, extra : List((String, String))) =
+  let seeds = set_to_list(set_from_list(append(initial, map(snd, extra))))
+  graph_reachable(map_insert(root, seeds, graph), root)
 
 -- A called method links the instances that implement it, and their bodies
 -- call further methods, so the called names grow until nothing new is
@@ -1005,11 +1011,12 @@ fn settled_calls(
   prelude : List(Item),
   reach : (Map(String, Unit)) -> List(String),
   called : Map(String, Unit)
-) : Map(String, Unit) =
+) : (Map(String, Unit), Map(String, Unit)) =
+  let reached = reach(called)
   let next =
-    inherited_calls(prelude, set_from_list(map(final_segment, reach(called))))
+    inherited_calls(prelude, set_from_list(map(final_segment, reached)))
   if set_size(next) == set_size(called) then
-    called
+    (called, set_from_list(reached))
   else
     settled_calls(prelude, reach, next)
 
@@ -1123,6 +1130,7 @@ fn solve_project(
       extra = [],
       checked = [],
       solved = [],
+      published = map_empty,
       lines = if is_slice(mode)
         then Cons(if wrapped then "@wrapped" else "@plain", warnings)
         else warnings,
@@ -1206,13 +1214,24 @@ fn boundary_failure(err : TcError) =
     FaultAt(code, _, _, _) => code == "E1998"
     _ => false
 
+-- Share the growing index across groups. Only the method pass needs
+-- publication order, so avoid copying the full prefix into every body.
+fn publish_group(run : Run, pair : (String, Inferred)) =
+  let (name, info) = pair
+  let entry = published_entry(name, info)
+  { run
+  | solved = Cons(entry, run.solved)
+  , published = map_insert(name, entry, run.published)
+  }
+
 fn check_group(
   run : Run,
   group : List((Decl, Bool)),
   index : Map(String, SourceDecl),
   mode : ReportMode
 ) : Run ! {Fresh, Refusal} =
-  let inputs = map(\(p) -> source_input(fst(p).name, index, run.solved), group)
+  let inputs =
+    map(\(p) -> source_input(fst(p).name, index, run.published), group)
   let validating = mode == CheckOnly || mode == CheckJson || is_slice(mode)
   match (run_tc(\() -> infer_group_nodes(inputs, elaborates(mode) || validating))) of
     Err(err) if mode == CheckCoverage =>
@@ -1272,22 +1291,21 @@ fn check_group(
             zip(inputs, done),
           )
         ()
-      let solved =
-        foldl(\(acc, p) -> publish(fst(p), snd(p), acc), run.solved, done)
+      let next = foldl(publish_group, run, done)
       if elaborates(mode) then
-        { run | solved = solved, checked = append(done, run.checked) }
+        { next | checked = append(done, run.checked) }
       elif is_slice(mode) then
         let lines = foldl(
             \(acc, p) -> Cons(interface_line(fst(p), snd(p)), acc),
             run.lines,
             done,
           )
-        { run | solved = solved, lines = lines }
+        { next | lines = lines }
       elif mode == CheckOnly || mode == CheckJson then
-        { run | solved = solved }
+        next
       elif mode == CheckCoverage then
         let statuses = map(\(p) -> (fst(p), Checked), done)
-        { run | solved = solved, statuses = append(statuses, run.statuses) }
+        { next | statuses = append(statuses, run.statuses) }
       else
         let output =
           if mode == ShowSchemes then
@@ -1298,7 +1316,7 @@ fn check_group(
               )
           else
             report_group(zip(inputs, done), run.lines)
-        { run | solved = solved, lines = output }
+        { next | lines = output }
 
 -- Include inferred predicates and latent effect rows. Fresh solver ids
 -- depend on the set of bodies checked, so number quantifiers locally.
@@ -1314,11 +1332,11 @@ fn interface_line(name : String, info : Inferred) =
 fn source_input(
   name : String,
   index : Map(String, SourceDecl),
-  solved : List(EnvEntry)
+  published : Map(String, EnvEntry)
 ) : SourceDecl ! {Refusal} =
   match map_lookup(name, index) of
     None => reject("missing declaration context")
-    Some(d) => { d | scope = append(solved, d.scope) }
+    Some(d) => { d | scope = Cons(BPublished(published), d.scope) }
 
 fn report_group(
   pairs : List((SourceDecl, (String, Inferred))),

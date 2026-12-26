@@ -5,7 +5,7 @@ import Data.Foldable (any)
 import Data.List (..)
 import Data.Name (Name, bound_name)
 import Data.Set (set_member)
-import Optimize.Facts (uses)
+import Optimize.Facts (uses, inspect)
 import Optimize.Specialize (Definition)
 
 let small_body = 12
@@ -24,6 +24,15 @@ fn static_argument(
       match c.node of
         Lam([], _, _) => uses(d.facts, bound_name(fst(p).binder)) == 1
         _ => false
+    _ => false
+
+-- Charge only the live arm of a statically decided entry test. Bound
+-- the unsimplified copy too, since it exists until the next pass.
+fn eliminates_branch(d : Definition, p : (Local, Value)) =
+  let f = d.fn_body
+  match (f.body.node, snd(p)) of
+    (IfThenElse(Var(k, _, []), a, b), BoolVal(flag)) if k == bound_name(fst(p).binder) =>
+      inspect(if flag then a else b).cost <= small_body
     _ => false
 
 -- A polymorphic dictionary field must stay at the call boundary.
@@ -48,4 +57,7 @@ pub fn affordable(
     && not(any(\(call) -> call.target == f.name, facts.calls))
     && (facts.cost <= small_body
       || facts.cost <= callback_body
-        && any(\(p) -> static_argument(d, p, known), zip(f.params, vs)))
+        && any(
+            \(p) -> static_argument(d, p, known) || eliminates_branch(d, p),
+            zip(f.params, vs),
+          ))

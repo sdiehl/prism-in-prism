@@ -2,10 +2,11 @@
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
-import IntegerRange (fits_signed, fits_unsigned)
+import IntegerRange (fits_signed, fits_unsigned, fits_immediate)
 import EffectTrace (trace_effect)
 import Policy (Raw)
 import Elaborate.Visitors (resolve_visitors)
+import Semantic.Identity (definition_address, semantic_bundle)
 import Elaborate.Calls (direct_calls)
 import Data.Map (map_empty, map_insert, map_lookup, map_from_list)
 import Data.Set (set_member, set_from_list)
@@ -13,11 +14,12 @@ import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
 import Data.Name (bound_name, name_id)
 import CoreWire (document, checked_document)
 import Coverage (
-  ReportMode, TraceEffect, CoreCoverage, EmitTrace, EmitOptimized, EmitNative,
-  AllocationSites, EmitSelected, EmitConfig
+  ReportMode, Identify, SemanticBundle, TraceEffect, CoreCoverage, EmitTrace,
+  EmitOptimized, EmitNative, EmitMachine, AllocationSites, EmitSelected,
+  EmitConfig
 )
 import Configure (config_steps, projection)
-import Native (native_module, selected_core)
+import Native (native_module, machine_module, selected_core, optimized_program)
 import Optimize.Trace (trace_documents, optimized_document)
 import Data.List (..)
 import Data.Foldable (length, any, elem)
@@ -38,10 +40,10 @@ import Elaborate.Derive (
 )
 import Elaborate.Dictionary (
   DictMethod, Render, Display, Custom, Need, Rule, EvidenceScope, obligations,
-  builtin_method, class_method, method_index, named_method, method_type,
-  evidence_param, invoke, invoke_from, invoke_at, is_generic, method_variables,
-  custom_method, Shape, dictionaries, class_variable, receiver_of, method_call,
-  comparison
+  builtin_method, class_method, RuleIndex, index_rules, method_index,
+  named_method, method_type, evidence_param, invoke, invoke_from, invoke_at,
+  is_generic, method_variables, custom_method, Shape, dictionaries,
+  class_variable, receiver_of, method_call, comparison
 )
 import Elaborate.Build (
   comp, bind_result, bind_operands, operands, suspend, while_name, while_call,
@@ -51,8 +53,8 @@ import Elaborate.Build (
 import HIR (Term, CheckedBody, HirDecl, ModuleInput, build_hir, checked_body)
 import Elaborate.Types (
   checked_term, variables, effect_row, core_type, instantiation, value_rows,
-  call_arguments, least_rows, respelled, layout, max_immediate, layouts,
-  variant_named, bound_at
+  call_arguments, least_rows, respelled, layout, layouts, variant_named,
+  bound_at
 )
 import Elaborate.Pattern (Matrix, compile_match)
 import Infer.Instance (Inferred, parents)
@@ -988,7 +990,7 @@ fn literal(
   n : Int
 ) : Comp ! {Fresh, Refusal} =
   if ty == TInt then
-    if n > max_immediate || n < 0 - max_immediate then
+    if not(fits_immediate(n)) then
       comp(TInt, BuiltinCall(runtime("BigLit", [TString], TInt), [
           TextVal(show(n)),
         ]))
@@ -1366,7 +1368,7 @@ type BodyScope = BodyScope {
   ops: List(Operation),
   data: List(DataDef),
   functions: Map(String, Header),
-  rules: List(Rule),
+  rules: RuleIndex,
   runtime: Map(String, (String, Convention, Bool))
 }
 
@@ -1557,7 +1559,7 @@ fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
         ops = ops,
         data = data,
         functions = index_headers(fs, index_headers(reverse(imports), map_empty)),
-        rules = rules,
+        rules = index_rules(rules),
         runtime = runtime_index()
       }
     str_join("\n", reverse(body_lines(scope, fs, errors)))
@@ -1983,7 +1985,8 @@ fn emit_module(
     [f] if is_nil(f.params) => ()
     _ if mode == EmitConfig => ()
     _ => reject("Core requires a main() without parameters")
-  let derived = map(\(s) -> derive_body(s, rules), specs)
+  let indexed = index_rules(rules)
+  let derived = map(\(s) -> derive_body(s, indexed), specs)
   let scope =
     BodyScope {
       tracing = match mode of { AllocationSites(_, _) => true, _ => false },
@@ -1992,7 +1995,7 @@ fn emit_module(
       ops = ops,
       data = data,
       functions = index_headers(fs, index_headers(imports, map_empty)),
-      rules = rules,
+      rules = indexed,
       runtime = runtime_index()
     }
   let entries = append(
@@ -2025,27 +2028,56 @@ fn emit_module(
     match endless of
       [] => looped
       s :: _ => Cons((never_worker(), s), looped)
-  let obligations = map(\(h : Header) -> (h.name, h.needs), append(fs, imports))
-  output_module(
-      input,
-      mode,
-      data,
-      resolve_visitors(program, obligations, visitors),
-    )
+  let headers = append(fs, imports)
+  let obligations = map(\(h : Header) -> (h.name, h.needs), headers)
+  let resolved = resolve_visitors(program, obligations, visitors)
+  output_module(input, mode, data, resolved, headers)
 
-fn output_module(input : ModuleInput, mode, data, program) =
+fn output_module(
+  input : ModuleInput,
+  mode,
+  data,
+  program,
+  headers : List(Header)
+) =
   let ops = input.ops
   match mode of
+    SemanticBundle(names, rows) =>
+      let declarations = map(\(h) -> (h.name, h.decl), headers)
+      semantic_bundle(map(fst, program), declarations, names, rows)
+    Identify(name) =>
+      let declarations = map(\(h) -> (h.name, h.decl), headers)
+      definition_address(name, map(fst, program), declarations)
     TraceEffect(name, label) =>
-      trace_effect(selected_core(Raw, program), name, label)
+      trace_effect(
+          selected_core(Raw, program),
+          name,
+          label,
+          optimized_program(program),
+          cell_names(input),
+        )
     EmitTrace => trace_documents(ops, data, program)
     EmitOptimized => optimized_document(ops, data, program)
     EmitSelected(level) =>
       checked_document(ops, data, selected_core(level, program))
     AllocationSites(level, fast) =>
-      native_module((level, fast, true), cell_names(input), ops, data, program)
+      native_module(
+          (level, fast, true, true),
+          cell_names(input),
+          ops,
+          data,
+          program,
+        )
+    EmitMachine(level, fast, save) =>
+      machine_module((level, fast, save), cell_names(input), ops, data, program)
     EmitNative(level, fast, save) =>
-      native_module((level, fast, save), cell_names(input), ops, data, program)
+      native_module(
+          (level, fast, save, false),
+          cell_names(input),
+          ops,
+          data,
+          program,
+        )
     EmitConfig =>
       match projection(map(fst, program), config_steps()) of
         Ok(json) => json

@@ -1,0 +1,48 @@
+-- | Share deterministic closure and literal numbering across live and replayed programs.
+import Lowered (..)
+import Refusal (Refusal)
+import Data.Map (map_lookup, map_insert, map_empty, map_to_list)
+import Data.List (reverse)
+
+-- | Record entries in encounter order, lifting children before parents.
+pub effect Collect
+  lift_body(List(String), Action) : Atom
+  literal(String) : Atom
+  application(Int) : Unit
+
+-- | Handle one module with fresh tables and a shared identifier supply.
+pub fn collect_program(
+  abi : Layout,
+  build : () -> List(Entry) ! {Collect, Refusal}
+) : Program ! {Refusal} =
+  var functions := []
+  var applications := []
+  var strings := map_empty
+  var next := 0
+  let entries =
+    handle build() with
+      lift_body(params, body) resume k =>
+        let id = next
+        next := id + 1
+        let xs = captures(params, body)
+        functions := Lifted { id = id, captures = xs, params = params, body = body } :: functions
+        k(Closure(id, xs))
+      application(n) resume k =>
+        applications := n :: applications
+        k(())
+      literal(s) resume k =>
+        match map_lookup(s, strings) of
+          Some(id) => k(TextLiteral(id))
+          None =>
+            let id = next
+            next := id + 1
+            strings := map_insert(s, id, strings)
+            k(TextLiteral(id))
+      return r => r
+  Program {
+    layout = abi,
+    entries = entries,
+    lambdas = reverse(functions),
+    applications = applications,
+    strings = map_to_list(strings)
+  }

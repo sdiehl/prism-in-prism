@@ -6,12 +6,12 @@ import Data.Result (map_err)
 import Content (digest)
 import Data.List (map, append, concat_map, filter, foldl, is_nil)
 import Data.Foldable (length)
-import Data.Map (map_lookup, map_from_list, map_insert, map_member)
-import Data.Set (set_member, set_from_list)
+import Data.Map (map_lookup, map_from_list, map_insert, map_member, map_size)
+import Data.Set (set_member, set_from_list, set_to_list)
 import Data.Graph (
   graph_from_edges, graph_reachable, graph_bfs, graph_reverse, graph_successors
 )
-import Data.String (str_join, split, str_slice, starts_with)
+import Data.String (str_join, split, str_slice, starts_with, rtrim_idx)
 import Json (Json, JArr, JStr, JObj, JNull, encode, decode)
 import Syntax.Ast (Item, IDecl)
 import Resolve (Sources, Search, ModuleSource, read_sources, import_key)
@@ -78,8 +78,9 @@ fn packet(snapshot : Snapshot) =
   let body = "{header}\n{snapshot.interfaces}"
   "{digest(body)}\n{body}"
 
--- Keep every byte outside ordinary bodies. Type declarations, imports,
--- instances and signatures can change the environment before body checking.
+-- Keep declarations, imports, instances and signatures. Leading layout
+-- belongs to the body, so changing an expression to a block still checks
+-- its module without invalidating every consumer.
 fn skeleton(text : String, items : List(Item)) =
   let (end, parts) =
     foldl(\(state, i) -> skip_body(text, state, i), (0, []), items)
@@ -100,10 +101,9 @@ fn skip_body(text : String, state : (Int, List(String)), i : Item) =
       let span = d.body.span
       let (offset, sofar) = state
       if (span.lo >= offset && span.hi > span.lo && span.hi <= byte_len(text)) then
-        (
-            span.hi,
-            Cons(d.name, Cons(digest(str_slice(text, offset, span.lo)), sofar)),
-          )
+        let prefix = str_slice(text, offset, span.lo)
+        let header = str_slice(prefix, 0, rtrim_idx(prefix, byte_len(prefix)))
+        (span.hi, Cons(d.name, Cons(digest(header), sofar)))
       else
         state
     _ => state
@@ -182,12 +182,18 @@ fn edges(i : Input) = map(\(name) -> (i.key, name), i.needs)
 fn checked(p : ProjectCheck, selected : List(String)) =
   infer_sources(p.items, p.deps, p.base, CheckSlice(selected))
 
-type Decision = Reused | FullCheck(String) | Stopped(List(String))
+type Decision
+  = Reused
+  | FullCheck(String)
+  | Stopped(List(String))
+  | Propagated(List(String), List(String))
 
 fn explain(decision) =
   match decision of
     Reused => "hit"
     FullCheck(why) => "full {why}"
+    Propagated(roots, boundary) =>
+      "interface changed {str_join(", ", roots)}, stopped at {str_join(", ", boundary)}"
     Stopped(roots) => "unchanged interfaces {str_join(", ", roots)}"
 
 fn whole(p, why : String) =
@@ -196,6 +202,99 @@ fn whole(p, why : String) =
 
 fn warnings(lines) =
   filter(\(line) -> starts_with("warning: ", line), split(newline_byte, lines))
+
+let interface_separator = 9
+
+-- Each wider check still requires its import closure. Bound the number of
+-- speculative rounds on long chains before returning to the full checker.
+let propagation_limit = 2
+
+fn patch_line(updates, line) =
+  match split(interface_separator, line) of
+    [name, _] =>
+      match map_lookup(name, updates) of
+        Some(fresh) => fresh
+        None => line
+    _ => line
+
+fn replacements(lines) =
+  concat_map(
+      \(line) -> match split(interface_separator, line) of { [name, _] => [(name, line)], _ => [] },
+      lines,
+    )
+
+-- Only change existing declaration rows. All environment markers and
+-- diagnostics must still match. An unknown row forces a full check.
+fn merged(previous : String, changed : List(String)) =
+  let rows = replacements(changed)
+  let updates = map_from_list(rows)
+  let old = split(newline_byte, previous)
+  let keys = map(fst, replacements(old))
+  let known = set_from_list(keys)
+  if (length(rows) /= length(changed)
+      || map_size(updates) /= length(rows)
+      || length(keys) /= map_size(known)
+      || not(is_nil(filter(\(pair) -> not(set_member(fst(pair), known)), rows)))) then
+    None
+  else
+    Some(str_join("\n", map(\(line) -> patch_line(updates, line), old)))
+
+type Propagation = Propagation {
+  project: ProjectCheck,
+  roots: List(String),
+  graph: Map(String, List(String)),
+  consumers: Map(String, List(String)),
+  entry: String
+}
+
+fn advance(
+  plan : Propagation,
+  previous : String,
+  frontier : List(String),
+  checked_keys : Map(String, Unit),
+  remaining : Int
+) : Result((String, Decision), String) =
+  let next = set_to_list(
+      set_from_list(
+          filter(
+              \(key) -> key /= "" && not(set_member(key, checked_keys)),
+              concat_map(
+                  \(key) -> graph_successors(plan.consumers, key),
+                  frontier,
+                ),
+            ),
+        ),
+    )
+  let selected = graph_reachable(map_insert("", next, plan.graph), "")
+  let keys = filter(\(key) -> key /= "", selected)
+  if (remaining == 0
+      || is_nil(next)
+      || set_member(plan.entry, set_from_list(keys))) then
+    whole(plan.project, "interface changed {str_join(", ", plan.roots)}")
+  else
+    match checked(plan.project, keys) of
+      Err(_) => whole(plan.project, "confirm refusal")
+      Ok(report) =>
+        let changed = differences(previous, report.text)
+        if (is_nil(changed) && warnings(previous) == warnings(report.text)) then
+          Ok((previous, Propagated(plan.roots, next)))
+        else
+          match merged(previous, changed) of
+            Some(updated) if warnings(previous) == warnings(report.text) =>
+              let seen =
+                foldl(\(m, key) -> map_insert(key, (), m), checked_keys, next)
+              advance(plan, updated, next, seen, remaining - 1)
+            _ =>
+              whole(
+                  plan.project,
+                  "interface changed {str_join(", ", plan.roots)}",
+                )
+
+fn differences(previous : String, current : String) =
+  let known = set_from_list(
+      filter(\(line) -> line /= "@incomplete", split(newline_byte, previous)),
+    )
+  filter(\(line) -> not(set_member(line, known)), split(newline_byte, current))
 
 fn compare(p : ProjectCheck, old : Snapshot, current : Snapshot) =
   if old.shape /= current.shape then
@@ -220,23 +319,30 @@ fn compare(p : ProjectCheck, old : Snapshot, current : Snapshot) =
       match checked(p, selected) of
         Err(_) => whole(p, "confirm refusal")
         Ok(report) =>
-          let previous = set_from_list(
-              filter(
-                  \(line) -> line /= "@incomplete",
-                  split(newline_byte, old.interfaces),
-                ),
-            )
-          if (str_join("\n", warnings(old.interfaces))
-              == str_join("\n", warnings(report.text))
-              && is_nil(
-                  filter(
-                      \(line) -> not(set_member(line, previous)),
-                      split(newline_byte, report.text),
-                    ),
-                )) then
+          let changed = differences(old.interfaces, report.text)
+          if warnings(old.interfaces) /= warnings(report.text) then
+            whole(p, "interface changed {str_join(", ", roots)}")
+          elif is_nil(changed) then
             Ok((old.interfaces, Stopped(roots)))
           else
-            whole(p, "interface changed {str_join(", ", roots)}")
+            match merged(old.interfaces, changed) of
+              None => whole(p, "interface changed {str_join(", ", roots)}")
+              Some(updated) =>
+                let plan =
+                  Propagation {
+                    project = p,
+                    roots = roots,
+                    graph = graph,
+                    consumers = graph_reverse(graph),
+                    entry = p.deps.entry
+                  }
+                advance(
+                    plan,
+                    updated,
+                    roots,
+                    set_from_list(roots),
+                    propagation_limit,
+                  )
 
 fn refresh(file, search : Search, wired : String, old : Option(Snapshot)) =
   let text = read_file(file)
@@ -270,6 +376,39 @@ fn saved(cache : String) =
       None => None
   else
     None
+
+-- | Manifest evaluation is pure. Record the exact texts used to evaluate
+-- it, including the injected encoder's imports and shadowing probes.
+pub fn config_receipt(deps : Sources, prelude, raw, document : String) =
+  let (file, text) = deps.origin
+  let sources = Cons(
+      (deps.entry, file, text),
+      Cons(("<prelude>", prelude, raw), deps.files),
+    )
+  let present = map(
+      \(item) -> match item of { (key, path, body) => Input { key = key, file = path, stamp = digest(body), needs = [] } },
+      sources,
+    )
+  let missing = map(
+      \(path) -> Input { key = "", file = path, stamp = "", needs = [] },
+      deps.absent,
+    )
+  let receipt = packet(
+      Snapshot {
+        shape = file,
+        files = append(present, missing),
+        interfaces = document
+      },
+    )
+  encode(JArr([JStr(document), JStr(receipt)]))
+
+-- | A hit returns just the checked document. The driver never republishes
+-- an old receipt over a newer one.
+pub fn cached_config(file : String, place : String) =
+  match saved(place) of
+    Some(s) if s.shape == file && all_current(s.files) =>
+      Some(encode(JArr([JStr(s.interfaces)])))
+    _ => None
 
 -- | The driver resolves the package each time. A private cache belongs to
 -- one compiler pair, entry, working directory and ordered search path.
@@ -334,15 +473,12 @@ fn evidence(
           match entry of
             root :: _ => root.key
             [] => ""
-        let equal =
+        let stopped =
           match decision of
-            Stopped(_) => true
-            _ => false
-        (
-            i.file,
-            route(current.files, i.key, target),
-            if equal then i.key else "",
-          )
+            Propagated(_, [key]) => key
+            Stopped(_) => i.key
+            _ => ""
+        (i.file, route(current.files, i.key, target), stopped)
   if json then
     encode(JObj([
         ("schema", JStr("prism.why-rebuild/1")),

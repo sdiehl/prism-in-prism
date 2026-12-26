@@ -1,0 +1,59 @@
+-- | Command surface for staged single-declaration patches.
+import Patch (fetch, impact, create, create_from, apply, commit, discard)
+import Filesystem (run_filesystem, write_text, remove_all, explain)
+import Path (path, parent, file_name, join, relative, path_str)
+import Refusal (attempt, reject)
+import Tool.Host (utility)
+import Data.String (trim)
+
+let scratch_prefix = "PatchScratch"
+
+-- The stage ref is keyed by the resolved path, as the reference keys it.
+fn settled(file : String) : String =
+  let tool =
+    if file_exists("/bin/realpath") then
+      "/bin/realpath"
+    else
+      "/usr/bin/realpath"
+  match utility(tool, [file]) of
+    Ok(s) => trim(s)
+    Err(_) => file
+
+-- Check a candidate beside the file it would replace, so that its imports
+-- and project roots resolve the same way.
+fn beside(file : String, check) =
+  \(text) -> match path(file) of { Err(_) => Err("invalid path {file}"), Ok(p) => match (parent(p), file_name(p)) of { (Some(dir), Some(name)) => let scratch = join(dir, relative(["{scratch_prefix}{name}"])) in match write_text(scratch, text) of { Err(e) => Err(explain(e)), Ok(_) => let verdict = check(path_str(scratch)) in let _gone = remove_all(scratch) in match verdict of { Ok(_) => Ok(()), Err(msg) => Err(msg) } }, _ => Err("invalid path {file}") } }
+
+fn dispatch(
+  verb : String,
+  root : String,
+  file : String,
+  operands : (String, String),
+  check
+) =
+  let (arg, extra) = operands
+  match verb of
+    v if v == "fetch" => fetch(root, file, arg)
+    v if v == "impact" => impact(root, arg)
+    v if v == "create" => create(root, arg, read_file(extra))
+    v if v == "create-from" => create_from(root, file, arg, extra)
+    v if v == "apply" =>
+      apply(root, file, settled(file), read_file(arg), beside(file, check))
+    v if v == "commit" => commit(root, file, settled(file), beside(file, check))
+    v if v == "discard" => discard(root, settled(file))
+    _ =>
+      reject(
+          "expected fetch, impact, create, create-from, apply, commit or discard",
+        )
+
+-- | Run one patch verb against a store root and a source file. `check`
+-- answers whether the source at a path passes the frontend.
+pub fn run_patch(
+  verb : String,
+  root : String,
+  file : String,
+  operands : (String, String),
+  check
+) =
+  attempt() fn
+    run_filesystem(\() -> dispatch(verb, root, file, operands, check))

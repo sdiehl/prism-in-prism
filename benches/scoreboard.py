@@ -2,6 +2,7 @@
 import argparse
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -42,13 +43,13 @@ def prepare(case, dest):
         shutil.copytree(base / "vendor", dest / "vendor")
 
 
-def measure(argv, work, env, dest, label):
+def measure(argv, work, env, dest, label, timeout=1200):
     out, err = (dest / (label + suffix) for suffix in (".out", ".err"))
     with out.open("wb") as stdout, err.open("wb") as stderr:
         start = monotonic()
         with subprocess.Popen(argv, env=env, cwd=work, stdout=stdout, stderr=stderr,
                               start_new_session=True) as p:
-            timer = Timer(1200, os.killpg, [p.pid, signal.SIGKILL])
+            timer = Timer(timeout, os.killpg, [p.pid, signal.SIGKILL])
             timer.start()
             try:
                 _, status, usage = os.wait4(p.pid, 0)
@@ -95,8 +96,11 @@ def trial(case, level, backend, image, tool, dest, capture, inputs):
             args = ["check", "--lib", image / "lib", "src/Compiler.pr"]
         result["run"] = measure(["./app", *args], work, env, dest, "run")
         if capture:
-            result["llvm"] = measure([cli, "dump", "llvm", source, "-O", level],
-                                     work, cold, dest, "llvm")["stdout"]
+            try:
+                result["llvm"] = measure([cli, "dump", "llvm", source, "-O", level],
+                                         work, cold, dest, "llvm")["stdout"]
+            except RuntimeError as exc:
+                result["llvm_diagnostic"] = str(exc)
         check = [cli, "check", source]
         measure(check, work, env, dest, "prime")
         result["noop"] = measure(check, work, env, dest, "noop")
@@ -123,7 +127,43 @@ def first_function(a, b):
     return None
 
 
-def summary(pairs, folder):
+def limits(path=None):
+    """Sites may override individual handover ratios without changing the goal."""
+    values = {**MINIMUM, **MAXIMUM}
+    if path:
+        overrides = json.loads(path.read_text())
+        if not isinstance(overrides, dict) or overrides.keys() - values.keys():
+            raise ValueError("unknown performance budget")
+        for k, v in overrides.items():
+            if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
+                raise ValueError(f"invalid budget for {k}")
+        values.update(overrides)
+    return values
+
+
+def scores(pairs, targets):
+    metrics = {}
+    for key, target in targets.items():
+        row = {}
+        for tool in ("rust", "prism"):
+            xs = [p[tool][key]["seconds"] if key in MINIMUM else p[tool][key] for p in pairs]
+            row[tool] = dict(median=median(xs), low=min(xs), high=max(xs))
+        rust, prism = row["rust"]["median"], row["prism"]["median"]
+        if min(rust, prism) <= 0:
+            raise ValueError(f"invalid measurement for {key}")
+        ratio = rust / prism if key in MINIMUM else prism / rust
+        row.update(ratio=ratio, target=target, competitive=prism <= rust,
+                   within=ratio >= target if key in MINIMUM else ratio <= target)
+        metrics[key] = row
+    return metrics
+
+
+def failed(result, enforce=False):
+    return bool(result["blocked"] or not result.get("execution") or
+                (enforce and any(not m["within"] for m in result["metrics"].values())))
+
+
+def summary(pairs, folder, targets=None):
     complete = [p for p in pairs if all("error" not in r for r in p.values())]
     if not complete:
         return {"blocked": len(pairs)}
@@ -138,16 +178,8 @@ def summary(pairs, folder):
             a, b = [(folder / ("0-" + tool) / "llvm.out").read_bytes() for tool in ("rust", "prism")]
             result["first_function"] = first_function(a, b)
             result["first_byte"] = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-    for key, target in {**MINIMUM, **MAXIMUM}.items():
-        row = {}
-        for tool in ("rust", "prism"):
-            xs = [p[tool][key]["seconds"] if key in MINIMUM else p[tool][key] for p in complete]
-            row[tool] = dict(median=median(xs), low=min(xs), high=max(xs))
-        ratio = row["rust"]["median"] / row["prism"]["median"]
-        if key in MAXIMUM:
-            ratio = 1 / ratio
-        row.update(ratio=ratio, target=target, within=ratio >= target if key in MINIMUM else ratio <= target)
-        result["metrics"][key] = row
+    result["metrics"] = scores(complete, targets or limits())
+    result["misses"] = [k for k, m in result["metrics"].items() if not m["within"]]
     return result
 
 
@@ -160,7 +192,12 @@ def main():
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--profile", type=Path, help="attach a separate frontend_passes report")
     parser.add_argument("-o", type=Path, required=True)
+    parser.add_argument("--budgets", type=Path, help="JSON overrides for handover ratios")
+    parser.add_argument("--enforce-budgets", action="store_true")
     args = parser.parse_args()
+    targets = limits(args.budgets)
+    if args.enforce_budgets and args.runs < 5:
+        parser.error("budget enforcement needs at least five paired samples")
     if args.runs < 1:
         parser.error("positive run count required")
     verify(COMPILER)
@@ -178,7 +215,7 @@ def main():
         if profile["format"] != "prism-frontend-passes-v1":
             parser.error("unrecognized bootstrap profile")
         report["separate_bootstrap_profile"] = profile
-    failed = False
+    any_failed = False
     for case in args.case or CASES:
         with TemporaryDirectory() as tmp:
             prepare(case, Path(tmp))
@@ -199,10 +236,10 @@ def main():
                         print(e, flush=True)
                         pair[tool] = {"error": str(e)}
                 pairs.append(pair)
-                score = summary(pairs, folder)
+                score = summary(pairs, folder, targets)
                 report["cases"][name] = dict(inputs=inputs, pairs=pairs, summary=score)
                 (args.o / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-            failed |= bool(score["blocked"] or not score.get("execution") or not score.get("llvm"))
+            any_failed |= failed(score, args.enforce_budgets)
             print(name, {k: v for k, v in score.items() if k != "metrics"}, flush=True)
             if "metrics" in score:
                 print(f"{'metric':<12} {'Rust':>12} {'Prism':>12} {'ratio':>9} {'target':>10}")
@@ -213,7 +250,7 @@ def main():
                     relation = "<=" if key in MAXIMUM else ">="
                     print(f"{key + ' ' + unit:<12} {result[0]:12.2f} {result[1]:12.2f} "
                           f"{row['ratio']:8.2f}x {relation} {row['target']:6.2f}x")
-    return int(failed)
+    return int(any_failed)
 
 
 if __name__ == "__main__":

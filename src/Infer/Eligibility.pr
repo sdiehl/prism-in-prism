@@ -457,16 +457,20 @@ fn index_readers() : List(String) =
 
 fn index_writers() : List(String) = index_callees(\(c : IndexCalls) -> c.write)
 
--- | Whether indexing reaches this private member of a library module.
-pub fn index_private(path : String, name : String) : Bool =
-  let spelled = index_spelling(path, name)
-  any(
-      \(n) -> n == spelled,
-      Cons(index_extent, append(index_readers(), index_writers())),
-    )
+fn index_access(c : IndexCalls, name : String) =
+  c.read == name || c.write == name
 
--- The constructor a literal extent of a grid stands for.
-let index_extent : String = "@Data.Grid.Extent"
+-- | Check exports directly. Only indexed expressions need the list of
+-- all possible callees and their alternative qualified spellings.
+pub fn index_private(path : String, name : String) : Bool =
+  if path == index_grid_path then
+    name == "Extent"
+      || index_access(index_grid, name)
+      || index_access(index_grid_pair, name)
+  elif path == index_static_path then
+    index_access(index_static, name)
+  else
+    false
 
 -- | Remove names bound by the function parameters.
 pub fn without_params(ps : List(Param), refs : List(String)) : List(String) =

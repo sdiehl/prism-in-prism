@@ -1,0 +1,130 @@
+-- | Source facts erased by Core. Preserve positional type parameters,
+-- constructor order, record labels and the distinction between data and newtype.
+import Syntax.Ast (..)
+import Resolve (ModuleSource)
+import Infer.Module (module_names, imported_names)
+import Infer.Annotation (nominal_name)
+import Solve (VTy)
+import Semantic.Group (group_scheme)
+import Content (framed, digest)
+import Data.String (str_join)
+import Data.Foldable (length)
+import Data.List (map, append, concat_map)
+import Data.Maybe (is_some)
+import Refusal (reject, Refusal)
+
+fn variable(
+  params : List(String),
+  name : String,
+  i : Int
+) : String ! {Refusal} =
+  match params of
+    [] => reject("unbound type parameter {name}")
+    p :: ps =>
+      if p == name then
+        "p{i};"
+      else
+        variable(ps, name, i + 1)
+
+fn shape_type(
+  scope : (List(String), List((String, VTy))),
+  t : Ty
+) : String ! {Refusal} =
+  let (params, names) = scope
+  match t of
+    TyInt => "<i>"
+    TyI64 => "<j>"
+    TyU64 => "<u>"
+    TyFloat => "<f>"
+    TyChar => "<c>"
+    TyStr => "<s>"
+    TyUnit => "<1>"
+    TyBool => "<b>"
+    TyVar(v) => "<v>{variable(params, v, 0)}"
+    TyCon(n, ts) =>
+      "<C>n{framed(nominal_name(n, names))}[{shape_types(scope, ts)}]"
+    TyTuple(ts) => "<T>[{shape_types(scope, ts)}]"
+    _ => reject("unsupported constructor field type")
+
+fn shape_types(
+  scope : (List(String), List((String, VTy))),
+  ts : List(Ty)
+) : String ! {Refusal} =
+  str_join("", map(\(t) -> shape_type(scope, t), ts))
+
+fn constructor(scope, prefix : String, c : Ctor) =
+  let fields =
+    match c.shape of
+      CPositional(ts) => "a{shape_types(scope, ts)}"
+      CRecord(fs) =>
+        "r{str_join("", map(\(f) -> "{framed(f.name)}{shape_type(scope, f.ty)}", fs))}"
+  "{framed(concat(prefix, c.name))}{fields};"
+
+fn ordinary(k : Kind) =
+  match k of
+    KType => "kt"
+    _ => reject("unsupported data parameter kind")
+
+fn details(owner : String, names : List((String, VTy)), item : Item) =
+  let prefix =
+    if owner == "" then
+      ""
+    else
+      "{owner}."
+  match item of
+    IDecl { decl = d, vis = vis, dep = None, .. } if not(d.is_test) =>
+      let n = "{prefix}{d.name}"
+      let exports =
+        if prefix == "" && is_some(vis) then
+          ["@export\t{n}"]
+        else
+          []
+      let wire_name =
+        if owner == "" || is_some(vis) then
+          n
+        else
+          "{owner}@{d.name}"
+      ([(n, wire_name)], exports)
+    IImport { reexport = false, .. } => ([], [])
+    IData {
+      nt = nt,
+      name = name,
+      params = ps,
+      param_kinds = ks,
+      ctors = cs,
+      derivs = [],
+      vis = vis,
+      dep = None,
+      ..
+    } if prefix == "" || is_some(vis) =>
+      let full = "{prefix}{name}"
+      let flag =
+        if nt then
+          1
+        else
+          0
+      let kinds = str_join("", map(ordinary, ks))
+      let body =
+        str_join("", map(\(c) -> constructor((ps, names), prefix, c), cs))
+      let h = digest(
+          "{group_scheme}|data{framed(full)}nt{flag};K{length(ps)};{kinds}\{{body}\}",
+        )
+      let public =
+        if prefix == "" && is_some(vis) then
+          "public"
+        else
+          "private"
+      ([], ["@shape\t{full}\t{h}\t{public}"])
+    _ => reject("unsupported semantic declaration")
+
+-- | Read every project module. Library inputs are pinned independently.
+pub fn source_facts(items, modules : List(ModuleSource)) =
+  let scope = imported_names(items, modules)
+  let local = map(\(item) -> details("", scope, item), items)
+  let deps = concat_map(\(m) -> module_rows(m, modules), modules)
+  let rows = append(local, deps)
+  (concat_map(fst, rows), concat_map(snd, rows))
+
+fn module_rows(m : ModuleSource, modules) =
+  let scope = module_names(m, modules)
+  map(\(item) -> details(m.path, scope, item), m.items)

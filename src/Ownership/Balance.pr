@@ -53,8 +53,11 @@ fn read(s, a) =
     NamedLocal(x) =>
       require_live(s, x)
       s
-    Immediate(_) | TextLiteral(_) => s
-    _ => reject("loan on temporary")
+    _ =>
+      if permanent(a) then
+        s
+      else
+        reject("loan on temporary")
 
 fn consume(
   loans : List(String),

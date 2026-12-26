@@ -1,32 +1,40 @@
 -- | Installed compiler. Only explicit dumps expose intermediate artifacts.
 import Cli (
   Command, Group, SubCmd, Parsed, ShowHelp, BadUsage, run_argv, arg_str,
-  arg_str_default, opt_str, opt_int, switch, build2, build3, build4, ap_p
+  arg_str_default, opt_str, opt_int, switch, build2, build3, build4, ap_p, map_p
 )
 import Tool.Evidence (evidence, packet, field)
 import Tool.Explain (allocation, effect_report, slower)
 import Json (JStr)
 import Reports (problem, render_problem)
 import Store.Index (open_index, lookup_entry, describe, instance_address)
-import Tool.Check (check_cached, explain_check)
-import Tool.Host (setting)
+import Tool.Diagnostics (diagnostic_page)
+import Tool.Format (format_file)
+import Tool.Semantic (store_action, author)
+import Tool.Patch (run_patch)
+import Tool.Check (check_cache, check_cached, explain_check)
+import Tool.Host (setting, c_compiler)
 import Tool.Tests (run_tests)
 import Tool.Bootstrap (bootstrap, bootstrap_tools)
-import Backend.Capture (capture)
+import Backend.Capture (save_machine)
 import Worker (artifact_within, artifact_at, effect_artifact)
 import Policy (Policy, policy, Standard)
-import Tool.Package (on_disk, target)
-import Backend.Pipeline (emit_native_ir, link_ir)
+import Tool.Package (on_disk, with_manifests, target)
+import Backend.Pipeline (link_ir)
+import Machine.Pipeline (machine_text, link_machine)
 import Data.String (ends_with, starts_with, trim, split, str_join)
 import Data.List (partition, map)
 import Stage0 (compiler_version)
 
 type Request
-  = Build(String, String, Result(Policy, String), (Bool, Bool))
+  = Build(String, String, Result(Policy, String), (Bool, Bool, String))
   | TestFiles(String, Int, Result(Policy, String))
   | Bootstrap(Bool, Result(Policy, String))
   | Check(String, Bool, Bool, Bool, Bool)
+  | ExplainCode(String)
+  | FormatFile(String, Bool, Bool)
   | StoreRead(String, String, String, Bool)
+  | PatchRun(String, String, String, (String, String))
   | WhyEffect(String, String, String, Bool)
   | WhyAlloc(String, String, Result(Policy, String), (String, Bool))
   | WhySlower(String, (String, String), (String, String), Bool)
@@ -38,6 +46,10 @@ let default_timeout_ms = 10000
 let newline_byte = 10
 
 fn store_request(r) = \(n) -> \(c) -> \(j) -> StoreRead(r, n, c, j)
+
+fn patch_request(v) = \(r) -> \(f) -> patch_args(v, r, f)
+
+fn patch_args(v, r, f) = \(a) -> \(x) -> PatchRun(v, r, f, (a, x))
 
 fn check_request(s) = \(cold) -> \(stats) -> check_output(s, cold, stats)
 
@@ -62,6 +74,28 @@ fn alloc_request(n) = \(f) -> \(o) -> \(args) -> WhyAlloc(n, f, o, args)
 
 fn slow_request(n) = \(fs) -> \(roots) -> \(j) -> WhySlower(n, fs, roots, j)
 
+fn explain_command() =
+  SubCmd {
+    key = "explain",
+    about = "Explain a diagnostic code with an example and a fix",
+    sub = map_p(
+        \(code) -> ExplainCode(code),
+        arg_str("CODE", "Diagnostic code such as E1001 or 1001"),
+      )
+  }
+
+fn format_command() =
+  SubCmd {
+    key = "fmt",
+    about = "Format a source file in place",
+    sub = build3(
+        \(name) -> \(check) -> \(stdout) -> FormatFile(name, check, stdout),
+        arg_str("FILE", "Source file"),
+        switch("check", "", "Check formatting without writing"),
+        switch("stdout", "", "Print the formatted file without writing"),
+      )
+  }
+
 fn options() =
   let file = arg_str_default(
       "FILE",
@@ -78,7 +112,7 @@ fn options() =
     )
   let function = arg_str("FUNCTION", "Function name")
   let json = switch("json", "", "Emit JSON")
-  let phase = arg_str("PHASE", "core, lowered or llvm")
+  let phase = arg_str("PHASE", "core, lowered, machine or llvm")
   let general = switch("general", "", "Use the general effect convention")
   let selection = build2(\(l) -> \(g) -> policy(l, g, "0"), level, general)
   let save = switch("save-temps", "", "Retain Core, lowered and LLVM artifacts")
@@ -87,10 +121,17 @@ fn options() =
       file,
       out,
       settings(level, general, "2"),
-      build2(
-          \(s) -> \(j) -> (s, j),
+      build3(
+          \(s) -> \(j) -> \(b) -> (s, j, b),
           save,
           switch("json", "", "Emit build diagnostics as JSON"),
+          opt_str(
+              "backend",
+              "",
+              "NAME",
+              "Code generator (llvm or native)",
+              "llvm",
+            ),
         ),
     )
   let root = arg_str_default(
@@ -113,6 +154,8 @@ fn options() =
     name = "prism",
     about = "Compile Prism programs",
     body = Group([
+        explain_command(),
+        format_command(),
         SubCmd { key = "test", about = "Run native tests", sub = tests },
         SubCmd {
           key = "bootstrap",
@@ -130,7 +173,7 @@ fn options() =
         },
         SubCmd {
           key = "store",
-          about = "Read a frozen store by name or digest",
+          about = "Read ROOT NAME, query KIND NAME FILE, namespace FILE or refresh DIR FILE",
           sub = build4(
               store_request,
               arg_str("ROOT", "Store directory"),
@@ -203,6 +246,31 @@ fn options() =
             )
         },
         SubCmd {
+          key = "patch",
+          about = "Stage, commit or discard one definition patch in a store",
+          sub = ap_p(
+              build4(
+                  patch_request,
+                  arg_str(
+                      "VERB",
+                      "fetch, impact, create, create-from, create-native FILE NAME REPLACEMENT, apply, commit or discard",
+                    ),
+                  arg_str("ROOT", "Store root"),
+                  arg_str("FILE", "Source file"),
+                  arg_str_default(
+                      "ARG",
+                      "Definition name, fetch for create-from, or patch to apply",
+                      "",
+                    ),
+                ),
+              arg_str_default(
+                  "REPLACEMENT",
+                  "Source of the new definition",
+                  "",
+                ),
+            )
+        },
+        SubCmd {
           key = "why-rebuild",
           about = "Compare current sources with the last successful check",
           sub = build2(
@@ -252,12 +320,17 @@ fn frontend(source, mode, opts : Policy) =
       request_artifact(worker, lib, source, mode, opts)
 
 fn request_artifact(worker, lib, source, mode, opts : Policy) =
-  let aim = on_disk(worker, lib, \() -> target(source))?
+  let cache =
+    if mode == "check-cached" then
+      check_cache(lib)
+    else
+      None
+  let aim = with_manifests(cache, worker, lib, \() -> target(source))?
   if not(file_exists(aim.entry)) then
     Err("{aim.entry}: file not found")
   elif mode == "check-cached" then
-    check_cached(worker, aim.entry, lib, aim.roots)
-  elif mode == "check" || mode == "check-json" then
+    check_cached(cache, worker, aim.entry, lib, aim.roots)
+  elif (mode == "check" || mode == "check-json" || mode == "semantic-bundle") then
     artifact_within(worker, mode, aim.entry, lib, aim.roots)
   else
     artifact_at(worker, mode, aim.entry, (lib, aim.roots), opts.level)
@@ -266,17 +339,20 @@ fn dump(phase, source, opts : Policy) =
   let general = opts.general
   if phase == "core" && not(general) then
     frontend(source, "core", opts)
-  elif phase == "lowered" || phase == "llvm" then
-    let document = frontend(source, if general then "lowered-general" else "lowered", opts)?
-    if phase == "lowered" then
-      Ok(document)
-    else
-      emit_native_ir("reuse", document)
+  elif phase == "lowered" then
+    frontend(source, if general then "lowered-general" else "lowered", opts)
+  elif phase == "machine" then
+    let lowered = dump("lowered", source, opts)?
+    machine_text(lowered)
+  elif phase == "llvm" then
+    frontend(source, if general then "machine-general" else "machine", opts)
   else
-    Err("expected core, lowered or llvm (--general applies after Core)")
+    Err(
+        "expected core, lowered, machine or llvm (--general applies after Core)",
+      )
 
 fn save_native(report, runtime, out, cc, level : String) =
-  capture("reuse", report, out)?
+  save_machine(report, out)?
   link_ir(runtime, out, cc, "-O{level}", None)
 
 -- Resolve the two sibling files once per stage. The workers stay separate,
@@ -285,19 +361,26 @@ fn build_tools(selection : Result(Policy, String)) =
   let opts = selection?
   let mode =
     if opts.general then
-      "native-general"
+      "machine-save-general"
     else
-      "native"
+      "machine-save"
   let home = getenv("PRISM_HOME")
   let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
   let lib = setting("PRISM_LIB", "{home}/lib")
   let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
-  let cc = setting("PRISM_CC", "clang")
+  let cc = c_compiler()?
   let aim = on_disk(worker, lib, \() -> target("src/Main.pr"))?
   let first = artifact_at(worker, mode, aim.entry, (lib, aim.roots), opts.level)?
   save_native(first, runtime, "frontend", cc, opts.backend)?
   let second = artifact_at(worker, mode, "src/Compiler.pr", (lib, aim.roots), opts.level)?
   save_native(second, runtime, "compiler", cc, opts.backend)
+
+-- Settle the compiler only when a link is about to run, so earlier refusals
+-- keep their place.
+fn linked(link) =
+  match c_compiler() of
+    Ok(cc) => link(cc)
+    Err(msg) => Err(msg)
 
 fn link_result(result, json) =
   match result of
@@ -310,11 +393,9 @@ fn link_result(result, json) =
       Err(diagnostic)
 
 fn build(source, out, opts : Policy, flags) =
-  let (save, json) = flags
-  let level = opts.backend
+  let (save, json, backend) = flags
   let home = getenv("PRISM_HOME")
   let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
-  let cc = setting("PRISM_CC", "clang")
   if (out == "" || out == source || ends_with(".pr", out) || starts_with("-", out)) then
     Err("invalid executable path {out}")
   elif (not(
@@ -322,12 +403,36 @@ fn build(source, out, opts : Policy, flags) =
           && file_exists("{runtime}/libprism_libm.a"),
       )) then
     Err("missing runtime archives in {runtime}")
-  elif save then
-    let report = frontend(source, if opts.general then "native-general" else "native", opts)?
-    link_result(save_native(report, runtime, out, cc, level), json)
+  elif backend == "native" then
+    let lowered = dump("lowered", source, opts)?
+    link_result(
+        linked(\(cc) -> link_machine(runtime, out, cc, save, lowered)),
+        json,
+      )
+  elif backend /= "llvm" then
+    Err("expected the llvm or native backend, not {backend}")
+  else
+    build_llvm(source, out, opts, runtime, (save, json))
+
+fn build_llvm(source, out, opts : Policy, runtime, flags) =
+  let (save, json) = flags
+  let level = opts.backend
+  if save then
+    let report = frontend(
+        source,
+        if opts.general then "machine-save-general" else "machine-save",
+        opts,
+      )?
+    link_result(
+        linked(\(cc) -> save_native(report, runtime, out, cc, level)),
+        json,
+      )
   else
     let ir = dump("llvm", source, opts)?
-    link_result(link_ir(runtime, out, cc, "-O{level}", Some(ir)), json)
+    link_result(
+        linked(\(cc) -> link_ir(runtime, out, cc, "-O{level}", Some(ir))),
+        json,
+      )
 
 fn finish_json(result, json) =
   if json then
@@ -347,8 +452,25 @@ fn diagnose(source, query) =
   println(trim(answer))
   Ok(())
 
+fn explain_code(code) =
+  match diagnostic_page(code) of
+    Some(page) =>
+      print(page)
+      Ok(())
+    None =>
+      eprint(
+          "Module Error[E7204]: unknown diagnostic code `{code}`: codes are spelled Ennnn, as printed at the head of a diagnostic",
+        )
+      exit(1)
+
 fn execute(request) =
   match request of
+    ExplainCode(code) => explain_code(code)
+    FormatFile(name, check, stdout) =>
+      if check && stdout then
+        cli_failure("--check and --stdout conflict", usage_error)
+      else
+        format_file(name, check, stdout)
     WhyEffect(name, label, source, json) =>
       diagnose(source) fn(worker, lib, entry, roots)
         let text = effect_artifact(worker, (name, label), entry, lib, roots)?
@@ -400,6 +522,11 @@ fn execute(request) =
             ])
         else
           Ok(answer)
+    PatchRun(verb, root, file, (subject, extra)) =>
+      let check = \(source) -> frontend(source, "check", Policy { level = Standard, general = false, backend = "0" })
+      let answer = run_patch(verb, root, file, (subject, extra), check)?
+      println(answer)
+      Ok(())
     Check(source, _, _, true, _) =>
       let result = frontend(
           source,
@@ -446,7 +573,8 @@ fn execute(request) =
         match level of
           Err(msg) => Err(msg)
           Ok(chosen) => build(source, out, chosen, flags)
-      finish_json(result, snd(flags))
+      let (_, json, _) = flags
+      finish_json(result, json)
     TestFiles(path, limit, opts) =>
       let chosen = opts?
       run_tests(path, limit, chosen)
@@ -479,8 +607,38 @@ fn expand_levels(argv : List(String)) : List(String) =
       else
         Cons(flag, expand_levels(rest))
 
+fn bundle(source : String) =
+  frontend(
+      source,
+      "semantic-bundle",
+      Policy { level = Standard, general = false, backend = "0" },
+    )
+
+fn semantic_command(verb, operand, name, file) =
+  match bundle(file) of
+    Err(msg) => cli_failure(msg, 1)
+    Ok(text) =>
+      match store_action(text, verb, operand, name) of
+        Ok(output) => print(output)
+        Err(msg) => cli_failure(msg, 1)
+
 fn main() =
   match args() of
+    [cmd, verb, kind, name, file] if cmd == "store" && verb == "query" =>
+      semantic_command(verb, kind, name, file)
+    [cmd, verb, dir, file] if cmd == "store" && verb == "refresh" =>
+      semantic_command(verb, dir, "", file)
+    [cmd, verb, file] if cmd == "store" && verb == "namespace" =>
+      semantic_command(verb, "", "", file)
+    [cmd, verb, file, name, replacement] if cmd == "patch" && verb == "create-native" =>
+      if not(file_exists(replacement)) then
+        cli_failure("missing replacement", 1)
+      match bundle(file) of
+        Err(msg) => cli_failure(msg, 1)
+        Ok(text) =>
+          match author(text, name, read_file(replacement)) of
+            Ok(output) => println(output)
+            Err(msg) => cli_failure(msg, 1)
     [flag] if flag == "--version" => println("prism {compiler_version}")
     flag :: rest if flag == bootstrap_tools =>
       let choice =

@@ -435,9 +435,11 @@ fn extend_frame(
   match arm_op(arm) of
     None => frame
     Some(op) =>
-      let (_, label) = op_scheme_label(op, env)
+      let (scheme, label) = op_scheme_label(op, env)
       match (label.args, frame_get(label.name, frame)) of
         ([], _) | (_, Some(_)) => frame
+        -- Private cells already carry the shared monomorphic payload.
+        (args, None) if is_nil(scheme.tyvars) => Cons((label.name, args), frame)
         (args, None) => Cons((label.name, fresh_effect_args(args)), frame)
 
 -- | Allocate type arguments for a fresh effect instance.
@@ -545,6 +547,8 @@ pub fn op_parts_with(
         [] => op_parts_of(name, instantiate(scheme))
         _ =>
           match frame_get(label.name, frame) of
+            Some(args) if is_nil(scheme.tyvars) && args == label.args =>
+              op_parts_of(name, instantiate(scheme))
             Some(args) => op_parts_of(name, instantiate_effect(scheme, args))
             None => tc_fail(Mismatch(want_unapplied_operation, name))
 

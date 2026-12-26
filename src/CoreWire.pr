@@ -363,20 +363,6 @@ fn write_sequence(
         )
       write_value(v)
 
-fn op_tag(op : IntOp) : String =
-  match op of
-    IntAdd => "Add"
-    IntSub => "Sub"
-    IntMul => "Mul"
-    IntEq => "Eq"
-    IntLt => "Lt"
-    IntGt => "Gt"
-    IntLe => "Le"
-    IntGe => "Ge"
-    IntNe => "Ne"
-    IntDiv => "Div"
-    IntRem => "Rem"
-
 fn optional_local(x : Option(Local)) =
   match x of
     None => tell(JBool(false))

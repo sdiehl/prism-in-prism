@@ -5,7 +5,7 @@
 import LLVM.IR (..)
 import LLVM.Builder (..)
 import Lowered (Layout, Program, Entry, Lifted)
-import Backend.Mangle (native_symbol)
+import Backend.Mangle (number_closure, native_symbol)
 import Data.Map (map_lookup, map_from_list, map_values, map_size)
 import Data.List (map, replicate, range, zip, append, flatten, map_accum)
 import Data.Foldable (length)
@@ -41,11 +41,9 @@ fn entry(f : Entry) = (native_symbol(f.name), words(length(f.params)))
 
 -- Keep symbolic IDs stable. Each arity gets a disjoint, contiguous range
 -- so a wrong-arity application still reaches the invalid switch arm.
-fn number(tag, f : Lifted) = (tag + 1, (f.id, tag))
-
 -- | Bind the same signatures and closure tags at definitions and uses.
 pub fn context(p : Program, groups : Map(Int, List(Lifted))) =
-  let (next, pairs) = map_accum(number, 1, flatten(map_values(groups)))
+  let (next, pairs) = map_accum(number_closure, 1, flatten(map_values(groups)))
   let tags = map_from_list(pairs)
   if not(map_size(tags) == next - 1) then
     reject("duplicate lifted function")

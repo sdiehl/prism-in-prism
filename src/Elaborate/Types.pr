@@ -467,9 +467,6 @@ pub fn layout(name : String, ctors : List(CtorInfo)) : DataDef ! {Refusal} =
     variants = zip_with(variant, cs, range(0, length(cs)))
   }
 
--- | The widest integer the backend stores unboxed.
-pub let max_immediate : Int = 4611686018427387903
-
 fn names(t : VTy) : List(String) =
   match t of
     VTuple(xs) => concat_map(names, xs)

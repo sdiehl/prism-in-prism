@@ -11,7 +11,7 @@ x86-64 and arm64, clang `-O0`).
 
 ## Run
 
-Needs the published Prism v0.37.0 on PATH (or set `PRISM`), Clang, ar,
+Needs the published Prism v0.38.0 on PATH (or set `PRISM`), Clang, ar,
 `just` and Python 3.11+. The library, C runtime and LLVM sources are vendored.
 
 ```sh

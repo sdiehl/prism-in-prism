@@ -186,6 +186,7 @@ pub type CoreError
   | ExpectedFunction(CoreType)
   | UnknownFunction(String)
   | DuplicateFunction(String)
+  | InvalidForward(String)
   | InvalidRow(List(CoreEffect))
   | WrongRow(List(CoreEffect), List(CoreEffect))
   | WrongArity
@@ -324,6 +325,21 @@ pub fn local(hint : String, ty : CoreType) : Local ! {Fresh} =
 
 -- | Reference a local by its lexical identity.
 pub fn use_local(x : Local) : Value = Var(bound_name(x.binder), x.ty, [])
+
+-- | Stable arithmetic spelling shared by both wire formats and folding.
+pub fn op_tag(op : IntOp) : String =
+  match op of
+    IntAdd => "Add"
+    IntSub => "Sub"
+    IntMul => "Mul"
+    IntEq => "Eq"
+    IntLt => "Lt"
+    IntGt => "Gt"
+    IntLe => "Le"
+    IntGe => "Ge"
+    IntNe => "Ne"
+    IntDiv => "Div"
+    IntRem => "Rem"
 
 -- | Whether an operator answers with a truth value.
 pub fn is_comparison(op : IntOp) : Bool @ noalloc =
@@ -715,13 +731,14 @@ fn node_type(
         reject_core(WrongArity)
       arguments(scope, request_args(r), vs)
       request_result(r)
-    Handle(action, binder, ret, cleanup, arms, _, row) =>
+    Handle(action, binder, ret, cleanup, arms, forwarded, row) =>
       expect_type(binder.ty, check_comp(scope, action))
       expect_answer(expected, check_comp(extend(scope, binder), ret))
       let _arms = map(\(arm) -> check_clause(scope, expected, row, arm), arms)
       match cleanup of
         Some(body) => expect_type(TUnit, check_comp(scope, body))
         None => ()
+      check_boundary(scope, (action, ret, cleanup), arms, forwarded, row)
       expected
     Bind(first, x, body) =>
       expect_type(x.ty, check_comp(scope, first))
@@ -826,6 +843,47 @@ fn expect_answer(want : CoreType, got : CoreType) : Unit ! {InvalidCore} =
     (TThunk(TFunction([], xs, x, a)), TThunk(TFunction([], ys, y, b))) if xs == ys && x == y && is_nil(residual(b, a)) =>
       ()
     _ => expect_type(want, got)
+
+-- A forwarded operation keeps its entire effect visible. Only fully
+-- handled labels can discharge an occurrence from the protected action.
+fn check_boundary(
+  scope : Scope,
+  bodies : (Comp, Comp, Option(Comp)),
+  arms : List(ClauseBody),
+  forwarded : List(Request),
+  row : List(CoreEffect)
+) : Unit ! {InvalidCore} =
+  let (action, ret, cleanup) = bodies
+  let labels =
+    foldl(\(ls, a) -> merge_rows(ls, [request_label(a.request)]), [], arms)
+  let names = map(\(a) -> a.request.op.name, arms)
+  let _seen =
+    foldl(\(seen, r) -> check_forward(scope, labels, seen, r), names, forwarded)
+  let left = map(request_label, forwarded)
+  let closed = filter(\(l) -> not(elem(l, left)), labels)
+  let rest = residual(effects_of(action), closed)
+  let outside = merge_rows(rest, effects_of(ret))
+  let exits =
+    match cleanup of
+      None => outside
+      Some(fin) => merge_rows(outside, effects_of(fin))
+  let required =
+    foldl(\(ls, a) -> merge_rows(ls, effects_of(a.body)), exits, arms)
+  if not(is_nil(residual(required, row))) then
+    reject_core(WrongRow(required, row))
+
+fn check_forward(
+  scope,
+  labels : List(CoreEffect),
+  seen : List(String),
+  r : Request
+) =
+  if not(length(r.types) == length(r.op.variables)) then
+    reject_core(WrongArity)
+  if elem(r.op.name, seen) || not(elem(request_label(r), labels)) then
+    reject_core(InvalidForward(r.op.name))
+  let _types = map(\(ty) -> check_type_rows(scope, ty), r.types)
+  r.op.name :: seen
 
 fn check_clause(
   scope : Scope,

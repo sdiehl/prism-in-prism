@@ -7,7 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from accounting import inventory
+from accounting import inventory, stage_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT.parent / "prism"
@@ -193,5 +193,8 @@ if __name__ == "__main__":
     check_comparator()
     check_store_wire()
     check_diagnostics()
-    for entry in ["src/CoreWire.pr", "src/Main.pr"]:
-        compare(Path(entry))
+    with TemporaryDirectory() as folder:
+        sources = Path(folder) / "src"
+        stage_sources(sources)
+        for entry in ["CoreWire.pr", "Main.pr"]:
+            compare(sources / entry)

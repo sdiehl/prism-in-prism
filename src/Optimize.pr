@@ -4,7 +4,8 @@
 import Core (CoreFn)
 import Control.Fresh (Fresh)
 import Data.List (map, foldl, append, zip)
-import Data.Map (map_from_list)
+import Data.Index (index_by)
+import Data.Map (map_empty)
 import Optimize.Facts (inspect)
 import Optimize.Specialize (Definition, Worker, discover)
 import Optimize.Substitute (Pass, Simplify, Share, Specialize, Inline, scope)
@@ -20,6 +21,14 @@ pub let pipeline : List(Pass) =
 pub fn describe(pair : (CoreFn, Span)) =
   let (f, span) = pair
   Definition { fn_body = f, facts = inspect(f.body), span = span }
+
+-- | A new lexical use table and cost summary accompany each rewritten body.
+-- Duplicate definitions are refused by the linked verifier. Decline all
+-- cross-definition optimizations if the index is requested before that.
+pub fn definition_index(ds : List(Definition)) =
+  match index_by(\(d : Definition) -> d.fn_body.name, ds) of
+    Ok(index) => index
+    Err(_) => map_empty
 
 fn instantiate(
   w : Worker,
@@ -39,7 +48,7 @@ pub fn run_pass(
   pass : Pass
 ) : List((CoreFn, Span)) ! {Fresh} =
   let ds = map(describe, entries)
-  let index = map_from_list(map(\(d) -> (d.fn_body.name, d), ds))
+  let index = definition_index(ds)
   let workers =
     if pass == Specialize then
       discover(ds, index)

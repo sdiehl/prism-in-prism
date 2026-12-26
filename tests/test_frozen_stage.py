@@ -99,6 +99,13 @@ class FrozenStage(unittest.TestCase):
         calls, totals = worker_counts(self.live, "compiler")
         self.assertEqual(len(calls), 3)
         self.assertEqual(totals["cells"], 13)
+        legacy = self.live / "compiler.worker.native.3"
+        record("machine-save", 4, 20)
+        with self.assertRaises(ValueError):
+            worker_counts(self.live, "compiler")
+        legacy.unlink()
+        _, totals = worker_counts(self.live, "compiler")
+        self.assertEqual(totals["cells"], 23)
         first.write_text("prism: 1 cells leaked\n")
         with self.assertRaises(ValueError):
             worker_counts(self.live, "compiler")

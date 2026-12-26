@@ -1,8 +1,11 @@
 -- | A machine for closed Core. Every pending computation is a frame on an
--- explicit stack and every computation entered costs one step, so a run is
--- bounded by its budget whatever the program does. The primitives are the
--- pure ones named here. A program that reaches for input, output or any
--- other primitive is refused, and its host is never touched.
+-- explicit stack and every computation entered costs one step, so every run has a budget.
+-- Configuration rejects IO. Pinned execution accepts only trace-backed
+-- console operations. Neither policy gives the program access to the host.
+import Execution.Trace (
+  ConsoleRequest, Input, LineInput, IntegerInput, Event, Mismatch, NextLine,
+  NextInteger, Stdout, Stderr, begin_trace, advance_trace, finish_trace
+)
 import Core (
   App, AsChar, AsInt, Bind, BoolVal, Branch, BuiltinCall, ClauseBody, Comp,
   CompNode, CoreFn, Direct, Effect, FloatPrim, Force, Handle, IfThenElse,
@@ -47,10 +50,14 @@ pub type Frame
 -- the Core was not something a checked program contains.
 pub type Stuck
   = Exhausted(Int, List(String))
+  | TraceMismatch(Mismatch)
   | Forbidden(String)
   | Trapped(String)
   | Illformed(String)
   deriving (Eq, Show)
+
+effect Console
+  exchange(ConsoleRequest) : Option(Input)
 
 effect Halt
   never halt(Stuck) : a
@@ -78,6 +85,7 @@ pub fn stuck_message(why : Stuck) : String =
   match why of
     Exhausted(steps, calls) =>
       "step budget exhausted after {steps} transitions in {str_join(" -> ", calls)}"
+    TraceMismatch(problem) => "input trace mismatch: {show(problem)}"
     Forbidden(what) => what
     Trapped(what) => what
     Illformed(what) => "invalid Core: {what}"
@@ -86,14 +94,53 @@ pub fn stuck_message(why : Stuck) : String =
 pub fn function_table(fs : List(CoreFn)) : Map(String, CoreFn) =
   foldl(\(table, f) -> map_insert(f.name, f, table), map_empty, fs)
 
--- | Apply a named function within a budget of steps. The answer carries the
--- steps the call took.
+-- | Apply a named function under the closed configuration policy.
 pub fn run_function(
   functions : Map(String, CoreFn),
   name : String,
   args : List(Datum),
   budget : Int
 ) : Result((Datum, Int), Stuck) =
+  handle execute(functions, name, args, budget) with
+    never exchange(req) =>
+      match req of
+        NextLine => Err(Forbidden("ReadLine performs input or output"))
+        NextInteger => Err(Forbidden("ReadInt performs input or output"))
+        Stderr(_) => Err(Forbidden("Eprint performs input or output"))
+        Stdout(_) => Err(Forbidden("printing performs output"))
+    return result => result
+
+-- | The observed prefix survives traps, refusals and exhausted budgets.
+pub type Execution = Execution {
+  result: Result((Datum, Int), Stuck),
+  events: List(Event),
+  remaining: List(Input)
+}
+
+-- | Replay typed input without giving the evaluated program host access.
+-- The cursor is outside guest resumptions. Resuming twice consumes two
+-- inputs and appends both outputs to the same chronological trace.
+pub fn run_pinned(
+  functions : Map(String, CoreFn),
+  name : String,
+  args : List(Datum),
+  budget : Int,
+  inputs : List(Input)
+) : Execution =
+  var cursor := begin_trace(inputs)
+  let result =
+    handle execute(functions, name, args, budget) with
+      exchange(req) resume k =>
+        match advance_trace(cursor, req) of
+          Err(reason) => Err(TraceMismatch(reason))
+          Ok((reply, next)) =>
+            cursor := next
+            k(reply)
+      return answer => answer
+  let (events, remaining) = finish_trace(cursor)
+  Execution { result = result, events = events, remaining = remaining }
+
+fn execute(functions, name, args, budget) =
   let m = Machine { functions = functions, budget = budget }
   let start = Point { owner = name, stack = [], steps = 0 }
   handle call(m, name, args, start) with
@@ -136,7 +183,7 @@ fn call(
   name : String,
   args : List(Datum),
   at : Point
-) : (Datum, Int) ! {Halt} =
+) : (Datum, Int) ! {Halt, Console} =
   match map_lookup(name, m.functions) of
     None => halt(Illformed("unknown function {name}"))
     Some(f) =>
@@ -166,7 +213,7 @@ fn enter(
   c : Comp,
   env : Map(Int, Datum),
   was : Point
-) : (Datum, Int) ! {Halt} =
+) : (Datum, Int) ! {Halt, Console} =
   if was.steps >= m.budget then
     halt(Exhausted(was.steps, calls(was)))
   let at = { was | steps = was.steps + 1 }
@@ -216,7 +263,7 @@ fn enter(
 
 -- The nodes that finish in one step: arithmetic and the pure primitives.
 -- Whatever would reach the host stops the run instead.
-fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt} =
+fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt, Console} =
   match node of
     IntPrim(op, a, b) =>
       match (operand(env, a), operand(env, b)) of
@@ -231,6 +278,20 @@ fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt} =
         MInt(x) => MInt(0 - x)
         MFloat(x) => MFloat(0.0 - x)
         _ => halt(Illformed("negated a value that is not a number"))
+    BuiltinCall(op, []) if op.convention == Port && op.name == "ReadLine" =>
+      let Some(LineInput(s)) = exchange(NextLine)
+      else
+        halt(Illformed("line reply"))
+      MText(s)
+    BuiltinCall(op, []) if op.convention == Port && op.name == "ReadInt" =>
+      let Some(IntegerInput(n)) = exchange(NextInteger)
+      else
+        halt(Illformed("integer reply"))
+      MInt(n)
+    BuiltinCall(op, [v]) if op.convention == Effect && op.name == "Eprint" =>
+      let MText(s) = operand(env, v) else halt(Illformed("expected error text"))
+      exchange(Stderr(s))
+      MUnit
     BuiltinCall(op, args) =>
       if op.convention == Effect || op.convention == Port then
         halt(Forbidden("{op.name} performs input or output"))
@@ -241,12 +302,21 @@ fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt} =
         MText(message) => halt(Trapped(message))
         MInt(code) => halt(Trapped("error {code}"))
         _ => halt(Illformed("a trap without a message"))
-    PrintInt(_) | PrintText(_) | Newline =>
-      halt(Forbidden("printing performs output"))
+    PrintInt(v) =>
+      let MInt(n) = operand(env, v) else halt(Illformed("expected an integer"))
+      exchange(Stdout(show(n)))
+      MUnit
+    PrintText(v) =>
+      let MText(s) = operand(env, v) else halt(Illformed("expected text"))
+      exchange(Stdout(s))
+      MUnit
+    Newline =>
+      exchange(Stdout("\n"))
+      MUnit
     _ =>
       halt(Illformed("a node that moves control was left to finish in a step"))
 
-fn leave(m : Machine, d : Datum, at : Point) : (Datum, Int) ! {Halt} =
+fn leave(m : Machine, d : Datum, at : Point) : (Datum, Int) ! {Halt, Console} =
   match at.stack of
     [] => (d, at.steps)
     Then(o, x, rest, env) :: below =>

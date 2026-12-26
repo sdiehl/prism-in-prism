@@ -1,0 +1,74 @@
+-- | The route from a lowered program to a linked executable that does not
+-- pass through LLVM.
+import Machine.IR (Module)
+import Machine.Lower (lower_program)
+import Machine.Print (show_module)
+import Machine.Verify (verify)
+import Machine.Arm64.Select (select_functions)
+import Machine.Object (assemble)
+import Machine.MachO (object_file)
+import Backend.Pipeline (verified_program)
+import Tool.Host (utility, remove_tree)
+import Refusal (attempt)
+import Wire (bytes_of_buf)
+import Data.Bytes (write_bytes)
+import Data.String (str_join, trim)
+
+let ownership = "reuse"
+
+let supported_host = "Darwin arm64"
+
+-- | Check ownership exactly as the LLVM route does, then lower and verify.
+pub fn machine_module(document : String) : Result(Module, String) =
+  let checked = verified_program(ownership, document)?
+  let m = lower_program(checked)?
+  match verify(m) of
+    [] => Ok(m)
+    problems => Err(str_join("\n", problems))
+
+-- | The machine program as text.
+pub fn machine_text(document : String) : Result(String, String) =
+  let m = machine_module(document)?
+  Ok(show_module(m))
+
+-- | Write a relocatable object for the lowered program.
+pub fn write_object(document : String, path : String) : Result(Unit, String) =
+  let m = machine_module(document)?
+  let o = attempt(\() -> assemble(select_functions(m.functions), m.constants))?
+  write_bytes(path, bytes_of_buf(object_file(o)))
+
+fn check_host() : Result(Unit, String) =
+  let host = utility("/usr/bin/uname", ["-sm"])?
+  if trim(host) == supported_host then
+    Ok(())
+  else
+    Err("the native backend supports only {supported_host}, not {trim(host)}")
+
+-- | Assemble the program and link it against the runtime archives. The
+-- object stays beside the executable only when asked.
+pub fn link_machine(
+  runtime : String,
+  out : String,
+  cc : String,
+  keep : Bool,
+  document : String
+) : Result(Unit, String) =
+  check_host()?
+  let object = "{out}.o"
+  write_object(document, object)?
+  let linked = utility(cc, [
+      object,
+      "{runtime}/libprism_rt.a",
+      "{runtime}/libprism_libm.a",
+      "-lm",
+      "-pthread",
+      "-o",
+      out,
+    ])
+  let cleaned =
+    if keep then
+      Ok(())
+    else
+      remove_tree(object)
+  linked?
+  cleaned

@@ -53,10 +53,43 @@ pub type Shape = Shape {
   latent: List(CoreEffect)
 }
 
+-- | Preserve source order and keep every candidate, including standby
+-- providers. Custom methods still compare their full typed signatures.
+pub type RuleIndex = RuleIndex {
+  all_rules: List(Rule),
+  equality: List(Rule),
+  ordering: List(Rule),
+  renderers: List(Rule),
+  displays: List(Rule),
+  custom_rules: List(Rule)
+}
+
+-- | Build once per scope, shared by handwritten and derived bodies.
+pub fn index_rules(rs : List(Rule)) =
+  RuleIndex {
+    all_rules = rs,
+    equality = filter(\(r) -> r.method == EqualTo, rs),
+    ordering = filter(\(r) -> r.method == CompareTo, rs),
+    renderers = filter(\(r) -> r.method == Render, rs),
+    displays = filter(\(r) -> r.method == Display, rs),
+    custom_rules = filter(
+        \(r) -> match r.method of { Custom(_, _, _, _, _) => true, _ => false },
+        rs,
+      )
+  }
+
+fn candidates_for(rs : RuleIndex, m : DictMethod) =
+  match m of
+    EqualTo => rs.equality
+    CompareTo => rs.ordering
+    Render => rs.renderers
+    Display => rs.displays
+    Custom(_, _, _, _, _) => rs.custom_rules
+
 -- | The available instances and local evidence parameters.
 pub type EvidenceScope = EvidenceScope {
   params: List((Need, Local)),
-  rules: List(Rule),
+  rules: RuleIndex,
   picks: List((Need, String))
 }
 
@@ -283,7 +316,7 @@ fn display(
   match t of
     TString | TParam(_) => invoke(env, Need(Render, t), vs)
     TData(name, [_]) if name == "List" =>
-      let [(r, ts)] = matching(env.rules, Render, t, None)
+      let [(r, ts)] = matching(env.rules.renderers, Render, t, None)
       else
         reject("unsupported instance {show(t)}")
       let needs =
@@ -366,7 +399,7 @@ pub fn invoke(
       comp(result, App(comp(f, Force(use_local(x))), vs))
     [] =>
       let Need(m, t) = n
-      let candidates = matching(env.rules, m, t, None)
+      let candidates = matching(candidates_for(env.rules, m), m, t, None)
       match candidates of
         [] => primitive_method(env, n, vs)
         [found] => provided(env, found, n, vs)
@@ -401,7 +434,7 @@ pub fn invoke_at(
   match filter(\(pair) -> fst(pair) == n, env.params) of
     (_, x) :: _ => held_call(n, x, inputs, (actual, observed))
     [] =>
-      match matching(env.rules, m, t, None) of
+      match matching(candidates_for(env.rules, m), m, t, None) of
         [(r, _)] => instance_call(env, r, inputs, (actual, observed))
         [] => reject("unsupported instance {show(t)}")
         _ => reject("ambiguous method")
@@ -478,7 +511,7 @@ pub fn invoke_from(
 ) : Comp ! {Fresh, Refusal} =
   let (n, owner) = named
   let Need(m, t) = n
-  match matching(env.rules, m, t, Some(owner)) of
+  match matching(candidates_for(env.rules, m), m, t, Some(owner)) of
     [found] => provided(env, found, n, vs)
     _ => invoke(unpicked(env), n, vs)
 
@@ -598,7 +631,7 @@ pub fn method_call(
   t : CoreType,
   vs : List(Value)
 ) : Comp ! {Fresh, Refusal} =
-  let Some(m) = class_method(env.rules, cls, name)
+  let Some(m) = class_method(env.rules.all_rules, cls, name)
   else
     reject("unsupported dictionary {cls}")
   invoke(env, Need(m, t), vs)

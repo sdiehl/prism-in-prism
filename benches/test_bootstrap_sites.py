@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from bootstrap_sites import instrument, owners, summarize
+from bootstrap_sites import instrument, owners, summarize, separate_guards
 
 IR = """define i64 @first() {
   %a = call ptr @prism_alloc(i64 3)
@@ -54,6 +54,20 @@ define i64 @prismap_1() {
         self.source.write_text(self.source.read_text().replace("@root()", "@prismlam_3()"))
         with self.assertRaisesRegex(ValueError, "cyclic"):
             owners(self.source)
+
+    def test_guard_visits_are_not_allocations(self):
+        self.source.write_text(IR.replace("  %c", """  call void @prism_rc_inc.word(i64 %x)
+  call void @prism_rc_dec.word(i64 %x)
+  call void @prism_rc_dec(i64 %x)
+  %c"""))
+        sites = instrument(self.source, self.output, trace_rc=True)
+        rows = ["4 0", "7 5", "2 0", "3 0", "1 0"]
+        allocs, samples, guards = separate_guards(sites, rows, {"second": "root"})
+        self.assertEqual(guards, {"root": 5})
+        self.assertEqual(allocs, self.sites)
+        self.assertEqual(summarize(allocs, samples, COUNTERS)["fresh"], 7)
+        with self.assertRaises(ValueError):
+            separate_guards(sites, rows[:-1], {})
 
     def test_fresh_and_reuse(self):
         totals = summarize(self.sites, ["4 0", "7 5", "0 0"], COUNTERS)

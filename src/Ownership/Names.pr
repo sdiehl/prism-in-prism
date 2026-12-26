@@ -1,4 +1,5 @@
 -- | Give binders independent identities before computing last uses.
+import Data.Maybe (option_to_list)
 import Lowered (..)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Refusal (Refusal, reject)
@@ -17,18 +18,13 @@ fn rename(env, a : Atom) : Atom ! {Refusal} =
     Closure(id, xs) => Closure(id, map(\(v) -> resolve(env, v), xs))
     _ => a
 
-fn field(slot) =
-  match slot of
-    Some(x) => [x]
-    None => []
-
 -- | Names introduced by an arm, in slot order.
 pub fn bindings(pat) =
   match pat of
     DefaultArm => []
     VariableArm(x) => [x]
-    Nullable(_, slot) => field(slot)
-    Fields(_, slots) => concat_map(field, slots)
+    Nullable(_, slot) => option_to_list(slot)
+    Fields(_, slots) => concat_map(option_to_list, slots)
 
 fn slot_name(env, slot) =
   match slot of
@@ -46,10 +42,17 @@ fn extend(env, xs) =
   let names = map(\(_) -> gensym("v"), xs)
   (append(zip(xs, names), env), names)
 
-fn arm_names(env, arm) =
+-- Both binders alias the inspected word. Resolve them before computing
+-- last uses so a transfer does not need to retain and release that word.
+fn arm_names(env, parent, arm) =
   let (pat, body) = arm
-  let (inner, _) = extend(env, bindings(pat))
-  (pattern_name(inner, pat), scope(inner, body))
+  match pat of
+    VariableArm(x) => (DefaultArm, scope((x, parent) :: env, body))
+    Nullable(present, Some(x)) =>
+      (Nullable(present, None), scope((x, parent) :: env, body))
+    _ =>
+      let (inner, _) = extend(env, bindings(pat))
+      (pattern_name(inner, pat), scope(inner, body))
 
 fn scope(env : List((String, String)), b : Action) : Action ! {Fresh, Refusal} =
   let args = \(xs) -> map(\(a) -> rename(env, a), xs)
@@ -61,6 +64,8 @@ fn scope(env : List((String, String)), b : Action) : Action ! {Fresh, Refusal} =
       if op == "Dup" || op == "Drop" then
         reject("unexpected ownership operation")
       Primitive(op, args(xs))
+    BuiltinCall(op, [a, z]) if text_comparison(op) =>
+      BinaryOp(op, Owned(rename(env, a)), Owned(rename(env, z)))
     BuiltinCall(op, xs) => BuiltinCall(op, args(xs))
     BinaryOp(op, Owned(a), Owned(z)) =>
       BinaryOp(op, Owned(rename(env, a)), Owned(rename(env, z)))
@@ -74,12 +79,12 @@ fn scope(env : List((String, String)), b : Action) : Action ! {Fresh, Refusal} =
     Choose(a, y, n) => Choose(rename(env, a), scope(env, y), scope(env, n))
     Inspect(a, arms) =>
       let value = rename(env, a)
-      let cases = map(\(arm) -> arm_names(env, arm), arms)
+      let cases = \(name) -> Inspect(NamedLocal(name), map(\(arm) -> arm_names(env, name, arm), arms))
       match value of
-        NamedLocal(_) => Inspect(value, cases)
+        NamedLocal(name) => cases(name)
         _ =>
           let name = gensym("v")
-          Bind(Yield(value), name, Inspect(NamedLocal(name), cases))
+          Bind(Yield(value), name, cases(name))
     _ => reject("unexpected reuse operation")
 
 fn entry_names(f : Entry) =

@@ -12,7 +12,7 @@ import Data.List (map, zip_with)
 import Data.Map (map_lookup)
 import Refusal (or_reject)
 import Data.Foldable (length)
-import Lowered (PassWord, Untag, Unbox, Builtin)
+import Lowered (PassWord, Untag, Unbox, Builtin, text_comparison)
 
 let retain_name = "prism_rc_inc"
 
@@ -108,7 +108,15 @@ let float_tests =
     ]
 
 -- | Read both operands. The caller releases any owned words afterwards.
-pub fn binary_op(c, op, x, y) =
+pub fn binary_op(c : Context, op, x, y) =
+  if text_comparison(op) then
+    match map_lookup(op, c.layout.builtins) of
+      Some(spec) if not(spec.consumes) => invoke_builtin(c, spec, [x, y], false)
+      _ => invalid_ir("expected a read-only comparison {op}")
+  else
+    numeric_op(c, op, x, y)
+
+fn numeric_op(c, op, x, y) =
   match assoc_get(float_ops, op) of
     Some(bin) =>
       float_out(c, build(Binary(bin, float_in(c, x), float_in(c, y))))
@@ -226,12 +234,12 @@ fn adapt(c, mode, x) =
     Untag => build(Binary(AShr, x, word(1)))
     Unbox => invoke_name(c, "prism_unbox", [x])
 
-fn lower_builtin(c, spec : Builtin, xs) =
+fn invoke_builtin(c, spec : Builtin, xs, owned) =
   if not(length(xs) == length(spec.inputs)) then
     invalid_ir("wrong arity for {spec.symbol}")
   let args = zip_with(\(mode, x) -> adapt(c, mode, x), spec.inputs, xs)
   let r = invoke_name(c, spec.symbol, args)
-  if not(spec.consumes) then
+  if owned && not(spec.consumes) then
     map(release, xs)
     ()
   if spec.retag then
@@ -242,5 +250,5 @@ fn lower_builtin(c, spec : Builtin, xs) =
 -- | Adapt the arguments before the call and release original words after it.
 pub fn builtin_call(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
   match map_lookup(op, c.layout.builtins) of
-    Some(spec) => lower_builtin(c, spec, xs)
+    Some(spec) => invoke_builtin(c, spec, xs, true)
     None => invalid_ir("unsupported builtin {op}")

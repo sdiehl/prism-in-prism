@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,16 +54,59 @@ def invoke(cwd, cmd, env):
     return result.stdout
 
 
+def ir_directory(root, level):
+    # Preserve the default pair paths consumed by llvm-audit and rc-audit.
+    return root if level == 1 else root / f"O{level}"
+
+
+def environment(tmp):
+    return dict(PATH=os.environ["PATH"], LC_ALL="C", TZ="UTC", HOME=tmp, TMPDIR=tmp,
+                PRISM_COMPILER_CACHE="0")
+
+
+def refusal(result):
+    detail = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr.decode(errors="replace"))
+    code = re.search(r"\bE[0-9]{4}\b", detail)
+    return {"kind": "refusal" if code else "compiler-failure",
+            "code": code.group() if code else None, "exit": result.returncode,
+            "diagnostic": detail[-4000:]}
+
+
 def trial(args, path, level, route, imports=()):
     with TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         prepare(path, cwd)
         for name in imports:
-            shutil.copyfile(path.with_name(name), cwd / name)
-        env = dict(PATH=os.environ["PATH"], LC_ALL="C", TZ="UTC", HOME=tmp, TMPDIR=tmp,
-                   PRISM_COMPILER_CACHE="0")
+            (cwd / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path.parent / name, cwd / name)
+        env = environment(tmp)
+        if route in ("interp", "lowered"):
+            flags = ["run"] if route == "interp" else ["dump", "lowered"]
+            before = files(cwd)
+            result = subprocess.run([args.reference, *flags, f"-O{level}", "Input.pr"],
+                                    cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE if route == "interp" else subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, timeout=240 if route == "lowered" else 90)
+            if result.returncode:
+                return refusal(result)
+            if route == "lowered":
+                return {"status": 0}
+            if not result.stdout.endswith(b"=> ()\n"):
+                return {"kind": "inconclusive", "blocked": "expected a Unit entry point"}
+            # The CLI writes compile diagnostics and program stderr to one pipe.
+            # Strip only the exact diagnostic prefix from an independent check.
+            stderr = result.stderr
+            if stderr:
+                check = subprocess.run([args.reference, "check", f"-O{level}", "Input.pr"],
+                                       cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                       capture_output=True, timeout=90)
+                if check.returncode or not stderr.startswith(check.stderr):
+                    return {"kind": "inconclusive", "blocked": "inconsistent compile diagnostics"}
+                stderr = stderr.removeprefix(check.stderr)
+            return observation(path, cwd, before, 0, result.stdout.removesuffix(b"=> ()\n").hex(),
+                               stderr.hex())
         flags = ["Input.pr", f"-O{level}", "--backend-opt", "0"]
-        collect = level == 1 and route in ("rust", "prism")
+        collect = level in getattr(args, "ir_levels", (1,)) and route in ("rust", "prism")
         if route in ("rust", "cells"):
             env["PRISM_EFFECT_ROUTE"] = "auto" if route == "rust" else "cells"
             cmd = [args.reference]
@@ -72,43 +116,63 @@ def trial(args, path, level, route, imports=()):
                 cmd.append("--general")
             if collect:
                 cmd.append("--save-temps")
-        invoke(cwd, [*cmd, *flags, "-o", "program"], env)
+        result = subprocess.run([*cmd, *flags, "-o", "program"], cwd=cwd, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        if result.returncode:
+            return refusal(result)
         if collect:
             ir = (invoke(cwd, [args.reference, "dump", "llvm", *flags], env)
                   if route == "rust" else (cwd / "program.ll").read_bytes())
             if b"define " not in ir:
                 raise ValueError("empty LLVM module")
-            (args.output / f"{path.stem}.{route}.ll").write_bytes(ir)
+            (ir_directory(args.output, level) / f"{path.stem}.{route}.ll").write_bytes(ir)
         before = files(cwd)
         status, out, err = invoke(cwd, [args.observer], env).decode().splitlines()
-        after = files(cwd)
-        if path == TRACE:
-            events = (cwd / "events").read_bytes()
-            if events != EXPECTED_EVENTS:
-                raise ValueError(f"unexpected event trace {events!r}")
-        return dict(events=events.hex() if path == TRACE else None, status=int(status), stdout=out, stderr=err,
-                    files={k: after.get(k) for k in before.keys() | after.keys()
-                           if before.get(k) != after.get(k)})
+        return observation(path, cwd, before, int(status), out, err)
+
+
+def observation(path, cwd, before, status, out, err):
+    after = files(cwd)
+    events = (cwd / "events").read_bytes() if path.name == TRACE.name and (cwd / "events").exists() else None
+    return dict(events=events.hex() if events is not None else None, status=status,
+                stdout=out, stderr=err, files={k: after.get(k) for k in before.keys() | after.keys()
+                                               if before.get(k) != after.get(k)})
+
+
+def observe(args, path, key, imports=()):
+    route, level = key.split("-")
+    try:
+        return trial(args, path, int(level), route, imports)
+    except subprocess.TimeoutExpired:
+        return {"kind": "timeout"}
+    except (ValueError, OSError) as e:
+        signal = re.search(r"Signaled\((\d+)\)", str(e))
+        if signal and str(args.observer) in str(e):
+            return {"kind": "signal", "signal": int(signal[1])}
+        return {"kind": "timeout" if "DeadlineExceeded" in str(e) else "inconclusive",
+                "blocked": str(e)}
 
 
 def case(args, path, imports=()):
     observations = {}
     for level in args.levels:
         for route in args.routes:
-            try:
-                observed = trial(args, path, level, route, imports)
-            except (ValueError, subprocess.TimeoutExpired, OSError) as e:
-                observed = {"blocked": str(e)}
-            observations[f"{route}-{level}"] = observed
+            key = f"{route}-{level}"
+            observations[key] = observe(args, path, key, imports)
     failures = classify(observations)
+    if path == TRACE:
+        failures.extend(key for key, value in observations.items()
+                        if key not in failures and value.get("events") != EXPECTED_EVENTS.hex())
     data = dict(source=digest(path.read_bytes()), observations=observations, failures=failures)
-    data["llvm"] = {
-        route: digest((args.output / f"{path.stem}.{route}.ll").read_bytes())
-        for route in ("rust", "prism") if "status" in observations[f"{route}-1"]
-    }
     if imports:
-        data["imports"] = {n: digest(path.with_name(n).read_bytes()) for n in imports}
-    (args.output / (path.stem + ".json")).write_text(json.dumps(data, sort_keys=True) + "\n")
+        data["imports"] = {n: digest((path.parent / n).read_bytes()) for n in imports}
+    for level in getattr(args, "ir_levels", (1,)):
+        directory = ir_directory(args.output, level)
+        data["llvm"] = {
+            route: digest((directory / f"{path.stem}.{route}.ll").read_bytes())
+            for route in ("rust", "prism") if "status" in observations[f"{route}-{level}"]
+        }
+        (directory / (path.stem + ".json")).write_text(json.dumps(data, sort_keys=True) + "\n")
     print(path.stem, failures or "agree", flush=True)
     return len(failures)
 
@@ -125,7 +189,7 @@ def checked_pair(directory, name):
 
 
 def classify(observations):
-    baseline = observations["rust-1"]
+    baseline = observations["interp-0"] if "interp-0" in observations else observations["rust-1"]
     return [key for key, value in observations.items()
             if "status" not in value or value != baseline]
 

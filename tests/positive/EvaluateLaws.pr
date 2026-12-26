@@ -2,7 +2,11 @@ import Core (..)
 import Control.Fresh (Fresh, run_fresh)
 import Evaluate (
   Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, function_table,
-  run_function
+  run_function, run_pinned, TraceMismatch
+)
+import Execution.Trace (
+  NextInteger, LineInput, IntegerInput, Missing, Unexpected, Written,
+  Diagnostic, Consumed
 )
 import Test (expect_equal)
 
@@ -172,3 +176,79 @@ test fn a_read_past_the_end_traps() =
       Err(Trapped("index 5 is outside a length of 2")),
       answer([past_the_end()], "past", [], 1000),
     )
+
+fn read_number() =
+  let op =
+    BuiltinOp {
+      name = "ReadInt",
+      convention = Port,
+      types = [],
+      params = [],
+      result = TInt
+    }
+  int(BuiltinCall(op, []))
+
+fn sequence(first : Comp, rest : Comp) : Comp ! {Fresh} =
+  { rest | node = Bind(first, local("ignored", first.result), rest) }
+
+fn echo_twice() : CoreFn ! {Fresh} =
+  let x = local("x", TInt)
+  let output = Comp { result = TUnit, node = PrintInt(use_local(x)) }
+  let action =
+    int(Bind(int(Perform(ask(), [])), x, sequence(output, read_number())))
+  define("echo_twice", [], handled(action, both))
+
+test fn resumption_does_not_rewind_console_input() =
+  let table = function_table([run_fresh(echo_twice)])
+  let first = IntegerInput(40)
+  let second = IntegerInput(2)
+  let inputs = [first, second, LineInput("later")]
+  let report = run_pinned(table, "echo_twice", [], 100, inputs)
+  let Ok((MInt(n), _)) = report.result else fail()
+  expect_equal(42, n)
+  expect_equal(
+      [Written("1"), Consumed(first), Written("2"), Consumed(second)],
+      report.events,
+    )
+  expect_equal([LineInput("later")], report.remaining)
+
+test fn a_wrong_read_keeps_the_prefix_and_unconsumed_input() =
+  let table = function_table([run_fresh(echo_twice)])
+  let wrong = LineInput("40")
+  let report = run_pinned(table, "echo_twice", [], 100, [wrong])
+  let Err(reason) = report.result else fail()
+  expect_equal(TraceMismatch(Unexpected(NextInteger, wrong)), reason)
+  expect_equal([Written("1")], report.events)
+  expect_equal([wrong], report.remaining)
+  let Err(missing) = run_pinned(table, "echo_twice", [], 100, []).result
+  else
+    fail()
+  expect_equal(TraceMismatch(Missing(NextInteger)), missing)
+
+fn streams() : CoreFn ! {Fresh} =
+  let op =
+    BuiltinOp {
+      name = "Eprint",
+      convention = Effect,
+      types = [],
+      params = [TString],
+      result = TUnit
+    }
+  let output = Comp { result = TUnit, node = PrintText(TextVal("before")) }
+  let err = Comp { result = TUnit, node = BuiltinCall(op, [TextVal("oops")]) }
+  let nl = Comp { result = TUnit, node = Newline }
+  let stop = int(Trap(TextVal("stop")))
+  define("streams", [], sequence(output, sequence(err, sequence(nl, stop))))
+
+test fn ordered_output_survives_a_trap_or_budget_stop() =
+  let table = function_table([run_fresh(streams)])
+  let report = run_pinned(table, "streams", [], 100, [])
+  let Err(reason) = report.result else fail()
+  expect_equal(Trapped("stop"), reason)
+  expect_equal(
+      [Written("before"), Diagnostic("oops"), Written("\n")],
+      report.events,
+    )
+  let short = run_pinned(table, "streams", [], 2, [])
+  let Err(Exhausted(2, _)) = short.result else fail()
+  expect_equal([Written("before")], short.events)

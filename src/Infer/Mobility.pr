@@ -13,8 +13,8 @@ import Syntax.Ast (..)
 import Syntax.Walk (expr_children)
 import Solve (..)
 import Infer.Environment (
-  CtorInfo, EnvEntry, BValue, BOperation, BInstance, BGlobals, BPending, Global,
-  Bound, Mutable, string_member, cell_ops, scope_items
+  CtorInfo, EnvEntry, BValue, BOperation, BInstance, BGlobals, BPublished,
+  BPending, Global, Bound, Mutable, string_member, cell_ops, scope_items
 )
 import Infer.Annotation (nominal_name)
 import Infer.Instance (Evidence, Carried)
@@ -69,6 +69,10 @@ fn held_source(name : String, env : List(EnvEntry)) : Held =
         HeldCode
       else
         held_source(name, rest)
+    BPublished(values) :: rest =>
+      match map_lookup(name, values) of
+        Some(_) => HeldCode
+        None => held_source(name, rest)
     BGlobals(index) :: _ =>
       match map_lookup(name, index) of
         Some(BValue(_, _, _, _)) => HeldCode

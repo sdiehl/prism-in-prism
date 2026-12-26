@@ -62,3 +62,7 @@ pub fn effect_artifact(path, query, source, lib, roots) =
         search,
         [source],
       ]))
+
+-- | Check a private replacement with the original file identity and search path.
+pub fn candidate_artifact(worker, source, lib, roots, candidate) =
+  collect_with(worker, "semantic-candidate", (source, lib, roots), [candidate])

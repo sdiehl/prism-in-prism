@@ -1,12 +1,12 @@
 -- | Compile each test module once, then run each case in a bounded child.
-import Tool.Host (utility, fresh, setting)
-import Backend.Pipeline (emit_native_ir, link_ir)
+import Tool.Host (fresh, setting, c_compiler, matching, remove_tree)
+import Backend.Pipeline (link_ir)
 import Backend.Capture (unpack_report)
 import Tool.Package (on_disk, sources_near)
 import Worker (artifact_at)
 import Policy (Policy)
 import Proc (command, collect, run_proc, text, Exited)
-import Data.List (filter, append)
+import Data.List (append)
 import Data.Set (set_from_list, set_to_list)
 import Data.String (contains, ends_with, split)
 import Data.Foldable (length)
@@ -26,8 +26,8 @@ type Run = Run {
 }
 
 fn files(root : String) =
-  let paths = utility("/usr/bin/find", [root, "-type", "f", "-name", "*.pr", "-print0"])?
-  Ok(set_to_list(set_from_list(filter(\(p) -> p /= "", split(0, paths)))))
+  let paths = matching(root, "**/*.pr")?
+  Ok(set_to_list(set_from_list(paths)))
 
 fn existing(root) =
   if file_exists(root) then
@@ -82,7 +82,7 @@ fn run_file(run : Run, file : String) =
   else
     let data = artifact_at(
         run.worker,
-        if run.opts.general then "test-suite-general" else "test-suite",
+        if run.opts.general then "machine-tests-general" else "machine-tests",
         file,
         (run.lib, run.roots),
         run.opts.level,
@@ -94,10 +94,9 @@ fn run_file(run : Run, file : String) =
 
 fn run_suite(run : Run, file, data) =
   let runtime = setting("PRISM_RUNTIME", "{run.home}/runtime")
-  let cc = setting("PRISM_CC", "clang")
-  let (header, doc) = unpack_report(data)?
+  let (header, ir) = unpack_report(data)?
   let names = split(comma, header)
-  let ir = emit_native_ir("reuse", doc)?
+  let cc = c_compiler()?
   link_ir(runtime, run.binary, cc, "-O{run.opts.backend}", Some(ir))?
   Ok((length(names), run_cases(run.binary, file, names, run.limit, 0)))
 
@@ -142,6 +141,5 @@ pub fn run_tests(path, limit, opts) =
         roots = roots
       }
     let result = run_files(run, paths, 0, 0)
-    let _removed = utility("/bin/rm", ["-f", binary])?
-    let _clean = utility("/bin/rmdir", [work])?
+    let _clean = remove_tree(work)?
     result

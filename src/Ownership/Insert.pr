@@ -135,13 +135,17 @@ fn insert(
       Flow { code = call.code, live = fun.live }
     Bind(first, x, rest) =>
       let next = insert(info, loans, after, rest)
-      let code =
-        if set_member(x, next.live) then
-          next.code
-        else
-          prefix("Drop", x, next.code)
-      let head = insert(info, loans, set_delete(x, next.live), first)
-      Flow { code = Bind(head.code, x, code), live = head.live }
+      let live = set_member(x, next.live)
+      match first of
+        Yield(_) if not(live) => next
+        _ =>
+          let code =
+            if live then
+              next.code
+            else
+              prefix("Drop", x, next.code)
+          let head = insert(info, loans, set_delete(x, next.live), first)
+          Flow { code = Bind(head.code, x, code), live = head.live }
     Choose(a, y, n) =>
       let yes = insert(info, loans, after, y)
       let no = insert(info, loans, after, n)

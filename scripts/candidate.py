@@ -66,6 +66,7 @@ STABLE = QUICK + (
 NATIVE = STABLE + (
     Check("standalone", just("standalone")),
     Check("relocate", installed("standalone"), ("standalone",)),
+    Check("optimizer", just("optimizer-lab", "target/optimizer-lab"), ("standalone",)),
     Check("incremental", installed("incremental"), ("standalone",)),
     Check("diagnostics", installed("diagnostics"), ("standalone",)),
     Check("explanations", installed("explanations"), ("standalone",)),

@@ -1,7 +1,8 @@
 """Attribute direct product and closure allocations in a frozen bootstrap.
 
-Use --phase frontend or --phase emit on a native-bootstrap stage with
-flattened sources. The default replays the installed driver.
+Use --phase machine --level 2 on an installed bootstrap stage to count
+allocation sites and RC guard visits by owner. Use --phase frontend or
+--phase emit on a native-bootstrap stage with flattened sources. The default replays the installed driver.
 
 Pass --runtime-src /path/to/prism/runtime to track peak live cells as well.
 Probes live only in the temporary build. The measured driver must emit
@@ -59,7 +60,7 @@ def owners(source):
     return parents
 
 
-def instrument(source, dest):
+def instrument(source, dest, trace_rc=False):
     sites = []
     with source.open() as src, dest.open("w") as out:
         owner = None
@@ -76,6 +77,11 @@ def instrument(source, dest):
                 out.write(f"  call void @{PROBE}(i64 {len(sites)}, i64 {token or 0})\n")
                 sites.append(dict(function=owner, ordinal=ordinal, kind=kind, words=int(words)))
                 ordinal += 1
+            elif trace_rc and re.search(r"call void @prism_rc_(inc|dec)\.word\(", line):
+                # Guard visits include immediate words. The runtime reports the
+                # smaller count that actually crossed the guard separately.
+                out.write(f"  call void @{PROBE}(i64 {len(sites)}, i64 0)\n")
+                sites.append(dict(function=owner, kind="rc_guard"))
             elif "call ptr @prism_" in line and "alloc" in line:
                 raise ValueError(f"unknown allocator signature {line}")
             out.write(line)
@@ -133,10 +139,27 @@ def summarize(sites, rows, counters):
     return totals
 
 
-def replay(stage, inputs, unit, folder, runtime=None, phase="installed"):
-    role = "frontend" if phase == "frontend" else "compiler"
+def separate_guards(sites, rows, enclosing):
+    counts = Counter()
+    allocations = []
+    samples = []
+    for site, row in zip(sites, rows, strict=True):
+        if site["kind"] != "rc_guard":
+            allocations.append(site)
+            samples.append(row)
+            continue
+        n, hits = map(int, row.split())
+        if n < 0 or hits:
+            raise ValueError("invalid RC guard count")
+        owner = site["function"]
+        counts[enclosing.get(owner, owner)] += n
+    return allocations, samples, counts
+
+
+def replay(stage, inputs, unit, folder, runtime=None, phase="installed", level=2):
+    role = "frontend" if phase in ("frontend", "machine") else "compiler"
     ll = stage / (role + ".ll")
-    sites = instrument(ll, folder / "observed.ll")
+    sites = instrument(ll, folder / "observed.ll", trace_rc=phase == "machine")
     cc = os.environ.get("PRISM_CC", "clang")
     extra = peak_objects(runtime, folder, cc)
     if extra:
@@ -149,7 +172,15 @@ def replay(stage, inputs, unit, folder, runtime=None, phase="installed"):
     env = dict(PATH="/usr/bin:/bin", PRISM_CHECK_LEAKS="1", PRISM_ALLOC_STATS="1",
                PRISM_RC_STATS="1", PRISM_REUSE_STATS="1")
     cwd = folder
-    if phase == "frontend":
+    if phase == "machine":
+        cwd = copy_inputs(inputs, folder / "work")
+        entry = {"frontend": "src/Main.pr", "compiler": "src/Compiler.pr", "choice": "Choice.pr"}[unit]
+        if unit == "choice":
+            (cwd / entry).write_bytes((inputs / entry).read_bytes())
+        args = ["machine", "--opt", str(level), "--lib", "lib", entry]
+        expected = (inputs / (unit + ".ll")).read_bytes()
+        fingerprint = tree_digest(cwd)
+    elif phase == "frontend":
         from native_bootstrap import UNITS
         cwd = copy_inputs(inputs, folder / "work")
         if unit not in UNITS or (cwd / "prism.pr").exists():
@@ -185,6 +216,8 @@ def replay(stage, inputs, unit, folder, runtime=None, phase="installed"):
     if plain != expected and (phase != "installed" or plain != expected + b"\n"):
         raise RuntimeError("replayed IR differs from the frozen stage")
     rows = (cwd / "sites.tsv").read_text().splitlines()
+    enclosing = owners(ll)
+    sites, rows, guards = separate_guards(sites, rows, enclosing)
     totals = summarize(sites, rows, counters.decode())
     if runtime:
         peak, count = map(int, (cwd / "peak.tsv").read_text().split())
@@ -194,11 +227,15 @@ def replay(stage, inputs, unit, folder, runtime=None, phase="installed"):
         if count < totals["fresh"] + totals["unattributed_fresh"]:
             raise ValueError(f"live count probes saw {count} allocations, totals {totals}")
         totals["peak_live_cells"] = peak
-    enclosing = owners(ll)
     by_owner = Counter()
+    closures = Counter()
     for site in sites:
         name = site["function"]
-        by_owner[enclosing.get(name, name)] += site["fresh"]
+        owner = enclosing.get(name, name)
+        by_owner[owner] += site["fresh"]
+        if site["kind"] == "alloc_closure":
+            closures[owner] += site["fresh"]
+    extra = dict(level=level, rc_guards_by_owner=dict(guards), closures_by_owner=dict(closures)) if phase == "machine" else {}
     return dict(format="prism-bootstrap-sites-v1", phase=phase, fresh_by_owner=dict(by_owner),
                 driver=digest(ll), capture=fingerprint,
                 executable=digest(stage / role), unit=unit, host=platform.platform(),
@@ -208,7 +245,7 @@ def replay(stage, inputs, unit, folder, runtime=None, phase="installed"):
                 if runtime else None,
                 emitted_bytes=len(expected), emitted_sha256=hashlib.sha256(expected).hexdigest(),
                 totals=totals,
-                seconds=seconds, profiled_seconds=elapsed, counters=counters.decode(), sites=sites)
+                seconds=seconds, profiled_seconds=elapsed, counters=counters.decode(), sites=sites, **extra)
 
 
 if __name__ == "__main__":
@@ -216,18 +253,22 @@ if __name__ == "__main__":
     parser.add_argument("stage2", type=Path)
     parser.add_argument("--input-stage", type=Path, help="replay another stage’s frozen input and expected output")
     parser.add_argument("--runtime-src", type=Path, help="matching C runtime for live cell counts")
-    parser.add_argument("--phase", choices=["installed", "frontend", "emit"], default="installed")
+    parser.add_argument("--phase", choices=["installed", "frontend", "emit", "machine"], default="installed")
+    parser.add_argument("--level", type=int, choices=range(3), default=2)
     parser.add_argument("--unit", choices=["frontend", "compiler", "choice"], default="compiler")
     parser.add_argument("-o", type=Path, required=True)
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         inputs = seat(args.input_stage or args.stage2)
         report = replay(seat(args.stage2), inputs, args.unit, Path(tmp).resolve(),
-                        args.runtime_src and args.runtime_src.resolve(), args.phase)
+                        args.runtime_src and args.runtime_src.resolve(), args.phase, args.level)
     args.o.write_text(json.dumps(report) + "\n")
     print(report["counters"])
     print(report["totals"])
     print(Counter(report["fresh_by_owner"]).most_common(12))
+    if args.phase == "machine":
+        for key in ("closures_by_owner", "rc_guards_by_owner"):
+            print(key, Counter(report[key]).most_common(12))
     totals = Counter()
     for site in report["sites"]:
         totals[site["kind"], site["words"]] += site["fresh"]

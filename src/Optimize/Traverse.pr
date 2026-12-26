@@ -3,18 +3,18 @@
 import Core (..)
 import Control.Fresh (Fresh)
 import Data.List (..)
-import Data.Map (map_lookup, map_empty)
+import Data.Map (map_lookup, map_empty, map_lookup_default)
 import Data.Maybe (map_option)
 import Data.Name (bound_name)
 import Optimize.CSE (reuse)
-import Optimize.Facts (Instance, discardable, uses)
+import Optimize.Facts (cheap, Instance, discardable, uses)
 import Optimize.Inline (affordable)
 import Optimize.Simplify (contract, apply_values)
 import Optimize.Specialize (worker_for)
-import Data.Set (set_member)
+import Data.Foldable (all)
 import Optimize.Substitute (
   Scope, Simplify, Share, Inline, Specialize, scope, inst, row_in, types_in,
-  introduce, introduce_all, record_rhs, reference, replace
+  introduce, introduce_all, record_rhs, reference, replace, assume
 )
 
 fn value(s : Scope, v : Value) : Value ! {Fresh} =
@@ -72,16 +72,23 @@ fn branch(s : Scope, arm : (Branch, Comp)) : (Branch, Comp) ! {Fresh} =
       let (inner, ys) = slots(s, xs)
       (Unpack(v, types_in(s, ts), ys), rewrite(inner, body))
 
+-- Repeated projections may copy references, never allocated payloads
+-- or a closure body with its own binders.
 fn propagates(s : Scope, x : Local, v : Value, count : Int) =
   match x.ty of
     TThunk(TFunction(_ :: _, _, _, _)) => false
     _ =>
       match v of
         Var(_, _, _) | IntVal(_) | BoolVal(_) | UnitVal => true
-        -- Keep allocated products bound unless the use can consume their
-        -- fields immediately. Floating them into a loop can reallocate.
-        Thunk(_) | Packed(_, _, _) | Product(_, _) | Unboxed(_, _) =>
-          count == 1 && set_member(bound_name(x.binder), s.facts.inspected)
+        Thunk(_) =>
+          count == 1
+            && map_lookup_default(bound_name(x.binder), 0, s.facts.inspected)
+              == 1
+        Packed(_, _, fields) | Product(_, fields) | Unboxed(_, fields) =>
+          count > 0
+            && count
+              == map_lookup_default(bound_name(x.binder), 0, s.facts.inspected)
+            && (count == 1 || all(cheap, fields))
         _ => count == 1
 
 fn binding(s : Scope, a : Comp, x : Local, b : Comp) : Comp ! {Fresh} =
@@ -121,7 +128,30 @@ fn call(
           let copy = rewrite_fn(scope(Simplify, d, map_empty, []), d.fn_body)
           apply_values(copy.params, vs, copy.body)
         _ => original
-    _ => original
+    Simplify | Share =>
+      match ((key.types, key.rows, vs, row, map_lookup(key.target, s.index))) of
+        ([], [], [], [], Some(d)) =>
+          let f = d.fn_body
+          match (f.variables, f.rows, f.params, f.row, f.body.node) of
+            (
+              [],
+              [],
+              [],
+              [],
+              Return(IntVal(_))
+            ) | (
+              [],
+              [],
+              [],
+              [],
+              Return(BoolVal(_))
+            ) | ([], [], [], [], Return(UnitVal)) =>
+              if f.body.result == result then
+                f.body
+              else
+                original
+            _ => original
+        _ => original
 
 fn known_method(s : Scope, f : CompNode) =
   match f of
@@ -130,6 +160,21 @@ fn known_method(s : Scope, f : CompNode) =
         Some((name, ts, active)) => Some((name, ts, row_in(s, row), active))
         None => None
     _ => None
+
+fn conditional(s : Scope, v : Value, a : Comp, b : Comp) : CompNode ! {Fresh} =
+  let test_value = value(s, v)
+  if s.pass == Simplify || s.pass == Share then
+    match (v, test_value) of
+      (_, BoolVal(t)) => rewrite(s, if t then a else b).node
+      (Var(key, _, []), Var(_, _, [])) =>
+        IfThenElse(
+            test_value,
+            rewrite(assume(s, key, true), a),
+            rewrite(assume(s, key, false), b),
+          )
+      _ => IfThenElse(test_value, rewrite(s, a), rewrite(s, b))
+  else
+    IfThenElse(test_value, rewrite(s, a), rewrite(s, b))
 
 fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
   let make = \(op) -> Comp { result = result, node = op }
@@ -178,8 +223,7 @@ fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
     Mask(names, body) => make(Mask(names, rewrite(s, body)))
     Switch(v, arms) =>
       make(Switch(value(s, v), map(\(a) -> branch(s, a), arms)))
-    IfThenElse(v, a, b) =>
-      make(IfThenElse(value(s, v), rewrite(s, a), rewrite(s, b)))
+    IfThenElse(v, a, b) => make(conditional(s, v, a, b))
     IntPrim(op, a, b) => make(IntPrim(op, value(s, a), value(s, b)))
     FloatPrim(op, a, b) => make(FloatPrim(op, value(s, a), value(s, b)))
     Negate(v) => make(Negate(value(s, v)))

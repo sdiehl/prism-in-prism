@@ -1,0 +1,19 @@
+$ compiler check --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism check [--no-cache] [--stats] [--json] [--no-warn-shadowing] [<FILE>] [--help]
+
+Check a module and its imports
+
+Arguments:
+  FILE                  Prism entry file or package directory (default the package here, else src/Main.pr)
+
+Options:
+      --no-cache        Ignore saved checks
+      --stats           Report check reuse
+      --json            Emit diagnostics from a clean check
+      --no-warn-shadowingSuppress global shadowing warnings
+  -h, --help            show this help and exit
+
+stderr:

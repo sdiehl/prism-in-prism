@@ -1,0 +1,8 @@
+$ compiler check Broken.pr
+status Proc.Exited(1)
+balance leaked
+stdout:
+
+stderr:
+frontend Proc.Exited(1) Broken.pr: E7100 at bytes 9..10
+

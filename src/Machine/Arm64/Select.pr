@@ -1,0 +1,507 @@
+-- | Select arm64 instructions with every register in a stack slot.
+-- Each instruction loads its inputs into scratch registers and stores its
+-- result, so no value lives in a machine register across instructions.
+--
+-- The frame, from the stack pointer upward: outgoing stack arguments,
+-- one slot per register, the saved frame pointer and return address, then
+-- the stack arguments the caller passed.
+-- lint: allow(L0106)
+import Machine.IR (..)
+import Machine.Object (
+  Item, Plain, Mark, Far, Linked, Branch26, Page21, PageOffset12
+)
+import Machine.Arm64 as A
+import Refusal (Refusal, reject)
+import Data.List (reverse, foldl, sort_by, split_at)
+import Data.Foldable (length)
+
+effect Asm
+  emit(Item) : Unit
+
+fn collect(action : () -> Unit ! {Asm | e}) : List(Item) ! { | e} =
+  var items := []
+  handle action() with
+    emit(i) resume k =>
+      items := i :: items
+      k(())
+    return _ => reverse(items)
+
+type Frame = Frame { outgoing: Int, incoming: Int }
+
+let register_arguments = 8
+
+let scratch = 9
+
+let second = 10
+
+let far_base = 16
+
+let float_scratch = 0
+
+let float_second = 1
+
+let word_bytes = 8
+
+-- Offsets in a load or store are 12 bit counts of words.
+let offset_limit = 4096
+
+-- The saved pair sits between the frame pointer and the caller's words.
+let saved_words = 2
+
+let stack_alignment = 16
+
+let chunk = 65536
+
+let chunk_count = 4
+
+let word_bits = 64
+
+let trap_code = 1
+
+-- A conditional branch only hops over the long branch that follows it,
+-- so no function is too large for its own control flow.
+let skip_branch = 2
+
+-- A guard tests the word in the register the runtime call reads it from.
+let first_argument = 0
+
+-- From the tag test past the zero test and the call.
+let guard_skip = 3
+
+-- Below this many cases a chain of comparisons beats further halving.
+let linear_cases = 4
+
+let halves = 2
+
+let word_limit = 18446744073709551616
+
+let signed_limit = 9223372036854775808
+
+fn word(w : Int) : Unit ! {Asm} = emit(Plain(w))
+
+-- Form the address of a slot beyond the reach of a scaled offset.
+fn far_slot(index : Int) : Unit ! {Asm, Refusal} =
+  let bytes = index * word_bytes
+  if bytes / offset_limit >= offset_limit then
+    reject("a frame larger than sixteen megabytes")
+  word(A.add_imm(far_base, A.sp, bytes % offset_limit))
+  word(A.add_imm_high(far_base, far_base, bytes / offset_limit))
+
+fn read_slot(rt : Int, index : Int) : Unit ! {Asm, Refusal} =
+  if index < offset_limit then
+    word(A.ldr(rt, A.sp, index))
+  else
+    far_slot(index)
+    word(A.ldr(rt, far_base, 0))
+
+fn write_slot(rt : Int, index : Int) : Unit ! {Asm, Refusal} =
+  if index < offset_limit then
+    word(A.str(rt, A.sp, index))
+  else
+    far_slot(index)
+    word(A.str(rt, far_base, 0))
+
+fn slot(frame : Frame, r : Int) : Int = frame.outgoing + r
+
+fn keep(index : Int, value : Int, any : Bool, rd : Int) : Bool ! {Asm} =
+  if value == 0 then
+    any
+  elif any then
+    word(A.movk(rd, value, index))
+    true
+  else
+    word(A.movz(rd, value, index))
+    true
+
+fn chunks(rd : Int, u : Int, index : Int, any : Bool) : Unit ! {Asm} =
+  if index == chunk_count then
+    if not(any) then
+      word(A.movz(rd, 0, 0))
+  else
+    chunks(rd, u / chunk, index + 1, keep(index, u % chunk, any, rd))
+
+fn constant(rd : Int, n : Int) : Unit ! {Asm, Refusal} =
+  let u = A.field(n, word_bits)
+  if n >= word_limit || n + signed_limit < 0 then
+    reject("a constant wider than a word")
+  if n < 0 && 0 - n - 1 < chunk then
+    word(A.movn(rd, 0 - n - 1, 0))
+  else
+    chunks(rd, u, 0, false)
+
+fn value(frame : Frame, rd : Int, v : Value) : Unit ! {Asm, Refusal} =
+  match v of
+    Reg(r) => read_slot(rd, slot(frame, r))
+    Imm(n) => constant(rd, n)
+    Symbol(s) =>
+      emit(Linked(A.adrp(rd), Page21, s))
+      emit(Linked(A.add_imm(rd, rd, 0), PageOffset12, s))
+
+fn result(frame : Frame, rt : Int, d : Int) : Unit ! {Asm, Refusal} =
+  write_slot(rt, slot(frame, d))
+
+fn floats() : Unit ! {Asm} =
+  word(A.fmov_to_float(float_scratch, scratch))
+  word(A.fmov_to_float(float_second, second))
+
+fn float_result() : Unit ! {Asm} = word(A.fmov_to_word(scratch, float_scratch))
+
+fn float_binary(op : (Int, Int, Int) -> Int) : Unit ! {Asm} =
+  floats()
+  word(op(float_scratch, float_scratch, float_second))
+  float_result()
+
+fn binary(op : BinOp) : Unit ! {Asm} =
+  match op of
+    Add => word(A.add(scratch, scratch, second))
+    Sub => word(A.sub(scratch, scratch, second))
+    BitAnd => word(A.bit_and(scratch, scratch, second))
+    BitOr => word(A.orr(scratch, scratch, second))
+    BitXor => word(A.eor(scratch, scratch, second))
+    ShiftLeft => word(A.lsl(scratch, scratch, second))
+    ShiftRight => word(A.asr(scratch, scratch, second))
+    FloatAdd => float_binary(A.fadd)
+    FloatSub => float_binary(A.fsub)
+    FloatMul => float_binary(A.fmul)
+    FloatDiv => float_binary(A.fdiv)
+
+fn float_unary(op : (Int, Int) -> Int) : Unit ! {Asm} =
+  word(A.fmov_to_float(float_scratch, scratch))
+  word(op(float_scratch, float_scratch))
+  float_result()
+
+fn unary(op : UnOp) : Unit ! {Asm} =
+  match op of
+    FloatNeg => float_unary(A.fneg)
+    FloatAbs => float_unary(A.fabs)
+    FloatSqrt => float_unary(A.fsqrt)
+    FloatFloor => float_unary(A.frintm)
+    FloatCeil => float_unary(A.frintp)
+    FloatRound => float_unary(A.frinta)
+    FloatTrunc => float_unary(A.frintz)
+    IntToFloat =>
+      word(A.scvtf(float_scratch, scratch))
+      float_result()
+    FloatToInt =>
+      word(A.fmov_to_float(float_scratch, scratch))
+      word(A.fcvtzs(scratch, float_scratch))
+
+fn integer_test(c : A.Condition) : Unit ! {Asm} =
+  word(A.compare_registers(scratch, second))
+  word(A.cset(scratch, c))
+
+fn float_test(c : A.Condition) : Unit ! {Asm} =
+  floats()
+  word(A.fcmp(float_scratch, float_second))
+  word(A.cset(scratch, c))
+
+-- An unordered pair fails a greater test, so the less tests swap sides.
+fn swapped_test(c : A.Condition) : Unit ! {Asm} =
+  floats()
+  word(A.fcmp(float_second, float_scratch))
+  word(A.cset(scratch, c))
+
+fn compare(t : Test) : Unit ! {Asm} =
+  match t of
+    Equal => integer_test(A.Equal)
+    NotEqual => integer_test(A.NotEqual)
+    Less => integer_test(A.Less)
+    LessEqual => integer_test(A.LessEqual)
+    Greater => integer_test(A.Greater)
+    GreaterEqual => integer_test(A.GreaterEqual)
+    FloatEqual => float_test(A.Equal)
+    FloatNotEqual => float_test(A.NotEqual)
+    FloatGreater => float_test(A.Greater)
+    FloatGreaterEqual => float_test(A.GreaterEqual)
+    FloatLess => swapped_test(A.Greater)
+    FloatLessEqual => swapped_test(A.GreaterEqual)
+
+fn word_offset(offset : Int) : Int ! {Refusal} =
+  if (offset < 0
+      || not(offset % word_bytes == 0)
+      || offset / word_bytes >= offset_limit) then
+    reject("unsupported memory offset {offset}")
+  offset / word_bytes
+
+-- Words fill the general registers and doubles the float registers. The
+-- rest go to the outgoing area in order.
+fn arguments(
+  frame : Frame,
+  xs : List((Class, Value)),
+  general : Int,
+  float : Int,
+  stack : Int
+) : Unit ! {Asm, Refusal} =
+  match xs of
+    [] => ()
+    (Word, v) :: rest if general < register_arguments =>
+      value(frame, general, v)
+      arguments(frame, rest, general + 1, float, stack)
+    (Double, v) :: rest if float < register_arguments =>
+      value(frame, scratch, v)
+      word(A.fmov_to_float(float, scratch))
+      arguments(frame, rest, general, float + 1, stack)
+    (Void, _) :: _ => reject("a void argument")
+    (_, v) :: rest =>
+      value(frame, scratch, v)
+      word(A.str(scratch, A.sp, stack))
+      arguments(frame, rest, general, float, stack + 1)
+
+fn stack_words(
+  xs : List((Class, Value)),
+  general : Int,
+  float : Int,
+  stack : Int
+) : Int =
+  match xs of
+    [] => stack
+    (Word, _) :: rest if general < register_arguments =>
+      stack_words(rest, general + 1, float, stack)
+    (Double, _) :: rest if float < register_arguments =>
+      stack_words(rest, general, float + 1, stack)
+    _ :: rest => stack_words(rest, general, float, stack + 1)
+
+fn call(
+  frame : Frame,
+  d : Option(Int),
+  name : String,
+  xs : List((Class, Value)),
+  kind : Class
+) : Unit ! {Asm, Refusal} =
+  arguments(frame, xs, 0, 0, 0)
+  emit(Linked(A.bl(0), Branch26, name))
+  match (d, kind) of
+    (None, _) => ()
+    (Some(r), Word) => result(frame, 0, r)
+    (Some(r), Double) =>
+      float_result()
+      result(frame, scratch, r)
+    (Some(_), Void) => reject("a void call to {name} has a result")
+
+fn inst(frame : Frame, i : Inst) : Unit ! {Asm, Refusal} =
+  match i of
+    Copy(d, a) =>
+      value(frame, scratch, a)
+      result(frame, scratch, d)
+    Binary(d, op, a, b) =>
+      value(frame, scratch, a)
+      value(frame, second, b)
+      binary(op)
+      result(frame, scratch, d)
+    Unary(d, op, a) =>
+      value(frame, scratch, a)
+      unary(op)
+      result(frame, scratch, d)
+    Compare(d, t, a, b) =>
+      value(frame, scratch, a)
+      value(frame, second, b)
+      compare(t)
+      result(frame, scratch, d)
+    Load(d, base, offset) =>
+      value(frame, scratch, base)
+      word(A.ldr(scratch, scratch, word_offset(offset)))
+      result(frame, scratch, d)
+    Store(a, base, offset) =>
+      value(frame, scratch, a)
+      value(frame, second, base)
+      word(A.str(scratch, second, word_offset(offset)))
+    Call(d, name, xs, kind) => call(frame, d, name, xs, kind)
+    Guard(name, a) =>
+      value(frame, first_argument, a)
+      word(A.tbnz_low(first_argument, guard_skip))
+      word(A.cbz(first_argument, skip_branch))
+      emit(Linked(A.bl(0), Branch26, name))
+
+fn insts(frame : Frame, body : List(Inst)) : Unit ! {Asm, Refusal} =
+  match body of
+    [] => ()
+    i :: rest =>
+      inst(frame, i)
+      insts(frame, rest)
+
+fn leave() : Unit ! {Asm} =
+  word(A.add_imm(A.sp, A.frame_pointer, 0))
+  word(A.pop_frame)
+
+fn cases(cs : List((Int, String))) : Unit ! {Asm, Refusal} =
+  match cs of
+    [] => ()
+    (n, l) :: rest =>
+      constant(second, n)
+      word(A.compare_registers(scratch, second))
+      word(A.b_cond(A.NotEqual, skip_branch))
+      emit(Far(A.b(0), l))
+      cases(rest)
+
+-- Halve a sorted run of cases until a short chain of comparisons remains,
+-- so a dispatcher over many tags costs a logarithmic number of tests.
+fn search(
+  label : String,
+  cs : List((Int, String)),
+  other : String
+) : Unit ! {Asm, Refusal} =
+  let n = length(cs)
+  if n <= linear_cases then
+    cases(cs)
+    emit(Far(A.b(0), other))
+  else
+    let (low, high) = split_at(n / halves, cs)
+    match high of
+      [] => cases(low)
+      (pivot, _) :: _ =>
+        let upper = "{label}.from.{pivot}"
+        constant(second, pivot)
+        word(A.compare_registers(scratch, second))
+        word(A.b_cond(A.Less, skip_branch))
+        emit(Far(A.b(0), upper))
+        search(label, low, other)
+        emit(Mark(upper))
+        search(label, high, other)
+
+fn by_key(a : (Int, String), b : (Int, String)) : Int = cmp(fst(a), fst(b))
+
+-- Overwrite the caller's stack words in place. Every argument is read
+-- from this frame's own slots, which the writes cannot reach.
+fn tail_arguments(
+  frame : Frame,
+  xs : List(Value),
+  i : Int
+) : Unit ! {Asm, Refusal} =
+  match xs of
+    [] => ()
+    v :: rest =>
+      if i < register_arguments then
+        value(frame, i, v)
+      else
+        value(frame, scratch, v)
+        word(
+            A.str(
+                scratch,
+                A.frame_pointer,
+                saved_words + i - register_arguments,
+              ),
+          )
+      tail_arguments(frame, rest, i + 1)
+
+fn word_arguments(xs : List(Value)) : List((Class, Value)) =
+  match xs of
+    [] => []
+    v :: rest => (Word, v) :: word_arguments(rest)
+
+fn term(frame : Frame, label : String, t : Term) : Unit ! {Asm, Refusal} =
+  match t of
+    Return(a) =>
+      value(frame, 0, a)
+      leave()
+      word(A.ret)
+    Jump(l) => emit(Far(A.b(0), l))
+    Branch(a, yes, no) =>
+      value(frame, scratch, a)
+      word(A.cbz(scratch, skip_branch))
+      emit(Far(A.b(0), yes))
+      emit(Far(A.b(0), no))
+    Switch(a, other, cs) =>
+      value(frame, scratch, a)
+      search(label, sort_by(by_key, cs), other)
+    TailCall(mode, name, xs) =>
+      if length(xs) - register_arguments <= frame.incoming then
+        tail_arguments(frame, xs, 0)
+        leave()
+        emit(Linked(A.b(0), Branch26, name))
+      elif mode == MustTail then
+        reject(
+            "a guaranteed tail call to {name} does not fit the incoming arguments",
+          )
+      else
+        arguments(frame, word_arguments(xs), 0, 0, 0)
+        emit(Linked(A.bl(0), Branch26, name))
+        leave()
+        word(A.ret)
+    Unreachable => word(A.brk(trap_code))
+
+fn blocks(frame : Frame, bs : List(Block)) : Unit ! {Asm, Refusal} =
+  match bs of
+    [] => ()
+    b :: rest =>
+      emit(Mark(b.label))
+      insts(frame, b.body)
+      term(frame, b.label, b.term)
+      blocks(frame, rest)
+
+fn parameters(frame : Frame, ps : List(Int), i : Int) : Unit ! {Asm, Refusal} =
+  match ps of
+    [] => ()
+    p :: rest =>
+      if i < register_arguments then
+        result(frame, i, p)
+      else
+        word(
+            A.ldr(
+                scratch,
+                A.frame_pointer,
+                saved_words + i - register_arguments,
+              ),
+          )
+        result(frame, scratch, p)
+      parameters(frame, rest, i + 1)
+
+fn highest(acc : Int, vs : List(Value)) : Int =
+  match vs of
+    [] => acc
+    Reg(r) :: rest => highest(max(acc, r), rest)
+    _ :: rest => highest(acc, rest)
+
+fn inst_extent(acc : (Int, Int), i : Inst) : (Int, Int) =
+  let (top, out) = acc
+  let used = highest(top, inputs(i))
+  let top2 =
+    match defined(i) of
+      Some(d) => max(used, d)
+      None => used
+  match i of
+    Call(_, _, xs, _) => (top2, max(out, stack_words(xs, 0, 0, 0)))
+    _ => (top2, out)
+
+fn block_extent(acc : (Int, Int), b : Block) : (Int, Int) =
+  let (top, out) = foldl(inst_extent, acc, b.body)
+  let used = highest(top, term_inputs(b.term))
+  match b.term of
+    TailCall(_, _, xs) => (used, max(out, length(xs) - register_arguments))
+    _ => (used, out)
+
+fn reserve(bytes : Int) : Unit ! {Asm, Refusal} =
+  if bytes / offset_limit >= offset_limit then
+    reject("a frame larger than sixteen megabytes")
+  if bytes % offset_limit > 0 then
+    word(A.sub_imm(A.sp, A.sp, bytes % offset_limit))
+  if bytes / offset_limit > 0 then
+    word(A.sub_imm_high(A.sp, A.sp, bytes / offset_limit))
+
+fn body(f : Function) : Unit ! {Asm, Refusal} =
+  let top = foldl(max, 0 - 1, f.params)
+  let (last, outgoing) = foldl(block_extent, (top, 0), f.blocks)
+  let frame = Frame {
+    outgoing = outgoing,
+    incoming = max(0, length(f.params) - register_arguments)
+  }
+  let slots = outgoing + last + 1
+  let bytes = (slots * word_bytes + stack_alignment - 1)
+    / stack_alignment
+    * stack_alignment
+  word(A.push_frame)
+  word(A.add_imm(A.frame_pointer, A.sp, 0))
+  reserve(bytes)
+  parameters(frame, f.params, 0)
+  blocks(frame, f.blocks)
+
+-- | The instructions of one function, with block labels still symbolic.
+pub fn select_function(f : Function) : (String, List(Item)) ! {Refusal} =
+  (f.name, collect(\() -> body(f)))
+
+-- | Select every function in order.
+pub fn select_functions(fs : List(Function)) : List((String, List(Item))) ! {Refusal} =
+  match fs of
+    [] => []
+    f :: rest =>
+      let first = select_function(f)
+      first :: select_functions(rest)

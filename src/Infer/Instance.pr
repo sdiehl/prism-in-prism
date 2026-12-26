@@ -14,7 +14,7 @@ import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
   want_t1_binding, want_instance, Global, Bound, Mutable, EnvEntry, BValue,
-  BPending, BGlobals, BOperation, BInstance, string_member, Goal
+  BPending, BGlobals, BPublished, BOperation, BInstance, string_member, Goal
 )
 import Infer.Annotation (
   tyname_get, nominal_name, ty_of, binder_index, tyvars_of
@@ -135,13 +135,17 @@ pub fn constraint_key(goal : Goal, vars : List(Binder(TyVarSpace))) : String =
         None => tc_fail(Mismatch("bound constraint variable", goal.cls))
     _ => tc_fail(Mismatch("variable constraint", goal.cls))
 
+-- | The same declaration is available by name and in publication order.
+pub fn published_entry(name : String, info : Inferred) : EnvEntry =
+  BValue(name, info.scheme, Global(name), info.predicates)
+
 -- | Bind an inferred global scheme and its class predicates.
 pub fn publish(
   name : String,
   info : Inferred,
   env : List(EnvEntry)
 ) : List(EnvEntry) =
-  Cons(BValue(name, info.scheme, Global(name), info.predicates), env)
+  Cons(published_entry(name, info), env)
 
 -- | Instantiate a scheme at a particular occurrence.
 pub fn open_use(
@@ -163,6 +167,10 @@ fn selected_binding(name : String, env : List(EnvEntry)) : Option(EnvEntry) =
             Some(entry)
           else
             selected_binding(name, rest)
+        BPublished(values) =>
+          match map_lookup(name, values) of
+            Some(value) => Some(value)
+            None => selected_binding(name, rest)
         BGlobals(index) => map_lookup(name, index)
         BPending(pending) =>
           if set_member(name, pending) then

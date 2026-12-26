@@ -51,7 +51,7 @@ def worker_counts(work, name):
     # process separate so a second invocation cannot overwrite the first.
     logs = sorted(work.glob(f"{name}.worker.*"))
     calls = [{"mode": log.name.split(".")[2], "log": log.name, **counters(log)} for log in logs]
-    if len([c for c in calls if c["mode"] == "native"]) != 1:
+    if len([c for c in calls if c["mode"] in ("native", "machine-save")]) != 1:
         raise ValueError(f"expected one native frontend invocation for {name}")
     if (work / "prism.pr").is_file() and not any(c["mode"] == "config" for c in calls):
         raise ValueError("package configuration was not evaluated")

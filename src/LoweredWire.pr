@@ -1,17 +1,15 @@
 -- | Read trusted, versioned captures from the reference compiler.
 import Lowered (..)
+import Lowered.Collect (
+  Collect, lift_body, literal, application, collect_program
+)
 import Refusal (Refusal, reject, attempt)
 import Json (
   Json, JObj, JStr, JInt, JBool, JArr, JNull, decode, json_error_message
 )
-import Data.Map (map_from_list, map_lookup, map_insert, map_empty, map_to_list)
-import Data.List (map, reverse)
+import Data.Map (map_from_list)
+import Data.List (map)
 import Data.Foldable (length)
-
-effect Collect
-  lift_body(List(String), Action) : Atom
-  literal(String) : Atom
-  application(Int) : Unit
 
 fn fields(j) =
   match j of
@@ -236,37 +234,7 @@ fn program(j, version) =
 pub fn lift_program(abi : Layout, j : Json) : Program ! {Refusal} =
   let cs = fields(field(j, "constructors"))
   let fs = array(field(field(j, "core"), "fns"))
-  var functions := []
-  var applications := []
-  var strings := map_empty
-  var next := 0
-  let entries =
-    handle map(\(f) -> entry(cs, f), fs) with
-      lift_body(params, body) resume k =>
-        let id = next
-        next := id + 1
-        let xs = captures(params, body)
-        functions := Lifted { id = id, captures = xs, params = params, body = body } :: functions
-        k(Closure(id, xs))
-      application(n) resume k =>
-        applications := n :: applications
-        k(())
-      literal(s) resume k =>
-        match map_lookup(s, strings) of
-          Some(id) => k(TextLiteral(id))
-          None =>
-            let id = next
-            next := id + 1
-            strings := map_insert(s, id, strings)
-            k(TextLiteral(id))
-      return r => r
-  Program {
-    layout = abi,
-    entries = entries,
-    lambdas = reverse(functions),
-    applications = applications,
-    strings = map_to_list(strings)
-  }
+  collect_program(abi, \() -> map(\(f) -> entry(cs, f), fs))
 
 -- | Refuse unknown formats and unsupported constructs before emitting code.
 pub fn read_lowered(s : String) : Result(Program, String) =

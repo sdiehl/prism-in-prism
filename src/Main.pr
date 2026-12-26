@@ -1,3 +1,6 @@
+import Semantic.Shape (source_facts)
+import Data.Sha256 (sha256_text)
+import Semantic.Pin (library_pin)
 import Reports (problem, render_problem)
 import Policy (Standard, parse_level)
 import Refusal (Refusal, attempt, or_reject, reject)
@@ -9,14 +12,16 @@ import Resolve (Search, read_sources)
 import Infer (infer_sources)
 import Coverage (
   Report, ReportMode, CheckOnly, CheckJson, ParseOnly, ShowTypes, CheckCoverage,
-  ShowSchemes, TraceEffect, EmitCore, CoreCoverage, EmitTrace, EmitOptimized,
-  EmitNative, AllocationSites, EmitSelected, EmitConfig
+  ShowSchemes, Identify, SemanticBundle, TraceEffect, EmitCore, CoreCoverage,
+  EmitTrace, EmitOptimized, EmitNative, EmitMachine, AllocationSites,
+  EmitSelected, EmitConfig
 )
 import Configure (entry_declared, with_codec)
 import Primitives (primitive_signatures, primitive_names)
-import Data.List (map, filter)
+import Data.List (map, filter, sort_by, filter_map)
 import Data.Foldable (length, any)
-import Incremental (incremental, why_rebuild)
+import Data.Set (set_from_list, set_member)
+import Incremental (incremental, why_rebuild, config_receipt, cached_config)
 
 fn report_failure(message : String) =
   eprintln(message)
@@ -36,29 +41,55 @@ fn check_source(
 ) : Report ! {FileSystem, Refusal} =
   let items = or_reject(parse_source_items(text))
   if mode == EmitConfig then
-    or_reject(entry_declared(items))
-    let encoding = or_reject(parse_source_items(with_codec(text)))
-    check_items((file, text), lib, encoding, mode)
+    manifest(file, lib, text, items, false)
   else
     check_items((file, text), lib, items, mode)
 
+fn manifest(file, lib, text, items, save) =
+  or_reject(entry_declared(items))
+  let encoding = or_reject(parse_source_items(with_codec(text)))
+  check_inputs((file, text), lib, encoding, EmitConfig, save)
+
 fn check_items(file, lib : Search, items, mode) =
+  check_inputs(file, lib, items, mode, false)
+
+fn check_inputs(file, lib : Search, items, mode, save) =
   let prelude = "{lib.library}/prelude.pr"
   if not(file_exists(prelude)) then
     reject("missing {prelude}, specify --lib DIR")
+  let raw = read_file(prelude)
   let base = or_reject(
       map_err(
           \(msg) -> "{prelude}: {msg}",
-          parse_source_items("{read_file(prelude)}{wired_types}"),
+          parse_source_items("{raw}{wired_types}"),
         ),
     )
   let deps = or_reject(read_sources(file, lib, items, base))
+  let checked_mode =
+    match mode of
+      SemanticBundle(_, _) =>
+        let libs = set_from_list(map(\(m) -> m.path, deps.library))
+        let hashes = filter_map(
+            \((name, _, text)) -> if set_member(name, libs) then Some("{name}:{sha256_text(text)}") else None,
+            deps.files,
+          )
+        let ordered = sort_by(\(a, b) -> cmp(a, b), hashes)
+        let inputs = "{str_join("", ordered)}prelude:{sha256_text(raw)}"
+        if sha256_text(inputs) /= library_pin then
+          reject("unsupported semantic prelude")
+        let (names, rows) = source_facts(items, deps.modules)
+        SemanticBundle(names, rows)
+      _ => mode
   if mode == ParseOnly then
     let entry_and_prelude = 2
     let total = entry_and_prelude + length(deps.modules) + length(deps.library)
     Report { text = "{total} modules", complete = true }
   else
-    or_reject(infer_sources(items, deps, base, mode))
+    let report = or_reject(infer_sources(items, deps, base, checked_mode))
+    if save && report.complete then
+      { report | text = config_receipt(deps, prelude, raw, report.text) }
+    else
+      report
 
 fn process_file(path : String, lib : Option(Search), mode : ReportMode) =
   if file_exists(path) then
@@ -72,7 +103,9 @@ fn process_file(path : String, lib : Option(Search), mode : ReportMode) =
         match infer_source(path, root, text, mode) of
           Err(message) => report_failure("{path}: {message}")
           Ok(report) =>
-            println(report.text)
+            match mode of
+              EmitMachine(_, _, _) => print(report.text)
+              _ => println(report.text)
             if report.complete then
               ()
             else
@@ -88,6 +121,7 @@ fn print_primitives() =
 
 let reports : List((String, ReportMode)) =
   [
+      ("semantic-bundle", SemanticBundle([], [])),
       ("parse", ParseOnly),
       ("infer", ShowTypes),
       ("coverage", CheckCoverage),
@@ -98,6 +132,10 @@ let reports : List((String, ReportMode)) =
       ("optimized", EmitOptimized),
       ("sites", AllocationSites(Standard, true)),
       ("sites-general", AllocationSites(Standard, false)),
+      ("machine", EmitMachine(Standard, true, false)),
+      ("machine-general", EmitMachine(Standard, false, false)),
+      ("machine-save", EmitMachine(Standard, true, true)),
+      ("machine-save-general", EmitMachine(Standard, false, true)),
       ("native", EmitNative(Standard, true, true)),
       ("lowered", EmitNative(Standard, true, false)),
       ("lowered-general", EmitNative(Standard, false, false)),
@@ -155,12 +193,15 @@ fn test_suite(lib : String, rest : List(String), mode) =
         Err(message) => report_failure("{file}: {message}")
 
 fn configured(cmd, level, lib, rest) =
-  if cmd == "test-suite" || cmd == "test-suite-general" then
+  if cmd == "machine-tests" || cmd == "machine-tests-general" then
+    test_suite(lib, rest, EmitMachine(level, cmd == "machine-tests", false))
+  elif cmd == "test-suite" || cmd == "test-suite-general" then
     test_suite(lib, rest, EmitNative(level, cmd == "test-suite", false))
   else
     let Some((dirs, path)) = package_roots(rest) else report_failure(usage)
     let mode =
       match report_mode(cmd) of
+        EmitMachine(_, fast, save) => EmitMachine(level, fast, save)
         EmitNative(_, fast, save) => EmitNative(level, fast, save)
         AllocationSites(_, fast) => AllocationSites(level, fast)
         EmitCore => EmitSelected(level)
@@ -171,7 +212,18 @@ fn check_cached(cmd, lib, rest, place) =
   let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
   let search = Search(lib, dirs)
   let result =
-    if cmd == "check-cached" then
+    if cmd == "config-cached" then
+      match cached_config(file, place) of
+        Some(packet) => Ok(packet)
+        None =>
+          attempt() fn
+            let text = read_file(file)
+            let items = or_reject(parse_source_items(text))
+            let report = manifest(file, search, text, items, true)
+            if not(report.complete) then
+              reject(report.text)
+            report.text
+    elif cmd == "check-cached" then
       incremental(file, search, wired_types, place)
     else
       why_rebuild(file, search, wired_types, place, cmd == "why-rebuild-json")
@@ -198,12 +250,40 @@ fn check_json(lib, rest) =
               report.text
           print(output)
 
+-- The installed driver passes --lib. Direct worker calls can use an
+-- unpacked image or an explicit library without a source checkout.
+fn default_library() =
+  let lib = getenv("PRISM_LIB")
+  let home = getenv("PRISM_HOME")
+  if lib /= "" then
+    lib
+  elif home /= "" then
+    "{home}/lib"
+  else
+    "lib"
+
 fn main() =
   match args() of
+    cmd :: candidate :: flag :: lib :: rest if cmd == "semantic-candidate" && flag == "--lib" =>
+      let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
+      if not(file_exists(candidate)) then
+        report_failure("missing candidate")
+      match (infer_source(
+            file,
+            Search(lib, dirs),
+            read_file(candidate),
+            SemanticBundle([], []),
+          )) of
+        Ok(report) if report.complete => println(report.text)
+        Err(msg) => report_failure(msg)
+        _ => report_failure("incomplete candidate")
+    cmd :: name :: flag :: lib :: rest if cmd == "identity" && flag == "--lib" =>
+      let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
+      process_file(file, Some(Search(lib, dirs)), Identify(name))
     cmd :: name :: label :: flag :: lib :: rest if cmd == "why-effect" && flag == "--lib" =>
       let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
       process_file(file, Some(Search(lib, dirs)), TraceEffect(name, label))
-    cmd :: flag :: place :: libflag :: lib :: rest if (cmd == "check-cached" || cmd == "why-rebuild" || cmd == "why-rebuild-json") && flag == "--receipt" && libflag == "--lib" =>
+    cmd :: flag :: place :: libflag :: lib :: rest if (cmd == "config-cached" || cmd == "check-cached" || cmd == "why-rebuild" || cmd == "why-rebuild-json") && flag == "--receipt" && libflag == "--lib" =>
       check_cached(cmd, lib, rest, place)
     cmd :: flag :: lib :: rest if cmd == "check-json" && flag == "--lib" =>
       check_json(lib, rest)
@@ -216,7 +296,11 @@ fn main() =
     [flag] if flag == "--primitives" => print_primitives()
     [path] => process_file(path, None, ShowTypes)
     [command, path] if is_report(command) =>
-      process_file(path, Some(Search("../prism/lib", [])), report_mode(command))
+      process_file(
+          path,
+          Some(Search(default_library(), [])),
+          report_mode(command),
+        )
     command :: flag :: lib :: rest if is_report(command) && flag == "--lib" =>
       match package_roots(rest) of
         Some((dirs, path)) =>

@@ -1,4 +1,6 @@
 -- | Encode UTF-8 bytes using the native linker's disjoint symbol families.
+import Lowered (Lifted)
+
 let radix = 16
 
 fn hex(i) = byte_at("0123456789abcdef", i)
@@ -38,3 +40,12 @@ pub fn lambda_symbol(id : Int) = "prismlam_{id}"
 
 -- | Dispatch on a closure tag at a known application arity.
 pub fn apply_symbol(n : Int) = "prismap_{n}"
+
+-- | Assign dense tags in dispatch order.
+pub fn number_closure(tag, f : Lifted) = (tag + 1, (f.id, tag))
+
+-- | Dispatch block for a lifted closure.
+pub fn arm_label(f : Lifted) = "closure.{f.id}"
+
+-- | Symbol for an interned string.
+pub fn literal_name(id : Int) = ".str.{id}"

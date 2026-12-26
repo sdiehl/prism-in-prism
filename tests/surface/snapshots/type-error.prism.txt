@@ -1,0 +1,10 @@
+$ compiler check Mismatch.pr
+status Proc.Exited(1)
+balance leaked
+stdout:
+
+stderr:
+frontend Proc.Exited(1) Mismatch.pr: [E1022] Mismatch.main: Solve.Mismatch("Bool", "Int") E1022 at bytes 18..22
+  at Mismatch.pr:1:19
+  fn main() : Int = true
+

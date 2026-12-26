@@ -1,9 +1,12 @@
 -- | Trace checked effects before erasure. A declared row is an upper bound.
 import Core (..)
+import Lower.Resume (usage, strategy)
+import Lower.Analysis (analyze_with, needs_cleanup)
+import Lower.Cleanup (analyze_cleanup, needs_guard)
 import CoreWire (verified_entries)
 import Data.Map (map_from_list, map_lookup)
 import Data.Set (set_empty, set_member, set_insert)
-import Data.List (map, append, reverse, filter)
+import Data.List (map, append, reverse, filter, foldl)
 import Data.Foldable (any, elem)
 import Json (Json, JArr, JObj, JBool, JInt, JStr, encode)
 import Refusal (reject)
@@ -39,6 +42,57 @@ fn event(id, parent, name, observation, latent) =
       ("detail", JStr(detail)),
       ("latent", JBool(latent)),
     ])
+
+-- Keep the raw call trace intact. Report sites in the selected function
+-- separately, since simplification removes aliases and inlining moves them.
+fn resumption(facts, guarded, arm : ClauseBody) =
+  let u = usage(arm)
+  let route = strategy(facts, guarded, arm, u)
+  JObj([
+      ("operation", JStr(arm.request.op.name)),
+      ("direct_sites", JInt(u.sites)),
+      ("tail_sites", JInt(u.tails)),
+      ("opaque_uses", JInt(u.escapes)),
+      ("strategy", JStr("{route}")),
+    ])
+
+fn at_handler(facts, guards, cells : List(String), label, c : Comp) =
+  match c.node of
+    Handle(action, _, _, _, arms, _, _) =>
+      let guard = needs_guard(guards, action)
+      let relevant = filter(\(arm) -> arm.request.op.owner == label, arms)
+      map(
+          \(arm) -> resumption(facts, guard && not(elem(arm.request.op.name, cells)), arm),
+          relevant,
+        )
+    _ => []
+
+fn decisions(selected, cells, name, label) =
+  let (program, stepped) = selected
+  let fs = map(fst, verified_entries(program))
+  let facts = analyze_with(fs, stepped)
+  let guards = analyze_cleanup(fs, true, needs_cleanup(facts))
+  let roots = map(\(f) -> f.body, filter(\(f) -> f.name == name, fs))
+  let clauses = \(c) -> at_handler(facts, guards, cells, label, c)
+  let (rev, limited) = collect_sites(roots, clauses, budget, [])
+  (reverse(rev), limited)
+
+fn collect_sites(
+  todo : List(Comp),
+  visit : (Comp) -> List(Json),
+  fuel : Int,
+  acc : List(Json)
+) =
+  match todo of
+    [] => (acc, false)
+    _ if fuel == 0 => (acc, true)
+    c :: rest =>
+      collect_sites(
+          append(nested_comps(c), rest),
+          visit,
+          fuel - 1,
+          foldl(\(out, item) -> Cons(item, out), acc, visit(c)),
+        )
 
 fn cause(c : Comp, label) =
   match c.node of
@@ -120,7 +174,7 @@ fn advance(
         )
 
 -- | Follow direct calls once per context. Preserve open tails and handlers.
-pub fn trace_effect(verified, name, label) =
+pub fn trace_effect(verified, name, label, selected, cells) =
   let entries = verified_entries(verified)
   let index = map_from_list(map(\(p) -> (fst(p).name, fst(p)), entries))
   let Some(f) = map_lookup(name, index) else reject("unknown function {name}")
@@ -136,6 +190,7 @@ pub fn trace_effect(verified, name, label) =
     next = 1
   }
   let (rows, truncated) = advance(w, index, label, budget)
+  let (sites, limited) = decisions(selected, cells, name, label)
   encode(JObj([
       ("format", JStr("prism-why-effect-v1")),
       ("function", JStr(name)),
@@ -143,5 +198,7 @@ pub fn trace_effect(verified, name, label) =
       ("row", JStr(disposition(label, f.row))),
       ("span", JArr([JInt(span.lo), JInt(span.hi)])),
       ("truncated", JBool(truncated)),
+      ("o2_resumptions", JArr(sites)),
+      ("o2_truncated", JBool(limited)),
       ("steps", JArr(reverse(rows))),
     ]))

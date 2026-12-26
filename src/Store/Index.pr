@@ -130,7 +130,11 @@ fn read_entry(index : Index, h : String) =
   if not(file_exists(file)) then
     reject("missing cache entry {h}")
   let d = or_reject(decode_definition(h, read_bytes(file)))
-  let _checks = map(\(dep) -> check_reverse(index, h, dep), d.outgoing)
+  -- Recursive calls appear in the body, but the name graph omits self edges.
+  let _checks = map(
+      \(dep) -> check_reverse(index, h, dep),
+      filter(\(dep) -> dep /= h, d.outgoing),
+    )
   let unavailable = filter(
       \(dep) -> not(file_exists(shard(index.root, "objects", dep))),
       d.outgoing,

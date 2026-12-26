@@ -644,10 +644,10 @@ fn infer_cell(
   let get = "get@{name}{id}"
   let put = "set@{name}{id}"
   let owner = cell_label(name, scope.env)
-  let cell_row = row_closed([label0(owner)])
+  let cell = fresh_ty_meta()
+  let cell_row = row_closed([Label { name = owner, args = [cell] }])
   if scope.record_types then
     tell(CellOps(CellInfo { owner = owner, read = get, write = put }))
-  let cell = fresh_ty_meta()
   let initial = checked_events(init, cell, ambient, scope)
   let read = mono(v_fun([VUnit], c_ret(cell, cell_row)))
   let write = mono(v_fun([cell], c_ret(VUnit, cell_row)))
@@ -2180,7 +2180,13 @@ fn infer_handler_arm(
           let bound = arm_params(params, param_tys, scope.env, body.span)
           -- The resumption takes what the operation answers with and finishes
           -- the handled body, so it lands at the handle's own type.
-          let k = v_fun([ret], c_ret(result, row_open([], fresh_row_meta())))
+          -- Keep enclosing capabilities in stored resumptions. The current
+          -- handler discharges its own layer before the continuation returns.
+          let outside = discharge_layer(ambient, map(fst, frame))
+          let k = v_fun(
+              [ret],
+              c_ret(result, row_open(outside.labels, fresh_row_meta())),
+            )
           let local = local_put(resume, mono(k), bound)
           check_clause(body, result, ids, local, (site, scope))
     HOnce(op, params, body) =>

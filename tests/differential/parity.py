@@ -35,10 +35,12 @@ def invoke(args, cwd, data=b"", env=None):
                           capture_output=True, timeout=corpus.DEADLINE_SECONDS)
 
 
-def commands(tool, cwd, prefix=()):
-    result = invoke([tool, *prefix, "--help"], cwd)
+def commands(tool, cwd, prefix=(), *, runner=invoke, pages=None):
+    result = runner([tool, *prefix, "--help"], cwd)
     result.check_returncode()
     text = result.stdout.decode()
+    if pages is not None:
+        pages[" ".join(prefix)] = text
     section = text.partition("Commands:\n")[2].split("\n\n")[0]
     names = re.findall(r"^  ([a-z][\w-]*)\s", section, re.M)
     children = [n for n in names if n != "help"]
@@ -46,7 +48,7 @@ def commands(tool, cwd, prefix=()):
         if not prefix:
             raise ValueError(f"missing command inventory for {tool}")
         return {" ".join(prefix)}
-    return set().union(*(commands(tool, cwd, (*prefix, n)) for n in children))
+    return set().union(*(commands(tool, cwd, (*prefix, n), runner=runner, pages=pages) for n in children))
 
 
 def observe(exe, process=False):

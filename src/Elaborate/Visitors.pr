@@ -8,7 +8,7 @@ import Data.Maybe (unwrap_or)
 import Data.Name (bound_name)
 import Elaborate.Dictionary (Need, Custom)
 import Elaborate.Traverse (Traversal, active, traversal_for)
-import Optimize (describe)
+import Optimize (describe, definition_index)
 import Optimize.Specialize (Definition, Worker, resolve_instances)
 import Optimize.Substitute (Specialize, scope)
 import Optimize.Traverse (rewrite_fn)
@@ -59,7 +59,7 @@ pub fn resolve_visitors(
         \(d) -> not(is_nil(unwrap_or([], map_lookup(d.fn_body.name, needs)))),
         ds,
       )
-    let index = map_from_list(map(\(d) -> (d.fn_body.name, d), targets))
+    let index = definition_index(targets)
     let ws = resolve_instances(ds, index)
     let rewrite = \(d : Definition) -> (rewrite_fn(scope(Specialize, d, index, ws), d.fn_body), d.span)
     append(map(rewrite, ds), map(\(w) -> worker(plans, needs, ws, w), ws))

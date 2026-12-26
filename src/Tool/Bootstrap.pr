@@ -6,7 +6,7 @@ import Data.List (append)
 -- it.
 import Policy (Policy, level_name)
 import Data.String (str_slice)
-import Tool.Host (setting, utility, run, fresh)
+import Tool.Host (setting, utility, run, fresh, c_compiler, ensure_dir)
 import Tool.Package (Kept, kept, on_disk, folder)
 import Proc (command, Clean, SetVar)
 import Path (path)
@@ -29,7 +29,7 @@ fn carry(from : String, dest : String, files : List(String)) =
   match files of
     [] => Ok(())
     file :: rest =>
-      let _dir = utility("/bin/mkdir", ["-p", folder("{dest}/{file}")])?
+      let _dir = ensure_dir(folder("{dest}/{file}"))?
       let _file = utility("/bin/cp", ["{from}/{file}", "{dest}/{file}"])?
       carry(from, dest, rest)
 
@@ -43,7 +43,7 @@ fn freeze(tree : String, packages : List(Kept)) =
           )
       else
         let dest = within(tree, k.place)
-        let _dir = utility("/bin/mkdir", ["-p", "{dest}/{k.sources}"])?
+        let _dir = ensure_dir("{dest}/{k.sources}")?
         let _manifest = utility("/bin/cp", [k.manifest, dest])?
         let _src = utility("/bin/cp", [
             "-R",
@@ -65,7 +65,8 @@ fn prepare(home : String, tree : String, packages : List(Kept)) =
   let base = within(tree, seat(packages))
   let lib = setting("PRISM_LIB", "{home}/lib")
   let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
-  let _dirs = utility("/bin/mkdir", ["-p", "{base}/home", "{base}/tmp"])?
+  let _home = ensure_dir("{base}/home")?
+  let _tmp = ensure_dir("{base}/tmp")?
   sources(tree, packages)?
   let _lib = utility("/bin/cp", ["-R", lib, "{base}/lib"])?
   let _rt = utility("/bin/cp", ["-R", runtime, "{base}/runtime"])?
@@ -77,13 +78,14 @@ fn prepare(home : String, tree : String, packages : List(Kept)) =
 
 fn invoke(dir : String, worker, program, argv) =
   let cmd = command(program, argv)
+  let cc = c_compiler()?
   let env = [
       SetVar("HOME", "{dir}/home"),
       SetVar("TMPDIR", "{dir}/tmp"),
       SetVar("LC_ALL", "C"),
       SetVar("TZ", "UTC"),
       SetVar("PATH", getenv("PATH")),
-      SetVar("PRISM_CC", setting("PRISM_CC", "clang")),
+      SetVar("PRISM_CC", cc),
       SetVar("PRISM_HOME", dir),
       SetVar("PRISM_FRONTEND", worker),
     ]
@@ -182,7 +184,7 @@ pub fn bootstrap(smoke, opts) =
   let compiler = "{home}/bin/compiler"
   let lib = setting("PRISM_LIB", "{home}/lib")
   let packages = on_disk(worker, lib, \() -> kept("."))?
-  let _target = utility("/bin/mkdir", ["-p", "target"])?
+  let _target = ensure_dir("target")?
   let rel = fresh("target/prism-bootstrap")?
   let cwd = utility("/bin/pwd", ["-P"])?
   let root = "{str_slice(cwd, 0, byte_len(cwd) - 1)}/{rel}"

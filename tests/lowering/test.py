@@ -14,7 +14,7 @@ sys.path[:0] = [str(TESTS.parent / "scripts"), str(TESTS / "backend"), str(TESTS
                 str(TESTS.parent / "benches")]
 from build import ROOT, RUST, DRIVER, FRONT, COMPILER, build
 from runtime import CC, RUNTIME, libraries
-from rc_audit import counters
+from rc_audit import counters, measure
 import abi
 import check_passes
 import check as backend
@@ -59,15 +59,19 @@ def direct_resume(node):
     return isinstance(node, list) and any(direct_resume(x) for x in node)
 
 
-def calls(node):
+def names_in(node, kind):
     if isinstance(node, dict):
-        if "Call" in node:
-            yield node["Call"][0]
+        if kind in node:
+            yield node[kind][0]
         for child in node.values():
-            yield from calls(child)
+            yield from names_in(child, kind)
     elif isinstance(node, list):
         for child in node:
-            yield from calls(child)
+            yield from names_in(child, kind)
+
+
+def calls(node):
+    return names_in(node, "Call")
 
 
 def callback_engagement():
@@ -96,6 +100,84 @@ def callback_engagement():
                 raise RuntimeError(f"unexpected calling convention for {name}")
 
 
+def callback_slots():
+    case = TESTS / "lowering/cases/CallbackSlots.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f["body"] for f in data["core"]["fns"]}
+        first, second = calls(fs["repeated"])
+        if first == "walk" or first != second or first not in calls(fs[first]):
+            raise RuntimeError("expected one shared recursive callback worker")
+        left, right = calls(fs["local_calls"])
+        if left != right or contains(fs["local_calls"], "App"):
+            raise RuntimeError("expected two direct calls to the lifted callback")
+        if list(calls(fs["escaping"])) != ["walk"]:
+            raise RuntimeError("stored callback must preserve the original call")
+
+
+def list_engagement():
+    case = TESTS / "lowering/cases/ListCallbacks.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f["body"] for f in data["core"]["fns"]}
+        for name in ("named", "nested"):
+            transform, select, fold = calls(fs[name])
+            for worker in (transform, select, fold):
+                edges = set(calls(fs[worker]))
+                if worker not in edges or len(edges) != 2 or contains(fs[worker], "App"):
+                    raise RuntimeError(f"expected recursive list worker with direct callback in {name}")
+        if ("Call" in fs["accumulate"]) == general:
+            raise RuntimeError("a tail fold should run directly only on the fast route")
+
+
+def fusion_engagement():
+    case = TESTS / "lowering/cases/ListFusion.pr"
+    for general in (False, True):
+        data = json.loads(dump("lowered", case, general))
+        fs = {f["name"]: f["body"] for f in data["core"]["fns"]}
+        for name in ("folded", "mapped"):
+            worker, = calls(fs[name])
+            edges = list(calls(fs[worker]))
+            if edges.count(worker) != 1 or len(set(edges)) != 3:
+                raise RuntimeError(f"expected one traversal with both callbacks in {name}")
+        for name in ("trapped", "shared", "ordered"):
+            if len(list(calls(fs[name]))) != 2:
+                raise RuntimeError(f"unsafe fusion in {name}")
+
+
+def constructor_engagement():
+    # Driver dumps exercise O1. Ask for O2 explicitly to check the two
+    # recursive loops and keep the general convention as a negative control.
+    case = TESTS / "lowering/cases/ConstructorLoops.pr"
+    for general in (False, True):
+        mode = "machine-save-general" if general else "machine-save"
+        report = subprocess.check_output([FRONT, mode, "--opt", "2", "--lib", RUST / "lib", case])
+        _, lowered, _ = report.split(b"\n", 2)
+        fs = {f["name"]: f["body"] for f in json.loads(lowered)["core"]["fns"]}
+        # Find a private, tail-recursive text join reached by a separate
+        # recursive collector. Do not depend on generated worker names.
+        joins = {n for n, body in fs.items()
+                 if list(calls(body)) == [n] and "Concat" in names_in(body, "StrBuiltin")}
+        collects = any(n in calls(body) and joins.intersection(calls(body))
+                       for n, body in fs.items() if n not in joins)
+        if collects == general:
+            raise RuntimeError("expected private text fold only on the fast route")
+        if "repeated" not in calls(fs["repeated"]):
+            raise RuntimeError("observed recursive answer cannot become an accumulator")
+        if not any(n in calls(fs[n]) and contains(fs[n], "App") for n in calls(fs["suspended"])):
+            raise RuntimeError("suspending callback lost its general worker")
+        select, = calls(fs["select"])
+        for entry in ("climb", select):
+            if general:
+                if entry not in calls(fs[entry]):
+                    raise RuntimeError("general route unexpectedly transformed")
+                continue
+            loop, = calls(fs[entry])
+            finish, *edges = calls(fs[loop])
+            if loop not in edges or finish == loop or list(calls(fs[finish])) != [finish]:
+                raise RuntimeError(f"missing tail recursion or private reversal in {entry}")
+
+
 def ordering_engagement():
     case = TESTS / "lowering/cases/MapOrder.pr"
     for general in (False, True):
@@ -109,14 +191,146 @@ def ordering_engagement():
             raise RuntimeError("missing payload-polymorphic recursive map workers")
         if ("Call" in fs["numbers"]) == general or "Return" not in fs["insert"]:
             raise RuntimeError("lookup or non-tail insert lost its calling convention")
-        for name in ("integers", "descending"):
-            if "Data.Map.map_lookup" not in calls(fs[name]):
-                raise RuntimeError(f"unproved string comparison in {name}")
+        if "Data.Map.map_lookup" not in calls(fs["integers"]):
+            raise RuntimeError("unproved inline integer comparator")
+        # A user-defined ordering can specialize only with its own comparator.
+        # Its lookup and insert must never reuse the canonical String workers.
+        reverse = set(calls(fs["descending"])) - {"Data.Map.map_empty"}
+        if (len(reverse) != 2 or reverse.intersection((lookup, insert))
+                or any("$instance.backwards.cmp" not in calls(fs[w]) for w in reverse)):
+            raise RuntimeError("custom ordering lost its named comparison")
+
+
+def lookup_engagement():
+    case = TESTS / "lowering/cases/LookupLoans.pr"
+    for general in (False, True):
+        fs = {f["name"]: f for f in json.loads(dump("lowered", case, general))["core"]["fns"]}
+        target, = calls(fs["lookup_number"]["body"])
+        if list(calls(fs["lookup_text"]["body"])) != [target]:
+            raise RuntimeError("same comparator needs one payload-polymorphic worker")
+        if len(fs[target]["params"]) != 2 or target not in calls(fs[target]["body"]):
+            raise RuntimeError("lookup retained an unused callback or lost its recursion")
+        for name in ("lookup_number", "lookup_text"):
+            if "Data.Map.map_lookup" in calls(fs[name]["body"]):
+                raise RuntimeError("comparison stayed indirect")
+
+
+def late_engagement():
+    source = TESTS / "optimizer/cases/Sharing.pr"
+    document = json.loads(dump("lowered", source, False))
+    if document.pop("late", None) is not True:
+        raise RuntimeError("optimized capture lost its late pass policy")
+    with TemporaryDirectory() as folder:
+        capture = Path(folder) / "input.lowered"
+
+        def additions(fields):
+            capture.write_text(json.dumps(fields))
+            ir = candidate("emit", capture)
+            body = ir.split(b"define i64 @prismfn_twice(", 1)[1].split(b"\n}", 1)[0]
+            return body.count(b"call i64 @prism_rt_int_add(")
+
+        if (additions(document), additions(dict(document, late=False)),
+                additions(dict(document, late=True))) != (2, 2, 1):
+            raise RuntimeError("expected only late simplification to share the addition")
+        capture.write_text(json.dumps(dict(document, late="true")))
+        try:
+            candidate("emit", capture)
+        except subprocess.CalledProcessError as error:
+            if b"invalid late optimization policy" not in error.stderr:
+                raise
+        else:
+            raise RuntimeError("accepted an invalid late policy")
+
+
+def handler_budget(work):
+    cases = [(RUST / "tests/cases/run/deep_effect_recursion.pr", b"100000\n"),
+             (core.fixture("Cell"), b"42\n"), (core.fixture("Cleanup"), b"0\n")]
+    ir = work / "threaded.ll"
+    for source, output in cases:
+        expected = dict(status=0, stdout=output.hex(), stderr="", files={})
+        for mode in ("machine", "machine-general"):
+            ir.write_bytes(subprocess.check_output(
+                [FRONT, mode, "--opt", "2", "--lib", RUST / "lib", source], timeout=90))
+            stats = measure(ir, RUNTIME, source, expected, allocations=True)
+            if mode == "machine" and (stats["cells allocated"] or stats["calls"]):
+                raise RuntimeError(f"{source.name} reached allocation or RC: {stats}")
+
+
+def handler_engagement():
+    def functions(case, general):
+        mode = "lowered-general" if general else "lowered"
+        source = TESTS / "lowering/cases" / (case + ".pr")
+        raw = subprocess.check_output([FRONT, mode, "--opt", "2", "--lib", RUST / "lib", source],
+                                      timeout=90)
+        return {f["name"]: f["body"] for f in json.loads(raw)["core"]["fns"]}
+
+    for case, count in (("OffsetReplay", 2), ("OffsetFallback", 0)):
+        fast = functions(case, False)
+        slow = functions(case, True)
+        workers = set(fast) - set(slow)
+        if len(workers) != count:
+            raise RuntimeError(f"{case}: expected {count} offset workers, got {workers}")
+        for worker in workers:
+            if list(calls(fast[worker])) != [worker] or contains(fast[worker], "App"):
+                raise RuntimeError(f"{case}: offset worker reentered the driver")
+
+    for case, name in (("StateReplay", "action"), ("UnwindOrder", "abandoned")):
+        for general in (False, True):
+            variants = functions(case, general)
+            if ("$lower.install" in names_in(variants[name], "Ctor")) != general:
+                raise RuntimeError(f"{case}: unexpected state handler route in {name}")
+            if case == "UnwindOrder" and "$lower.install" not in names_in(variants["resumed"], "Ctor"):
+                raise RuntimeError("cleanup removed despite a live resumption")
+
+    for case in ("ThreadReader", "ThreadState"):
+        fast = functions(case, False)
+        slow = functions(case, True)
+        worker, arguments = fast["run"]["Call"]
+        if set(fast) - set(slow) != {worker} or len(arguments) != 2:
+            raise RuntimeError(f"{case}: expected one shared worker with an environment")
+        if list(calls(fast[worker])) != [worker] or contains(fast[worker], "App"):
+            raise RuntimeError(f"{case}: recursive worker reentered the driver")
+        if "$lower.install" not in names_in(slow["run"], "Ctor"):
+            raise RuntimeError(f"{case}: forced general bypassed the handler")
+    for case, names in (("ThreadFallback", ["changed", "protected"]),
+                        ("ThreadEscape", ["$lower.main"])):
+        fast = functions(case, False)
+        if any("$lower.install" not in names_in(fast[n], "Ctor") for n in names):
+            raise RuntimeError(f"{case}: specialized a noncanonical handler")
 
 
 def engagement():
+    handler_engagement()
+    # Ask schedules read_env inside a handler and sequences its request.
+    for general in (False, True):
+        case = TESTS / "lowering/cases/BranchCall.pr"
+        module = json.loads(dump("lowered", case, general))
+        choose = next(f["body"] for f in module["core"]["fns"] if f["name"] == "choose")
+        if ("$lower.bind" in names_in(choose, "Ctor")) != general:
+            raise RuntimeError("unexpected driver frame around a completing conditional")
+        ask = bodies("Ask", general)
+        transfer = "$lower.transfer" in names_in(ask["$lower.main"], "Ctor")
+        frame = "$lower.bind" in names_in(ask["read_env"], "Ctor")
+        delivered = "$lower.sequence" in calls(ask["read_env"])
+        if (transfer, frame, delivered) != (general, general, not general):
+            raise RuntimeError("expected frame reduction only on the optimized route")
+    # Both branches resume before cleanup can be abandoned.
+    branch = TESTS / "lowering/cases/ResumeBranches.pr"
+    for general in (False, True):
+        fs = json.loads(dump("lowered", branch, general))["core"]["fns"]
+        run = next(f["body"] for f in fs if f["name"] == "run")
+        if contains(run, "RefNew") != general:
+            raise RuntimeError("unexpected cleanup guard on exhaustive resumes")
+        if direct_resume(bodies("Choice", general)["$lower.main"]) == general:
+            raise RuntimeError("expected direct multishot sites only on the fast route")
+    late_engagement()
     ordering_engagement()
+    lookup_engagement()
     callback_engagement()
+    callback_slots()
+    list_engagement()
+    fusion_engagement()
+    constructor_engagement()
     # A disabled optimization must not make differential comparisons vacuous.
     if (not direct_resume(bodies("Reader", False)["with_env"])
             or direct_resume(bodies("Reader", True)["with_env"])):
@@ -129,6 +343,18 @@ def engagement():
         raise RuntimeError("unexpected abandonment guard for multishot choice")
     if not contains(bodies("Cleanup", False), "RefNew"):
         raise RuntimeError("lost abandonment guard around a finalizer")
+
+    # Storing k rules out tail-resume elimination. Only the unrelated
+    # finally distinguishes this from a module with no cleanup at all.
+    stored = RUST / "tests/fixtures/tier_cross/cleanup_resume_stored.pr"
+    guards = [contains(json.loads(dump("lowered", stored, general)), "RefNew")
+              for general in (False, True)]
+    if guards != [False, True]:
+        raise RuntimeError("expected selective abandonment after unrelated cleanup")
+    for name in ("PrefixAbort", "ThunkCleanup"):
+        source = TESTS / "lowering/cases" / (name + ".pr")
+        if not contains(json.loads(dump("lowered", source, False)), "RefNew"):
+            raise RuntimeError(f"lost pending cleanup in {name}")
 
 
 def dense_dispatch(ir):
@@ -173,8 +399,15 @@ def reference_output(path, work, route):
 
 
 def variants(source, work, general, matrix):
+    # The installed worker lowers directly. Keep the capture reader as
+    # an independent check of numbering, binding order and layouts.
+    route = "machine-general" if general else "machine"
+    direct = subprocess.run([FRONT, route, "--lib", RUST / "lib", source],
+                            capture_output=True, timeout=300, check=True).stdout
     if not matrix:
-        yield "default", dump("llvm", source, general)
+        if direct != dump("llvm", source, general):
+            raise RuntimeError("typed lowering differs from capture replay")
+        yield "default", direct
         return
     # Replay identical post-effect bytes. Only the ownership strategy varies.
     capture = work / "input.lowered"
@@ -185,6 +418,8 @@ def variants(source, work, general, matrix):
                            env={**os.environ, "PRISM_CHECK_LEAKS": "1"})
         if p.returncode or p.stderr != backend.LEAKS:
             raise RuntimeError(f"{mode} emission failed: {p.stderr[-500:]!r}")
+        if mode == "reuse" and direct != p.stdout:
+            raise RuntimeError("typed lowering differs from reuse replay")
         yield mode, p.stdout
 
 
@@ -212,6 +447,18 @@ def rc_engagement(work):
             raise RuntimeError(f"immediate arithmetic reached runtime RC: {counts}")
         if name == "int_boundary" and not counts["cells"]:
             raise RuntimeError("promoted integers bypassed runtime RC")
+
+    path = TESTS / "lowering/cases/LookupLoans.pr"
+    expected = reference_output(path, work, "auto")
+    for mode, ir in variants(path, work, False, True):
+        rc_counts(work, path, ir, expected)
+        for symbol in (b"find_key", b"same_word"):
+            body = ir.split(b"define i64 @prismfn_" + symbol + b"(", 1)[1].split(b"\n}", 1)[0]
+            # The result predicate can still pass through a tagged-word guard.
+            # Neither input should need a retain or release on the borrowed path.
+            touched = re.search(rb"call void @prism_rc_(?:inc|dec)\.word\(i64 %arg", body)
+            if bool(touched) != (mode == "conservative"):
+                raise RuntimeError(f"{mode}: unexpected string ownership in {symbol!r}")
 
     path = TESTS / "lowering/cases/ArithmeticLoans.pr"
     expected = reference_output(path, work, "auto")
@@ -313,6 +560,7 @@ def main():
             rc_engagement(work)
         if opts.suite:
             engagement()
+            handler_budget(work)
         passed = 0
         with ThreadPoolExecutor(opts.j) as pool:
             for line in pool.map(lambda p: check(p, runtime, ["-O0", "-O2"], conventions, opts.ownership_matrix), paths):

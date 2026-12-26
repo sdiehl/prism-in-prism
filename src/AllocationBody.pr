@@ -2,16 +2,11 @@
 -- Physical tag numbers are local to a datatype and cannot recover source names.
 -- lint: allow(L0106)
 import Lowered (..)
-import Lower.Terms (
-  node, ref, number, ret, term, tuple, call, cond, binary, select
+import Lower.Fields (
+  slot, node, ref, number, ret, term, tuple, call, cond, binary, select
 )
-import Json (Json, JObj, JStr, JInt, JNull, JArr)
+import Json (Json, JObj, JStr, JInt, JArr)
 import Data.List (map)
-
-fn slot(v) =
-  match v of
-    None => JNull
-    Some(x) => JStr(x)
 
 fn pat_json(p) =
   match p of

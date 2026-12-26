@@ -90,6 +90,10 @@ pub fn introduce_all(s : Scope, xs : List(Local)) : (Scope, List(Local)) ! {Fres
 pub fn replace(s : Scope, x : Local, v : Value) =
   { s | locals = map_insert(bound_name(x.binder), Known(v), s.locals) }
 
+-- | A Boolean branch proves its input variable along exactly one edge.
+pub fn assume(s : Scope, key, truth) =
+  { s | locals = map_insert(key, Known(BoolVal(truth)), s.locals) }
+
 -- | The right-hand side dominates only its continuation.
 pub fn record_rhs(s : Scope, x : Local, rhs : Comp) =
   if s.pass == Share then

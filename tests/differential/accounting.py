@@ -2,8 +2,19 @@
 
 from collections import Counter
 from pathlib import Path
-from shutil import copyfile, copytree
+from shutil import copytree
+import sys
 from tempfile import TemporaryDirectory
+
+
+def stage_sources(dest):
+    # The worker, inventory and reference must see the same pinned packages.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    try:
+        from build import stage
+        stage(dest)
+    finally:
+        sys.path.pop(0)
 
 
 def inventory(entry, lib, reference, schemes=None):
@@ -152,15 +163,9 @@ def check_coverage(run, reference):
     # snapshot separately and check_report compares two fresh processes.
     with TemporaryDirectory() as root:
         folder = Path(root)
-        for source in [Path("src"), Path("../prism/lib")]:
-            for path in source.rglob("*.pr"):
-                dest = folder / source.name / path.relative_to(source)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                copyfile(path, dest)
-        # rglob does not follow the optional directory of formatter sources.
-        if Path("src/Syntax").is_symlink():
-            copytree("src/Syntax", folder / "src/Syntax")
+        stage_sources(folder / "src")
         lib = folder / "lib"
+        copytree("../prism/lib", lib)
         for entry in [folder / "src/Main.pr", folder / "src/CoreWire.pr"]:
             report = check_report(run, reference, entry, lib)
             assert report.returncode == 0, report.stdout.rsplit("\n\n", 1)[-1]

@@ -1,0 +1,24 @@
+-- | A closed host write avoids enabling pending cleanup in every builder
+-- continuation. Use Temp for open producers that may abandon their scope.
+import Path (Path, parent, file_name, join, relative)
+import Filesystem (
+  Fs, FsError, Refused, fresh_dir, write_text, move_over, remove_all
+)
+
+fn install(file, target, text) =
+  write_text(file, text)?
+  move_over(file, target)
+
+-- | This closed sequence runs under the host filesystem handler. Each
+-- operation returns its failure, so both outcomes reach the cleanup.
+pub fn write_text_atomic(
+  target : Path,
+  text : String
+) : Result(Unit, FsError) ! {Fs} =
+  match (parent(target), file_name(target)) of
+    (Some(dir), Some(name)) =>
+      let stage = fresh_dir(dir, ".{name}")?
+      let result = install(join(stage, relative([name])), target, text)
+      match remove_all(stage) of
+        _ => result
+    _ => Err(Refused(target, "not the path of a file"))

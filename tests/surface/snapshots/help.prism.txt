@@ -1,0 +1,24 @@
+$ compiler --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism <command> [args]
+
+Compile Prism programs
+
+Commands:
+  test                  Run native tests
+  bootstrap             Rebuild both tools and check the fixed point
+  build                 Build a native executable
+  store                 Read a frozen store by name or digest
+  why-effect            Trace a checked effect through calls and handlers
+  why-alloc             Explain reuse in verified ownership output
+  why-slower            Compare profiles with matching runtime and output
+  patch                 Stage, commit or discard one definition patch in a store
+  why-rebuild           Compare current sources with the last successful check
+  check                 Check a module and its imports
+  dump                  Print a compiler artifact
+
+Run 'prism <command> --help' for details.
+
+stderr:

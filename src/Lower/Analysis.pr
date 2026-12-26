@@ -1,77 +1,50 @@
 -- | Suspension is a property of execution, independent of the declared row.
--- A function may do IO, trap or diverge and still return an ordinary word.
 import Core (..)
-import Data.Fixpoint (fix_propagate)
-import Data.List (foldl, map)
-import Data.Map (map_from_list, map_lookup, map_empty)
+import Optimize.Facts (Facts, inspect)
+import Optimize.Graph (Proof, Decision, Allowed, graph, solve_graph, decision)
+import Data.List (map)
 import Data.Foldable (any, elem)
 
--- | Absence of a proof always selects the general calling convention.
-opaque type Analysis = Analysis(Map(String, Bool))
+opaque type Analysis = Analysis(Option(Proof), Bool)
 
-type Summary = Summary { suspends: Bool, calls: List(String) }
+-- Project before retaining a whole revision. The lexical maps and full
+-- instantiation vectors can be released as soon as the body is scanned.
+fn row(name, facts : Facts, stepped : List(String)) =
+  let s = facts.execution
+  ((name, { s | local = s.local && not(elem(name, stepped)) }), facts.finalizes)
 
--- | Strict primitives cannot yield a user operation. Constructing a thunk
--- does not execute it. Its eventual application always goes through a step.
-pub fn immediate_node(n : CompNode) =
-  match n of
-    Return(_) | IntPrim(_, _, _) | FloatPrim(_, _, _) | Negate(_) => true
-    PrintInt(_) | PrintText(_) | Newline | Trap(_) | BuiltinCall(_, _) => true
-    _ => false
+fn build(rows) =
+  Analysis(Some(solve_graph(graph(map(fst, rows)))), any(snd, rows))
 
-fn collect(s : Summary, c : Comp) : Summary =
-  match c.node of
-    Direct(name, _, _, _, _) => { s | calls = name :: s.calls }
-    Bind(a, _, b) | IfThenElse(_, a, b) => collect(collect(s, a), b)
-    Switch(_, arms) => foldl(\(acc, pair) -> collect(acc, snd(pair)), s, arms)
-    _ =>
-      if immediate_node(c.node) then
-        s
-      else
-        { s | suspends = true }
+-- | Reuse the optimizer's lexical scan for suspension and cleanup.
+pub fn from_facts(rows : List((String, Facts))) =
+  build(map(\(r) -> row(fst(r), snd(r), []), rows))
 
-fn summary(f : CoreFn) =
-  (f.name, collect(Summary { suspends = false, calls = [] }, f.body))
+-- | Keep designated workers on the trampoline, including their callers.
+pub fn analyze_with(fs : List(CoreFn), stepped : List(String)) =
+  build(map(\(f) -> row(f.name, inspect(f.body), stepped), fs))
 
--- | The Bool join-semilattice propagates possible suspension from callees
--- to callers, including through recursive components. Unknown edges poison
--- their callers even though the lattice solver gives missing nodes bottom.
-pub fn analyze(fs : List(CoreFn)) : Analysis = analyze_with(fs, [])
-
--- | Keep designated recursive workers on the trampoline, including callers.
-pub fn analyze_with(fs : List(CoreFn), stepped : List(String)) : Analysis =
-  let facts = map(summary, fs)
-  let known = map_from_list(facts)
-  let rows = map(\(p) -> (fst(p), snd(p).calls), facts)
-  let missing = \(name) -> match map_lookup(name, known) of { None => true, Some(_) => false }
-  let seeds = map(
-      \(p) -> (fst(p), elem(fst(p), stepped) || snd(p).suspends || any(missing, snd(p).calls)),
-      facts,
-    )
-  let solved =
-    handle fix_propagate(map_from_list(seeds), map_from_list(rows)) with
-      never fail() => map_empty
-      return values => values
-  Analysis(
-      map_from_list(
-          map(\(f : CoreFn) -> (f.name, may_suspend(solved, f.name)), fs),
-        ),
-    )
-
-fn may_suspend(flags : Map(String, Bool), name : String) =
-  match map_lookup(name, flags) of
-    None => true
-    Some(b) => b
+-- | Prove direct execution over strict calls only.
+pub fn analyze(fs : List(CoreFn)) = analyze_with(fs, [])
 
 -- | No assumption about the current module.
-pub fn unknown() = Analysis(map_empty)
+pub fn unknown() = Analysis(None, true)
 
--- | Safe to use the direct word ABI at this named call and its definition.
-pub fn direct(a : Analysis, name : String) =
+-- | Cleanup in any closure is observable, including delayed operands.
+pub fn needs_cleanup(a : Analysis) =
+  let Analysis(_, cleanup) = a
+  cleanup
+
+-- | A disabled fast route is distinct from a missing definition.
+pub fn route(a : Analysis, name : String) : Option(Decision) =
   match a of
-    Analysis(flags) => not(may_suspend(flags, name))
+    Analysis(None, _) => None
+    Analysis(Some(p), _) => Some(decision(p, name))
 
--- | Check execution of a lambda body against the original call graph.
+-- | Use the same word ABI at the named call and its definition.
+pub fn direct(a : Analysis, name : String) = route(a, name) == Some(Allowed)
+
+-- | Check a new lambda against the original call graph.
 pub fn non_suspending(a : Analysis, body : Comp) =
-  let s = collect(Summary { suspends = false, calls = [] }, body)
-  not(s.suspends || any(\(name) -> not(direct(a, name)), s.calls))
+  let s = inspect(body).execution
+  s.local && not(any(\(name) -> not(direct(a, name)), s.calls))

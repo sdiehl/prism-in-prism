@@ -1,0 +1,9 @@
+$ compiler check --nosuch
+status Proc.Exited(2)
+balance leaked
+stdout:
+
+stderr:
+error: unknown flag '--nosuch'
+
+Usage: prism check [--no-cache] [--stats] [--json] [--no-warn-shadowing] [<FILE>] [--help]

@@ -27,7 +27,10 @@ def counters(stderr):
     return STATS.sub(b"", stderr), dict(calls=total, cells=cells, inert=total - cells)
 
 
-def measure(ir, runtime, path, expected):
+ALLOC = re.compile(rb"^prism: (\d+) (cells allocated|cell bytes allocated)\n", re.M)
+
+
+def measure(ir, runtime, path, expected, *, allocations=False):
     with TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         prepare(path, cwd)
@@ -37,12 +40,20 @@ def measure(ir, runtime, path, expected):
         before = files(cwd)
         env = dict(PATH=os.environ["PATH"], HOME=tmp, TMPDIR=tmp, LC_ALL="C", TZ="UTC",
                    PRISM_RC_STATS="1")
+        if allocations:
+            env["PRISM_ALLOC_STATS"] = "1"
         run = subprocess.run(["./program"], cwd=cwd, capture_output=True, input=b"",
                              env=env, timeout=90)
         after = files(cwd)
         changes = {k: after.get(k) for k in before.keys() | after.keys()
                    if before.get(k) != after.get(k)}
         stderr, counts = counters(run.stderr)
+        if allocations:
+            stats = {key.decode(): int(n) for n, key in ALLOC.findall(stderr)}
+            if len(stats) != 2 or len(ALLOC.findall(stderr)) != 2:
+                raise ValueError("missing or duplicate allocation counters")
+            counts.update(stats)
+            stderr = ALLOC.sub(b"", stderr)
         if (run.returncode, run.stdout.hex(), stderr.hex(), changes) != (
                 expected["status"], expected["stdout"], expected["stderr"], expected["files"]):
             raise ValueError(f"{ir}: execution changed under instrumentation")

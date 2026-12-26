@@ -10,9 +10,9 @@ import Elaborate.Build (
   comp, bind_result, operands, pure_bool, pure_int, pure_text
 )
 import Elaborate.Dictionary (
-  DictMethod, EqualTo, CompareTo, Display, Custom, Need, Rule, EvidenceScope,
-  builtin_method, class_variable, method_type, evidence_param, join_parts,
-  delimited, invoke
+  DictMethod, EqualTo, CompareTo, Display, Custom, Need, Rule, RuleIndex,
+  EvidenceScope, builtin_method, class_variable, method_type, evidence_param,
+  join_parts, delimited, invoke
 )
 import Infer.Module (derive_classes)
 import Refusal (Refusal, reject)
@@ -271,7 +271,7 @@ fn left_arm(
 -- | Generate the implementation of a derived method.
 pub fn derive_body(
   s : Spec,
-  rules : List(Rule)
+  rules : RuleIndex
 ) : (CoreFn, Span) ! {Fresh, Refusal} =
   let r = s.rule
   let ds = map(evidence_param, r.needs)

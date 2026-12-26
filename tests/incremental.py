@@ -59,6 +59,11 @@ def exercise(image, directory):
     leaf.write_text(edited)
     why("unchanged interfaces Leaf", ["Leaf", "Middle", "Main"], "Leaf")
     check("unchanged interfaces Leaf")
+    block = edited.replace("= 43", "=\n  let x = 43\n  x")
+    leaf.write_text(block)
+    check("unchanged interfaces Leaf")
+    leaf.write_text(edited)
+    check("unchanged interfaces Leaf")
     second = core()
     assert first != second
     check("hit")
@@ -80,6 +85,19 @@ def exercise(image, directory):
     check("unchanged interfaces Main")
     leaf.write_text(original.replace("42", "true"))
     check("full interface changed Leaf")
+    check("hit")
+    # The consumer still returns Int after Leaf changes type. The entry
+    # is outside the second slice and can reuse its successful decision.
+    middle.write_text("import Leaf (answer)\npub fn value() = let x = answer() in 7\n")
+    check("full interface changed Middle")
+    leaf.write_text(original)
+    why("interface changed Leaf, stopped at Middle", ["Leaf", "Middle", "Main"], "Middle")
+    check("interface changed Leaf, stopped at Middle")
+    check("hit")
+    leaf.write_text(edited)
+    check("unchanged interfaces Leaf")
+    leaf.write_text(original.replace("42", "false"))
+    check("interface changed Leaf, stopped at Middle")
     check("hit")
     receipt, = cache.iterdir()
     receipt.write_bytes(b"\xff")
@@ -109,7 +127,60 @@ def exercise(image, directory):
     assert clean.returncode == 0 and not clean.stderr, clean
 
 
+def manifests(image, directory):
+    """Check manifest inputs independently of the module receipt."""
+    from standalone import MANIFEST
+
+    project = directory / "package"
+    (project / "src").mkdir(parents=True)
+    source = project / "src/Main.pr"
+    source.write_text("fn main() = 42\n")
+    manifest = project / "prism.pr"
+    helper = project / "Metadata.pr"
+    valid = 'pub fn label() = "app"\n'
+    helper.write_text(valid)
+    text = "import Metadata (label)\n" + (MANIFEST % "").replace('"app"', 'label()')
+    manifest.write_text(text)
+    cache = directory / "manifest checks"
+    env = dict(os.environ, PRISM_CHECK_CACHE=str(cache), PRISM_HOME=str(image))
+    env.pop("PRISM_FRONTEND", None)
+
+    def run(*args):
+        return subprocess.run([image / "bin/prism", "check", *args, "src/Main.pr"],
+                              cwd=project, env=env, capture_output=True, timeout=120)
+
+    def snapshot():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in cache.iterdir()}
+
+    first = run("--stats")
+    assert first.returncode == 0 and b"full cold" in first.stderr, first
+    original = snapshot()
+    assert len(original) == 2
+    assert b"check hit" in run("--stats").stderr
+    assert snapshot() == original
+    for path, bad in [(helper, "pub fn label() = 123\n"), (manifest, "fn broken(\n"),
+                      (project / "Project.pr", "fn broken(\n")]:
+        was = path.read_bytes() if path.exists() else None
+        path.write_text(bad)
+        warm, cold = run(), run("--no-cache")
+        assert warm.returncode == cold.returncode != 0 and warm.stderr == cold.stderr, (warm, cold)
+        assert snapshot() == original
+        if was is None:
+            path.unlink()
+        else:
+            path.write_bytes(was)
+    assert b"check hit" in run("--stats").stderr
+    source.write_text("fn main() = 43\n")
+    assert run().returncode == 0
+    unchanged = [name for name, old in original.items() if snapshot()[name] == old]
+    assert len(unchanged) == 1, unchanged
+    receipt = cache / unchanged[0]
+    receipt.write_bytes(b"\xff")
+    assert run().returncode == 0 and receipt.read_bytes() == original[receipt.name][0]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(sys.argv[1]).resolve(), Path(tmp))
+        manifests(Path(sys.argv[1]).resolve(), Path(tmp))
     print("incremental checks agree with clean checks")

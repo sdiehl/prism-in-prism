@@ -1,0 +1,19 @@
+$ compiler test --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism test [--timeout-ms MS] [--opt LEVEL] [--general] [--backend-opt N] [<PATH>] [--help]
+
+Run native tests
+
+Arguments:
+  PATH                  Test file or directory (default src and tests)
+
+Options:
+      --timeout-ms MS   Per-test deadline
+  -O, --opt LEVEL       Core optimization (0 raw, 1 simplify, 2 full)
+      --general         Use the general effect convention
+      --backend-opt N   Clang optimization (0/1/2/3/s/z)
+  -h, --help            show this help and exit
+
+stderr:

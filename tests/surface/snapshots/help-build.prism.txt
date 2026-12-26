@@ -1,0 +1,21 @@
+$ compiler build --help
+status Proc.Exited(0)
+balance clean
+stdout:
+Usage: prism build [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [<FILE>] [--help]
+
+Build a native executable
+
+Arguments:
+  FILE                  Prism entry file or package directory (default the package here, else src/Main.pr)
+
+Options:
+  -o, --output PATH     Executable path
+  -O, --opt LEVEL       Core optimization (0 raw, 1 simplify, 2 full)
+      --general         Use the general effect convention
+      --backend-opt N   Clang optimization (0/1/2/3/s/z)
+      --save-temps      Retain Core, lowered and LLVM artifacts
+      --json            Emit build diagnostics as JSON
+  -h, --help            show this help and exit
+
+stderr:

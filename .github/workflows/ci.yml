@@ -167,6 +167,9 @@ jobs:
           fi
           if [[ -d ../prism/packages/compiler-differential ]]; then
             just replay
+            if [[ -f ../prism/packages/compiler-differential/src/Qualify.pr ]]; then
+              just optimizer-lab target/resumptions --resumptions --budget 4
+            fi
             just sweep
             if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
               if [[ -f ../prism/packages/compiler-differential/tools/Observe.pr ]]; then
@@ -187,7 +190,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: regression-cases
-          path: prism-in-prism/target/regressions/*.case
+          path: |
+            prism-in-prism/target/regressions/*.case
+            prism-in-prism/target/resumptions/regressions/*.case
+            prism-in-prism/target/resumptions/failures/*.json
           if-no-files-found: ignore
 
       - name: Check the pinned reference corpus and rejection boundary

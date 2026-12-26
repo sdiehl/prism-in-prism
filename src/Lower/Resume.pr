@@ -1,11 +1,10 @@
--- | Recognize one lexical use of the resumption in tail position.
+-- | Lexical resumption sites. Counts describe syntax, never dynamic
+-- multiplicity: a suspended prefix can replay even a single site.
 import Core (..)
-import Data.Name (bound_name)
-import Lower.Analysis (Analysis, direct, immediate_node)
-import Optimize.Facts (inspect, uses)
-
--- | The prefix stays in order and the final application keeps its argument.
-pub type Tail = Answer(Value) | Before(Comp, Local, Tail)
+import Data.Name (Name, bound_name)
+import Data.List (foldl, is_nil)
+import Lower.Analysis (Analysis, direct)
+import Optimize.Facts (inspect, uses, immediate_node)
 
 -- | Bind the word directly only when the right hand side cannot suspend.
 pub fn strict(facts : Analysis, node : CompNode) =
@@ -13,34 +12,60 @@ pub fn strict(facts : Analysis, node : CompNode) =
     Direct(name, _, _, _, _) => direct(facts, name)
     _ => immediate_node(node)
 
-fn recognize(
-  facts : Analysis,
-  cleanup : Bool,
-  k : Local,
-  c : Comp
-) : Option(Tail) =
-  match c.node of
-    Bind(a, x, rest) =>
-      -- A suspension in the prefix could discard the clause before it
-      -- resumes. Keep the abandonment guard if cleanup might then be owed.
-      if cleanup && not(strict(facts, a.node)) then
-        None
-      else
-        match recognize(facts, cleanup, k, rest) of
-          None => None
-          Some(tail) => Some(Before(a, x, tail))
-    App(g, [arg]) =>
-      match g.node of
-        Force(Var(key, _, [])) if key == bound_name(k.binder) =>
-          Some(Answer(arg))
-        _ => None
-    _ => None
+-- | Only the exact unary application of this binder is a known resume.
+pub fn invokes(key : Name(LocalSpace), g : Comp) =
+  match g.node of
+    Force(Var(n, _, [])) => n == key
+    _ => false
 
--- | Count uses under thunks too. A captured or repeated resume needs the
--- ordinary closure even when the final application looks like a tail call.
-pub fn tail_resume(facts : Analysis, cleanup : Bool, arm : ClauseBody) =
+-- | Unaccounted uses include storage, capture and crossing another prompt.
+pub type Usage = Usage { sites: Int, tails: Int, escapes: Int }
+
+fn sites(key, tail, c : Comp) : (Int, Int) =
+  match c.node of
+    App(g, [_]) if invokes(key, g) => (1, if tail then 1 else 0)
+    Bind(a, _, b) => sum_sites(sites(key, false, a), sites(key, tail, b))
+    IfThenElse(_, y, n) => sum_sites(sites(key, tail, y), sites(key, tail, n))
+    Switch(_, arms) =>
+      foldl(
+          \(acc, arm) -> sum_sites(acc, sites(key, tail, snd(arm))),
+          (0, 0),
+          arms,
+        )
+    _ => (0, 0)
+
+fn sum_sites(a, b) = (fst(a) + fst(b), snd(a) + snd(b))
+
+-- | The lexical scan also visits latent bodies excluded from direct sites.
+pub fn usage(arm : ClauseBody) =
   let key = bound_name(arm.resume.binder)
-  if uses(inspect(arm.body), key) == 1 then
-    recognize(facts, cleanup, arm.resume, arm.body)
+  let (calls, tails) = sites(key, true, arm.body)
+  Usage {
+    sites = calls,
+    tails = tails,
+    escapes = uses(inspect(arm.body), key) - calls
+  }
+
+-- A strict prefix cannot abandon the segment through a suspension.
+-- Each branch must itself resume before we omit the cleanup guard.
+fn guaranteed(facts : Analysis, key : Name(LocalSpace), c : Comp) : Bool =
+  match c.node of
+    App(g, [_]) => invokes(key, g)
+    Bind(a, _, b) => strict(facts, a.node) && guaranteed(facts, key, b)
+    IfThenElse(_, y, n) =>
+      guaranteed(facts, key, y) && guaranteed(facts, key, n)
+    Switch(_, arms) if not(is_nil(arms)) =>
+      foldl(\(ok, a) -> ok && guaranteed(facts, key, snd(a)), true, arms)
+    _ => false
+
+-- | Only sites that cannot discard a pending finalizer can skip its guard.
+pub type Strategy = DirectResume | KeepClosure | KeepGuard deriving (Eq, Show)
+
+-- | Share the exact decision with the explanation query.
+pub fn strategy(facts : Analysis, guarded : Bool, arm : ClauseBody, u : Usage) =
+  if u.escapes /= 0 then
+    KeepClosure
+  elif (guarded && not(guaranteed(facts, bound_name(arm.resume.binder), arm.body))) then
+    KeepGuard
   else
-    None
+    DirectResume

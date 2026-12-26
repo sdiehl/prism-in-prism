@@ -14,7 +14,7 @@ fn config() : Project =
           ),
         pinned_dependency(
             "llvm",
-            "prism-core-hash-v2:24602f0bf5809aa7eb2da9b0070bd72a591348f8853536034900e95fc762fefb",
+            "prism-core-hash-v2:3f343ebf06c5fc3c76eec2cb695d275ecf1c35876c6202a9cd5a0cafdfc10552",
           ),
       ]
   , lints = [lint_allow("L0203")]

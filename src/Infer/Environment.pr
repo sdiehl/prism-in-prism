@@ -78,6 +78,9 @@ pub type EnvEntry
   -- metavariables and handler frames live strictly above this boundary.
   | BClosed
   | BGlobals(Map(String, EnvEntry))
+  -- Inferred values from earlier groups. Misses fall through to this
+  -- declaration's own module imports.
+  | BPublished(Map(String, EnvEntry))
   | BTypes(List((String, VTy)))
   | BOperation(String, String, Scheme)
   | BInstance(String, InstanceInfo)
@@ -109,6 +112,10 @@ pub fn lookup_scheme(name : String, env : List(EnvEntry)) : Option(Scheme) =
             lookup_scheme(name, rest)
         BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
           lookup_scheme(name, rest)
+        BPublished(values) =>
+          match map_lookup(name, values) of
+            Some(BValue(_, scheme, _, _)) => Some(scheme)
+            _ => lookup_scheme(name, rest)
         BGlobals(index) =>
           match map_lookup(name, index) of
             Some(BValue(_, scheme, _, _)) | Some(BOperation(_, _, scheme)) =>
@@ -138,6 +145,9 @@ pub fn instance_get(
             instance_get(name, rest)
         BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
           instance_get(name, rest)
+        -- Instances are lexical. Published groups start the module scope,
+        -- so no handler instance can occur below this boundary.
+        BPublished(_) => None
         BGlobals(_) | BHandlerFrame(_) => instance_get(name, rest)
 
 -- | Add a value scheme to the environment.
@@ -430,3 +440,19 @@ test fn globals_keep_precedence_across_local_extensions() =
   expect_equal(VUnit, current.body)
   expect_equal(VTuple([]), changed.body)
   expect_equal(None, lookup_scheme("missing", base))
+
+test fn published_schemes_fall_through_to_module_imports() =
+  let outer = indexed_globals(
+      env_put("other", mono(VUnit), env_put("x", mono(VUnit), [])),
+    )
+  let entry = BValue("x", mono(VTuple([])), Global("x"), [])
+  let env = Cons(BPublished(map_from_list([("x", entry)])), outer)
+  let Some(current) = lookup_scheme("x", env) else fail()
+  let Some(other) = lookup_scheme("other", env) else fail()
+  let Some(local) = lookup_scheme("x", env_put("x", mono(VUnit), env))
+  else
+    fail()
+  expect_equal(VTuple([]), current.body)
+  expect_equal(VUnit, other.body)
+  expect_equal(VUnit, local.body)
+  expect_equal(None, lookup_scheme("missing", env))

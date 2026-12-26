@@ -53,6 +53,37 @@ def engagement(path, docs):
         assert simplified.count("Add") == 2 and simplified.count("mark") == 2
     if path.parent == CASES:
         main = after["main"]
+        if path.stem == "CaseJoin":
+            assert "Case" in before["choose"]
+            assert not {"Case", "Ctor"}.intersection(bodies(docs["simplify"])["choose"])
+        if path.stem == "SwitchJoin":
+            first = bodies(docs["simplify"])
+            assert before["flip"].count("Case") == 2 and first["flip"].count("Case") == 1
+            assert "Mul" in before["main"] and "Mul" not in first["main"]
+            assert first["main"].count("observe") == 1
+        if path.stem == "ShareBox":
+            assert before["twice"].count("Case") == 2
+            assert not {"Case", "Ctor"}.intersection(after["twice"])
+        if path.stem == "InlineBudget":
+            assert bodies(docs["specialize"])["main"].count("gated") == 2
+            assert bodies(docs["inline"])["main"].count("gated") == 1
+        if path.stem == "Refine":
+            assert before["select_path"].count("If") == 3
+            assert after["select_path"].count("If") == 1 and "Prim" not in after["select_path"]
+        if path.stem == "Commuted":
+            original = bodies(docs["cleanup"])["pair"]
+            assert original.count("Add") == 3 and after["pair"].count("Add") == 2
+            assert original.count("Sub") == after["pair"].count("Sub") == 3
+        if path.stem == "DirectLiteral":
+            simplified = bodies(docs["simplify"])["main"]
+            assert {"Call", "answer", "Add"}.issubset(before["main"])
+            assert "Call" not in simplified and "Add" not in simplified and 42 in simplified
+        if path.stem == "Literals":
+            ops = {"Div", "Rem", "ByteAt", "ByteLen"}
+            assert ops.issubset(before["main"])
+            simplified = bodies(docs["simplify"])["main"]
+            assert ops.isdisjoint(simplified)
+            assert -2 in simplified and 187 in simplified and simplified.count(-1) == 2
         if path.stem == "Arithmetic":
             assert "Prim" in before["main"] and "Prim" not in main and "If" not in main
         if path.stem == "Callback":

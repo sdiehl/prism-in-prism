@@ -9,7 +9,9 @@ import Backend.ABI (
   Context, context, closure_tag, externals, words, word, invoke_name,
   invoke_mode, helper, parameters, cell_tag, cell_field, allocate, fill
 )
-import Backend.Mangle (native_symbol, lambda_symbol, apply_symbol)
+import Backend.Mangle (
+  literal_name, arm_label, native_symbol, lambda_symbol, apply_symbol
+)
 import Backend.Runtime (
   binary_op, primitive, release, rc_guards, builtin_call, math_declarations
 )
@@ -25,8 +27,6 @@ fn lookup_word(env, name) =
   match assoc_get(env, name) of
     Some(x) => x
     None => invalid_ir("unbound local {name}")
-
-fn literal_name(id : Int) = ".str.{id}"
 
 fn operand(
   c : Context,
@@ -194,8 +194,6 @@ fn direct(c, f : Entry) =
 
 fn lifted(c, f : Lifted) =
   emit_function(c, lambda_symbol(f.id), append(f.captures, f.params), f.body)
-
-fn arm_label(f : Lifted) = "closure.{f.id}"
 
 fn dispatch_arm(c, f : Lifted) =
   start_block(arm_label(f))

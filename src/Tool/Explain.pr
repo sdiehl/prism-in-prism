@@ -5,14 +5,19 @@ import Compiler.Explain (
 )
 import Compiler.Compare (compare_runs, comparison_text, comparison_json)
 import Tool.Origins (without_origins, decisions)
-import Tool.Evidence (packet, field, evidence, site_change)
+import Tool.Evidence (packet, field, evidence, site_change, first_change)
 import Store.Index (open_index, lookup_entry)
-import Backend.Pipeline (verified_program)
+import Backend.Pipeline (analyzed_program)
+import Optimize.Graph (decision)
+import Optimize.Evidence (reason)
+import Data.Set (set_member)
 import Backend.Capture (unpack_report)
 import AllocationBody (action_body)
-import Lowered (Entry)
+import Lowered (
+  Entry, Action, Yield, Bind, Recycle, representation, UnknownWord
+)
 import Policy (Policy, level_name)
-import Data.List (map)
+import Data.List (map, map_accum, filter)
 import Data.Foldable (find)
 import Data.String (str_join)
 import Json (encode, JStr, JInt, JNull, JArr, JObj, JBool)
@@ -60,12 +65,83 @@ pub fn allocation(name, source, capture, opts : Policy, args) =
   else
     Ok(report_text(result))
 
+fn result_word(b : Action) =
+  match b of
+    Bind(_, _, rest) | Recycle(_, _, rest) => result_word(rest)
+    Yield(a) => representation(a)
+    _ => UnknownWord
+
 fn phase_body(name : String, mode, lowered) =
-  let p = verified_program(mode, lowered)?
+  let (p, (proof, loans)) = analyzed_program(mode, lowered)?
   let Some(f) = find(\(entry : Entry) -> entry.name == name, p.entries)
   else
     Err("missing lowered entry {name}")
-  Ok(action_body(f.body))
+  let params = map(\(x) -> JBool(set_member(x, loans.borrowed)), f.params)
+  Ok((
+      action_body(f.body),
+      JObj([
+          ("eligibility", reason(decision(proof, name))),
+          ("borrowed", JArr(params)),
+          ("result", JStr(show(result_word(f.body)))),
+        ]),
+    ))
+
+-- Lookup by explicit source identity, including the renamed entry under
+-- the generated launcher. Do not infer identity from a mangled spelling.
+fn entry_for(doc, name) =
+  match field(doc, "routes") of
+    JObj(pairs) =>
+      match (find(\(pair) -> word(snd(pair), "definition") == name, pairs)) of
+        Some(pair) => fst(pair)
+        None => name
+    _ => name
+
+fn analysis_steps(doc, name, convention) =
+  let route = field(field(doc, "routes"), name)
+  let rows =
+    match field(doc, "analysis") of
+      JArr(xs) => xs
+      _ => []
+  let key =
+    match field(route, "definition") of
+      JStr(s) => s
+      _ => name
+  let (_, history) =
+    map_accum(\(before, row) -> fact_step(before, row, key), JNull, rows)
+  JObj([
+      ("definition", JStr(key)),
+      ("history", JArr(history)),
+      ("lowering", route),
+      ("ownership", convention),
+    ])
+
+fn fact_step(before, row, key) =
+  let after = field(field(row, "definitions"), key)
+  (
+      after,
+      JObj([
+          ("pass", field(row, "pass")),
+          ("facts", after),
+          (
+              "first_change",
+              if word(row, "pass") == "linked" then JNull else first_change(before, after),
+            ),
+        ]),
+    )
+
+-- Preserve the same profile identity with and without diagnostic metadata.
+fn program_subject(doc) =
+  let fields =
+    match doc of
+      JObj(xs) => xs
+      _ => []
+  let program = JObj(
+      filter(
+          \(pair) -> fst(pair) /= "analysis" && fst(pair) /= "routes",
+          fields,
+        ),
+    )
+  digest(encode(without_origins(program)))
 
 fn allocation_report(name : String, source : String, capture) =
   let (core, lowered) = unpack_report(capture)?
@@ -76,15 +152,16 @@ fn allocation_report(name : String, source : String, capture) =
       JArr([JInt(lo), JInt(hi)]) => "{source} bytes {lo}..{hi}"
       _ => "no source declaration"
   let doc = packet(lowered)?
-  let subject = digest(encode(without_origins(doc)))
-  let inserted = phase_body(name, "borrow", lowered)?
-  let reused = phase_body(name, "reuse", lowered)?
+  let subject = program_subject(doc)
+  let entry = entry_for(doc, name)
+  let (inserted, convention) = phase_body(entry, "borrow", lowered)?
+  let (reused, _) = phase_body(entry, "reuse", lowered)?
   let before =
     explain(SelfHosted, name, origin, without_origins(inserted), subject)
   let report =
     explain(SelfHosted, name, origin, without_origins(reused), subject)
   let passes = ownership_steps((inserted, before), (reused, report), JStr(digest(core)))?
-  Ok((report, subject, span, passes))
+  Ok((report, subject, span, (passes, analysis_steps(doc, entry, convention))))
 
 fn ownership_steps(first, second, linked) =
   let (inserted, before) = first
@@ -107,7 +184,8 @@ fn allocation_record(result, source, opts : Policy, facts, measured) =
   evidence(doc, source, flags, [
       ("lowered", JStr(subject)),
       ("span", span),
-      ("ownership", passes),
+      ("ownership", fst(passes)),
+      ("analysis", snd(passes)),
       ("cached", JBool(false)),
       ("profiled", JBool(measured)),
     ])

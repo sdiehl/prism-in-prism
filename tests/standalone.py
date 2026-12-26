@@ -190,7 +190,7 @@ exec clang "$@"
         (pair / "prism.pr").write_text(MANIFEST % SHAPE % name)
         (pair / "calls").write_text("")
         cli("--bootstrap-tools", cwd=pair, extra={"PRISM_FRONTEND": str(observer)})
-        assert (pair / "calls").read_text().splitlines() == ["config", "native", "native"]
+        assert (pair / "calls").read_text().splitlines() == ["config", "machine-save", "machine-save"]
         for tool in ("frontend", "compiler"):
             assert subprocess.check_output([pair / tool], env=env).strip() == answer
     # Tests import what the package imports, and a rebuild freezes the package

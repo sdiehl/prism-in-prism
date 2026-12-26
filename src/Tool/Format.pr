@@ -1,0 +1,46 @@
+-- | Explicit file formatting with the source formatter supplied by the library.
+import Filesystem (run_filesystem, is_file_at, read_text, write_text, explain)
+import Path (Path, path)
+import Syntax.Format (format)
+
+fn stable_format(source : String, name : String) =
+  match format(source) of
+    Err(_) => Err("{name}: does not parse")
+    Ok(canon) =>
+      match format(canon) of
+        Ok(again) if again == canon => Ok(canon)
+        _ => Err("{name}: unstable formatting")
+
+-- | Check and stdout modes never open the input for writing.
+pub fn format_file(name : String, check : Bool, stdout : Bool) =
+  let Ok(p) = path(name) else Err("invalid path {name}")
+  if not(run_filesystem(\() -> is_file_at(p))) then
+    Err("expected a regular file: {name}")
+  else
+    match run_filesystem(\() -> read_text(p)) of
+      Err(e) => Err(explain(e))
+      Ok(source) =>
+        let canon = stable_format(source, name)?
+        output_file((name, p), source, canon, check, stdout)
+
+fn output_file(
+  file : (String, Path),
+  source : String,
+  canon : String,
+  check : Bool,
+  stdout : Bool
+) =
+  let (name, p) = file
+  if stdout then
+    print(canon)
+    Ok(())
+  elif source == canon then
+    Ok(())
+  elif check then
+    eprintln("{name}: not formatted")
+    eprint("Codegen Error[E7402]: formatting: some files need formatting")
+    exit(1)
+  else
+    match run_filesystem(\() -> write_text(p, canon)) of
+      Err(e) => Err(explain(e))
+      Ok(_) => Ok(())

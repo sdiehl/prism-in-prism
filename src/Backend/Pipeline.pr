@@ -1,23 +1,35 @@
 -- | Shared by the standalone compiler and the capture replay driver.
-import Json (decode, json_error_message)
+import Json (JObj, JBool, decode, json_error_message)
 import LoweredWire (lift_program)
 import Runtime.Layout (runtime_layout)
 import Refusal (attempt)
-import Ownership (own_native)
+import Ownership (with_conventions)
 import LLVM.Print (render)
 import Backend.Emit (emit_module)
 import Proc (command, collect, check, text, run_proc, Feed, NoInput)
 import Data.List (append)
+import Backend.Link (release_flags)
 
 -- | Validate the lowered worker response before native ownership analysis.
-pub fn verified_program(mode, document) =
+pub fn analyzed_program(mode, document) =
   let parsed =
     match decode(document) of
       Ok(tree) => Ok(tree)
       Err(e) => Err(json_error_message(e))
   let lowered = parsed?
   let raw = attempt(\() -> lift_program(runtime_layout(), lowered))?
-  own_native(mode, raw)
+  match lowered of
+    JObj(xs) =>
+      match assoc_get(xs, "late") of
+        None => with_conventions(mode, raw, false)
+        Some(JBool(enabled)) => with_conventions(mode, raw, enabled)
+        _ => Err("invalid late optimization policy")
+    _ => Err("expected lowered program")
+
+-- | Drop analysis data before emitting code.
+pub fn verified_program(mode, document) =
+  let result = analyzed_program(mode, document)?
+  Ok(fst(result))
 
 -- | Render the same program inspected by ownership queries.
 pub fn emit_native_ir(mode, document) =
@@ -39,7 +51,7 @@ pub fn link_ir(runtime : String, out, cc, opt, input) =
       "-o",
       out,
     ]
-  let flags = "-Wno-override-module" :: opt :: append(paths, libraries)
+  let flags = "-Wno-override-module" :: opt :: append(release_flags(cc, opt), append(paths, libraries))
   let cmd = command(cc, flags)
   let output = run_proc(\() -> collect({ cmd | input = feed }))
   match check(output) of

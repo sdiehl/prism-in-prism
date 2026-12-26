@@ -18,7 +18,11 @@ pub type Pattern
   | Nullable(Bool, Option(String))
   | Fields(Option(Int), List(Option(String)))
 
--- | Arithmetic reads both words before releasing either. Only a local
+-- | These pure runtime comparisons only inspect their operands. They use
+-- the same two-word loan convention as arithmetic after lexical renaming.
+pub fn text_comparison(op) = op == "StrEq" || op == "StrCmp"
+
+-- | Read both words before releasing either. Only a local
 -- can supply a loan. A freshly allocated temporary always owns its word.
 pub type Operand = Owned(Atom) | Borrowed(String)
 
@@ -80,8 +84,39 @@ pub type Program = Program {
   strings: List((String, Int))
 }
 
+-- | Physical evidence available before ownership. An arbitrary local
+-- can contain a pointer even when it was used in integer arithmetic.
+pub type Representation
+  = ScalarWord
+  | StaticLiteral
+  | HeapWord
+  | UnknownWord
+  deriving (Eq, Show)
+
+-- | Only constants and allocation forms prove a representation here.
+pub fn representation(a : Atom) =
+  match a of
+    Immediate(_) => ScalarWord
+    TextLiteral(_) => StaticLiteral
+    Product(_, _, _) | Closure(_, _) | BoxedWord(_) => HeapWord
+    NamedLocal(_) => UnknownWord
+
+-- | These arguments need neither a caller credit nor a callee release.
+pub fn permanent(a : Atom) =
+  match representation(a) of
+    ScalarWord | StaticLiteral => true
+    _ => false
+
 -- | Booleans share the immediate integer representation.
 pub let true_word = 3
+
+-- | Even words include null and pointers. Neither carries a numeric payload.
+pub fn untagged(w : Int) =
+  let stride = 2
+  if w % stride == 0 then
+    None
+  else
+    Some((w - 1) / stride)
 
 -- | Encode an immediate integer.
 pub fn tagged(n : Int) = n + n + 1

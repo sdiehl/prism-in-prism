@@ -30,8 +30,8 @@ import Project.Vendor (
   Bundle, Lock, bundle_of_text, is_digest, lock_of_text, locked_pin, module_file
 )
 import Refusal (Refusal, attempt, or_reject, reject)
-import Tool.Host (run, utility)
-import Worker (artifact)
+import Tool.Host (run, ensure_dir, holdings)
+import Tool.Check (config_document)
 
 -- | What loading a package asks of its surroundings.
 --
@@ -525,9 +525,9 @@ fn chosen(dir : String) : Option(String) ! {FileSystem} =
   else
     None
 
-fn read_manifest(worker : String, lib : String, file : String) =
+fn read_manifest(cache, worker : String, lib : String, file : String) =
   if ends_with(".pr", file) then
-    match artifact(worker, "config", file, lib) of
+    match config_document(cache, worker, file, lib) of
       Ok(document) => in_file(file, project_of_json(document))
       Err(reason) => Err(reason)
   else
@@ -565,35 +565,33 @@ fn refreshed(dir : String, files : List((String, String))) =
       if text_of(place) == Some(text) then
         refreshed(dir, rest)
       else
-        let _made = utility("/bin/mkdir", ["-p", folder(place)])?
+        let _made = ensure_dir(folder(place))?
         let _wrote = write_file(place, text)?
         refreshed(dir, rest)
-
--- Everything below `dir` that is not a directory.
-fn holdings(dir : String) =
-  let listed = utility("/usr/bin/find", [dir, "!", "-type", "d", "-print0"])?
-  Ok(filter(\(found) -> found /= "", split(0, listed)))
 
 -- A directory is reused when it already holds the files. Anything else in it
 -- is refused, since the frontend would search it too.
 fn laid_down(dir : String, files : List((String, String))) =
-  let _made = utility("/bin/mkdir", ["-p", dir])?
+  let _made = ensure_dir(dir)?
   refreshed(dir, files)?
-  let wanted_here = map(\(f) -> "{dir}/{fst(f)}", files)
   let found = holdings(dir)?
-  match (filter(\(file) -> not(any(\(w) -> w == file, wanted_here)), found)) of
+  match (filter(\(file) -> not(any(\(f) -> fst(f) == file, files)), found)) of
     [] => Ok(())
     stray :: _ =>
       Err(
-          "{stray} is not in the bundle unpacked to {dir}, remove the directory",
+          "{dir}/{stray} is not in the bundle unpacked to {dir}, remove the directory",
         )
 
 -- | Answer from the disk. A `prism.pr` is evaluated by the frontend `worker`
 -- against the library in `lib`, and a `prism.toml` is read as text.
 pub fn on_disk(worker : String, lib : String, action) =
+  with_manifests(None, worker, lib, action)
+
+-- | An incremental check may reuse a validated manifest projection.
+pub fn with_manifests(cache, worker : String, lib : String, action) =
   handle action() with
     manifest_in(dir) resume k => k(chosen(dir))
-    described(file) resume k => k(read_manifest(worker, lib, file))
+    described(file) resume k => k(read_manifest(cache, worker, lib, file))
     settled(base, rel) resume k => k(physical(base, rel))
     written(file) resume k => k(text_of(file))
     unpacked(dir, files) resume k => k(laid_down(dir, files))

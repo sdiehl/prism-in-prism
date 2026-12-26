@@ -1,0 +1,13 @@
+import Backend.Link (link_target, section_flags)
+import Test (expect_equal)
+
+test fn link_policy_uses_the_driver_triple() =
+  expect_equal(
+      ["-Wl,-dead_strip"],
+      section_flags(link_target("arm64-apple-darwin25.0")),
+    )
+  expect_equal(
+      ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"],
+      section_flags(link_target("x86_64-unknown-linux-gnu")),
+    )
+  expect_equal([], section_flags(link_target("unknown")))

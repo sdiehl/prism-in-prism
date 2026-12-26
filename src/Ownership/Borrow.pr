@@ -1,6 +1,7 @@
 -- | Solve read-only parameter conventions together with their call sites.
 import Lowered (..)
-import Ownership.Calls (summary)
+import Ownership.Calls (summary, call_graph)
+import Optimize.Graph (facts_at)
 import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
 import Data.MultiMap (multi_keys, multi_empty, multi_insert, multi_lookup)
 import Ownership.Fold (reduce)
@@ -53,9 +54,11 @@ fn constrain(info : Loans, loans, tail, bad, pair) =
           set_insert(param, bad)
         else
           bad
-      Immediate(_) => bad
-      TextLiteral(_) => bad
-      _ => set_insert(param, bad)
+      _ =>
+        if permanent(a) then
+          bad
+        else
+          set_insert(param, bad)
 
 -- An arithmetic read never transfers a local to the result. Constructing
 -- a temporary can still consume the values it contains.
@@ -146,15 +149,17 @@ pub fn infer_rounds(p : Program, pure) =
 pub fn param_loans(info : Loans, params) =
   set_from_list(filter(\(x) -> set_member(x, info.borrowed), params))
 
-type Job = Job { params: List(String), captures: List(String), body: Action }
+type Job = Job {
+  calls: List(String),
+  params: List(String),
+  captures: List(String),
+  body: Action
+}
 
 fn watchers(info : Loans, users, pair : (Int, Job)) =
   let (id, job) = pair
-  let reads = reduce(
-      \(acc, name) -> watch_call(info, acc, name),
-      job.params,
-      summary(job.body).calls,
-    )
+  let reads =
+    reduce(\(acc, name) -> watch_call(info, acc, name), job.params, job.calls)
   let active = filter(\(x) -> set_member(x, info.borrowed), reads)
   reduce(\(m, x) -> multi_insert(x, id, m), users, active)
 
@@ -196,17 +201,25 @@ fn propagate(info : Loans, jobs, users, queue) : Loans =
       propagate({ info | borrowed = keep }, jobs, users, next)
 
 -- | Rescan only jobs whose input conventions changed.
-pub fn infer(p : Program, pure) =
+pub fn infer(p : Program, pure) = infer_with(p, pure, call_graph(p))
+
+fn outgoing(g, f : Entry) =
+  match facts_at(g, f.name) of
+    Some(s) => s.calls
+    None => summary(f.body).calls
+
+-- | The graph describes exactly the renamed bodies about to receive loans.
+pub fn infer_with(p : Program, pure, g) =
   let info = initial(p, pure)
   if set_size(info.borrowed) == 0 then
     info
   else
     let entries = map(
-        \(f : Entry) -> Job { params = f.params, captures = [], body = f.body },
+        \(f : Entry) -> Job { calls = outgoing(g, f), params = f.params, captures = [], body = f.body },
         p.entries,
       )
     let lifted = map(
-        \(f : Lifted) -> Job { params = [], captures = f.captures, body = f.body },
+        \(f : Lifted) -> Job { calls = summary(f.body).calls, params = [], captures = f.captures, body = f.body },
         p.lambdas,
       )
     let jobs = append(entries, lifted)
