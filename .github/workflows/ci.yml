@@ -148,7 +148,7 @@ jobs:
           # Use the keg directly, even when another LLVM is linked.
           prefix="$(brew --prefix llvm@22)"
           if [[ ! -x "$prefix/bin/clang" ]]; then
-            brew install llvm@22
+            brew install --quiet --skip-link llvm@22
           fi
           "$prefix/bin/clang" --version
           [[ "$("$prefix/bin/llvm-config" --version)" == 22.* ]]
@@ -264,7 +264,7 @@ jobs:
       - *llvm-linux
 
       - &download
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: image-${{ matrix.runner }}
 

@@ -265,19 +265,26 @@ fn write_comp(c : Comp) : Unit ! {Writer(CoreToken)} =
     Bind(_, _, _) => write_sequence(c, bind_rows(c))
     _ => write_sequence(c, [])
 
+-- The Rust reader checks Mask against its serialized child's row minus
+-- operation names. Keep handler depth in Core and in enclosing signatures.
+fn wire_row(c : Comp) : List(CoreEffect) =
+  match c.node of
+    Perform(r, _) => [request_label(r)]
+    Mask(ops, body) =>
+      let names = map(\(op : Operation) -> op.name, ops)
+      filter(
+          \(label) -> match label of { NamedEffect(name, _) => not(elem(name, names)), OpenTail(_) => true },
+          wire_row(body),
+        )
+    _ => effects_of(c)
+
 fn write_sequence(
   c : Comp,
   rows : List(List(CoreEffect))
 ) : Unit ! {Writer(CoreToken)} =
-  match c.node of
-    Bind(_, _, _) =>
-      match rows of
-        row :: _ => signature(c.result, row)
-        [] => signature(c.result, effects_of(c))
-    -- The node itself performs its label alone. The rows it passes reach
-    -- the enclosing computation, whose row may include more than its parts.
-    Perform(r, _) => signature(c.result, [request_label(r)])
-    _ => signature(c.result, effects_of(c))
+  match rows of
+    row :: _ => signature(c.result, row)
+    [] => signature(c.result, wire_row(c))
   match c.node of
     Perform(r, vs) =>
       tag("Do")
