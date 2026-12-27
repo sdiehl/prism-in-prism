@@ -527,7 +527,9 @@ fn primitive(name : String, args : List(Datum)) : Datum ! {Halt} =
     [MText(s)] if name == "BufOfString" => MBuf(buf_of_string(s))
     [MInt(i)] if name == "ShowInt" => MText(show_int(i))
     [MInt(i)] if name == "ShowChar" => MText(show_char(chr(i)))
-    [MInt(i)] if name == "ToFloat" => MFloat(to_float(i))
+    -- Read the exact decimal integer so the oracle stays independent of
+    -- the seed compiler's native conversion of promoted integers.
+    [MInt(i)] if name == "ToFloat" => MFloat(parse_float(show_int(i)))
     [MBool(b)] if name == "ShowBool" => MText(show_bool(b))
     [MFloat(x)] if name == "ShowFloat" => MText(show_float(x))
     [MFloat(x)] if name == "Truncate" => MInt(truncate(x))

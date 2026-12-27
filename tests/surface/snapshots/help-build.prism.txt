@@ -2,7 +2,7 @@ $ compiler build --help
 status Proc.Exited(0)
 balance clean
 stdout:
-Usage: prism build [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [<FILE>] [--help]
+Usage: prism build [--out PATH] [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [<FILE>] [--help]
 
 Build a native executable
 
@@ -10,13 +10,14 @@ Arguments:
   FILE                  Prism entry file or package directory (default the package here, else src/Main.pr)
 
 Options:
+      --out PATH        Executable path
   -o, --output PATH     Executable path
   -O, --opt LEVEL       Core optimization (0 raw, 1 simplify, 2 full)
       --general         Use the general effect convention
       --backend-opt N   Clang optimization (0/1/2/3/s/z)
-      --save-temps      Retain Core, lowered and LLVM artifacts
+      --save-temps      Retain LLVM intermediates or the native object
       --json            Emit build diagnostics as JSON
-      --backend NAME    Code generator (llvm or native)
+      --backend NAME    Code generator (llvm, native or native-scan for linear scan, native-stack for stack slots, wasm for a 64-bit WebAssembly module, partial)
   -h, --help            show this help and exit
 
 stderr:

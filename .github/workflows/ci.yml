@@ -34,8 +34,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep the full reference suite as a scheduled independent oracle.
-        suite: ${{ fromJSON(github.event_name == 'schedule' && '["quality","tests","frontend"]' || '["quality","frontend"]') }}
+        # Run expensive reference tests and namespace scans independently overnight.
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["quality","tests","frontend","duplicates"]' || '["quality","frontend"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -92,7 +92,7 @@ jobs:
           "$PRISM" lint scripts/Ambient.pr scripts/BootstrapInputs.pr
 
       - name: Check cross-module duplicates
-        if: matrix.suite == 'quality'
+        if: matrix.suite == 'duplicates'
         working-directory: prism-in-prism
         run: just dupes
 
@@ -283,7 +283,6 @@ jobs:
           python3 tests/standalone.py target/standalone
           python3 tests/incremental.py target/standalone
           python3 tests/diagnostics.py target/standalone
-          python3 tests/faults.py target/standalone
           python3 tests/commands.py target/standalone
           python3 tests/daily.py target/standalone
           python3 tests/maintenance.py target/standalone
@@ -306,6 +305,30 @@ jobs:
         with:
           name: fixed-points-${{ matrix.runner }}
           path: prism-in-prism/target/qualification/qualification.json
+
+  faults:
+    name: Compiler regressions on ${{ matrix.runner }}
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: prism-in-prism
+          persist-credentials: false
+      - *llvm-macos
+      - *llvm-linux
+      - *download
+      - *restore
+      - name: Check evaluator and native regressions
+        working-directory: prism-in-prism
+        run: python3 tests/faults.py target/standalone
 
   successor-tests:
     name: Self-hosted tests / ${{ matrix.shard }}

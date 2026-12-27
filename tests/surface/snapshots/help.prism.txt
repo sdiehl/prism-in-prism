@@ -7,6 +7,10 @@ Usage: prism <command> [args]
 Compile Prism programs
 
 Commands:
+  config                Check or evaluate pure configurations
+  pkg                   Manage packages
+  lineage               Inspect recorded inputs and outputs
+  why-output            Explain an output
   explain               Explain a diagnostic code with an example and a fix
   fmt                   Format files, directories or stdin
   lint                  Check source files or directories
@@ -15,10 +19,13 @@ Commands:
   repl                  Evaluate interactive entries
   clean                 Remove the package build directory
   run                   Build and run a native program
+  exec                  Inspect recorded executions
   test                  Run native tests
-  bootstrap             Rebuild both tools and check the fixed point
+  bootstrap             Check or rebuild the installed compiler
+  index                 Index semantic definitions
+  diff                  Compare source identities or lineage receipts
   build                 Build a native executable
-  store                 Read and query the semantic store
+  store                 Maintain and query the semantic store
   why-effect            Trace a checked effect through calls and handlers
   why-alloc             Explain reuse in verified ownership output
   why-slower            Compare profiles with matching runtime and output

@@ -2,7 +2,7 @@ $ compiler check --help
 status Proc.Exited(0)
 balance clean
 stdout:
-Usage: prism check [--no-cache] [--stats] [--json] [--no-warn-shadowing] [<FILE>] [--help]
+Usage: prism check [--no-cache] [--no-compiler-cache] [--stats] [--compiler-stats] [--json] [--no-warn-shadowing] [<FILE>] [--help]
 
 Check a module and its imports
 
@@ -11,7 +11,9 @@ Arguments:
 
 Options:
       --no-cache        Ignore saved checks
+      --no-compiler-cacheIgnore saved checks
       --stats           Report check reuse
+      --compiler-stats  Report check reuse
       --json            Emit diagnostics from a clean check
       --no-warn-shadowingSuppress global shadowing warnings
   -h, --help            show this help and exit

@@ -57,6 +57,12 @@ def run(command, env):
     return done.returncode, ANSI.sub("", done.stdout + done.stderr)
 
 
+def missing_entry(entry, reason):
+    # Only this elaboration refusal permits a second, library-only check.
+    message = "Core requires a main() without parameters"
+    return reason.strip() in (f"{entry}: {message}", f"{entry}: error[elaborate]: {message}")
+
+
 def verdict(compiler, entry):
     rejected, said = run([compiler, "check", entry], dict(os.environ))
     refused, reason = run([FRONTEND, "core", "--lib", "lib", entry], {"PATH": str(RUST)})
@@ -66,7 +72,7 @@ def verdict(compiler, entry):
         if not (rejected and refused and failed and all(
                 code in CODE.findall(text) for text in (said, reason, message))):
             raise RuntimeError(f"{entry}: expected {code} from check and Core, got {reason} {message}")
-    if refused and reason.strip() == f"{entry}: Core requires a main() without parameters":
+    if refused and missing_entry(entry, reason):
         refused, reason = run([FRONTEND, "check", "--lib", "lib", entry], {"PATH": str(RUST)})
         if not refused:
             if not rejected:
