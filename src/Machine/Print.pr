@@ -4,7 +4,7 @@ import Machine.IR (..)
 import Data.Pretty (
   Doc, text, cat, concat_docs, hardline, nest, render, join_docs, empty
 )
-import Data.List (map, append)
+import Data.List (map, append, zip_with)
 import Data.String (str_join)
 
 let page = 100
@@ -89,9 +89,16 @@ fn inst(i : Inst) : String =
     Load(d, base, offset) => assign(d, "load {address(base, offset)}")
     Store(a, base, offset) => "store {value(a)}, {address(base, offset)}"
     Guard(name, a) => "guard void @{name}({value(a)})"
-    Call(d, name, xs, result) =>
-      let call =
-        "call {kind(result)} @{name}({str_join(", ", map(argument, xs))})"
+    Call(d, callee, xs, result) =>
+      let name = callee_name(callee)
+      let prefix =
+        match callee of
+          KnownClosure(_, n) => "non-escaping[{n}] "
+          AllocateClosure(body) => "closure @{body} "
+          TakeStorage => "recycle "
+          ReuseStorage => "reuse "
+          _ => ""
+      let call = "{prefix}call {kind(result)} @{name}({str_join(", ", map(argument, xs))})"
       match d of
         Some(r) => assign(r, call)
         None => call
@@ -114,6 +121,7 @@ fn term(t : Term) : Doc =
           hardline(),
           text("]"),
         ])
+    Recur(xs) => text("recur({str_join(", ", map(value, xs))})")
     TailCall(mode, name, xs) =>
       text("{tail(mode)} call word @{name}({str_join(", ", map(value, xs))})")
     Unreachable => text("unreachable")
@@ -127,11 +135,22 @@ fn block(b : Block) : Doc =
   let body = append(map(\(i) -> text(inst(i)), b.body), [term(b.term)])
   cat(text("{b.label}:"), nest(indent, cat(hardline(), lines(body))))
 
+fn parameter(r : Int, mode : Passing) =
+  match mode of
+    Loan => "borrow %{r}"
+    Transfer => value(Reg(r))
+
 -- | One function as a document.
 pub fn function_doc(f : Function) : Doc =
-  let params = str_join(", ", map(\(r) -> value(Reg(r)), f.params))
+  let params =
+    str_join(", ", zip_with(parameter, f.params, f.convention.passing))
+  let prefix =
+    if f.convention.suspension == NoSuspend then
+      "nosuspend "
+    else
+      ""
   concat_docs([
-      text("define word @{f.name}({params}) \{"),
+      text("define {prefix}word @{f.name}({params}) \{"),
       hardline(),
       lines(map(block, f.blocks)),
       hardline(),

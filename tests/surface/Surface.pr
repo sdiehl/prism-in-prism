@@ -9,10 +9,14 @@ import Filesystem (
 import Path (Path, path, path_str, join, relative)
 import Proc (Proc, Command, Outcome, Clean, SetVar, Exited, command, text)
 import Test.Observation (observe)
-import Test.Leak (Balance, Leaked, Unreported, audited, balance)
+import Test.Leak (
+  Balance, Leaked, Unreported, audited, balance, observe_balance
+)
 import Test.Snapshot (Mode, Verify, Accept, snapshot, holds, report)
 import Data.List (map, append, filter)
 import Data.String (str_join, ends_with, split)
+
+let usage_error = 2
 
 let deadline_ms : Int = 120000
 
@@ -44,7 +48,8 @@ type Tools = Tools {
   image: String,
   reference: String,
   mode: Mode,
-  search: String
+  search: String,
+  compiler: String
 }
 
 let escape : Int = 27
@@ -119,6 +124,7 @@ fn within(
             SetVar("HOME", home),
             SetVar("TMPDIR", home),
             SetVar("PATH", tools.search),
+            SetVar("PRISM_CC", tools.compiler),
             SetVar("LC_ALL", "C"),
             SetVar("NO_COLOR", "1"),
           ],
@@ -146,10 +152,10 @@ fn installed(
   tools : Tools,
   work : Path,
   name : String,
-  tool : String,
-  arguments : List(String),
-  hidden : List(String)
+  target : (String, List(String)),
+  arguments : List(String)
 ) : Bool ! {Fs, Proc, IO} =
+  let (tool, hidden) = target
   let program = "{tools.image}/bin/{tool}"
   let cmd = within(tools, work, program, append(hidden, arguments), [
       SetVar("PRISM_HOME", tools.image),
@@ -158,6 +164,9 @@ fn installed(
   let b = balance(o)
   let leaked =
     match (o.status, b) of
+      (Exited(0), Unreported) =>
+        eprintln("{name}: missing leak count")
+        true
       (Exited(0), Leaked(n)) =>
         eprintln("{name}: {show(n)} cells leaked by a successful run")
         true
@@ -175,7 +184,7 @@ fn compared(
   match cases of
     [] => true
     (name, arguments) :: rest =>
-      let ours = installed(tools, work, name, "compiler", arguments, [])
+      let ours = installed(tools, work, name, ("compiler", []), arguments)
       let o = observe(
           within(tools, work, tools.reference, arguments, []),
           deadline_ms,
@@ -197,6 +206,38 @@ fn seeded(
         Err(e) => Err(e)
         Ok(_) => seeded(work, rest)
 
+-- Audit the built program separately so a clean compiler cannot hide a leak.
+fn execution(
+  tools : Tools,
+  work : Path,
+  flags : List(String)
+) : Bool ! {Proc, IO} =
+  let binary =
+    if flags == [] then
+      "fast"
+    else
+      "general"
+  let executable = path_str(join(work, relative([binary])))
+  let arguments =
+    append(["build", "Good.pr", "--backend-opt", "0", "-o", executable], flags)
+  let driver = within(tools, work, "{tools.image}/bin/prism", arguments, [])
+  let (build, allocated) = observe_balance(driver, deadline_ms, kept_bytes)
+  match (build.status, verdict_of(allocated)) of
+    (Exited(0), tag) if tag == "clean" =>
+      let cmd = within(tools, work, executable, [], [])
+      let (ran, released) = observe_balance(cmd, deadline_ms, kept_bytes)
+      match (ran.status, verdict_of(released), text(ran.out)) of
+        (Exited(0), run_tag, Some(out)) if run_tag == "clean" && out == "hi\n" =>
+          true
+        _ =>
+          eprintln(
+              "execution {show(flags)}: {record("program", [], ran, [verdict_of(released)])}",
+            )
+          false
+    _ =>
+      eprintln(record("build", arguments, build, [verdict_of(allocated)]))
+      false
+
 fn surface(tools : Tools, here : Path) : Bool ! {Fs, Proc, IO} =
   match fresh_dir(join(here, relative(["target"])), "surface") of
     Err(e) =>
@@ -209,14 +250,14 @@ fn surface(tools : Tools, here : Path) : Bool ! {Fs, Proc, IO} =
           Err(e) =>
             eprintln(explain(e))
             false
-      let worker = installed(tools, work, "frontend-check", "frontend", ["Good.pr"], [
-          "check",
-          "--lib",
-          "{tools.image}/lib",
+      let worker = installed(tools, work, "frontend-check", ("frontend", ["check", "--lib", "{tools.image}/lib"]), [
+          "Good.pr",
         ])
       let drivers = compared(tools, work, shared)
+      let fast = execution(tools, work, [])
+      let general = execution(tools, work, ["--general"])
       let _gone = remove_all(work)
-      ready && worker && drivers
+      ready && worker && drivers && fast && general
 
 fn concluded(held : Bool) =
   if held then
@@ -227,16 +268,18 @@ fn concluded(held : Bool) =
 fn started(image : String, reference : String, mode : Mode) =
   match path(getenv("PWD")) of
     Ok(here) =>
-      let tools = Tools {
-        image = image,
-        reference = reference,
-        mode = mode,
-        search = getenv("PATH")
-      }
+      let tools =
+        Tools {
+          image = image,
+          reference = reference,
+          mode = mode,
+          search = getenv("PATH"),
+          compiler = getenv("PRISM_CC")
+        }
       concluded(run_filesystem(\() -> surface(tools, here)))
     Err(_) =>
       eprintln("surface needs PWD")
-      exit(2)
+      exit(usage_error)
 
 fn main() =
   match args() of
@@ -245,4 +288,4 @@ fn main() =
       started(image, reference, Accept)
     _ =>
       eprintln("usage: surface IMAGE REFERENCE [accept]")
-      exit(2)
+      exit(usage_error)

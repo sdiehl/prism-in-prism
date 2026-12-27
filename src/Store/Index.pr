@@ -2,11 +2,12 @@
 -- Reverse edges are an index, not proof of a complete transitive closure.
 import Store.Object (Definition, valid_digest, decode_definition, scheme)
 import Data.Bytes (bytes_to_string, read_bytes)
-import Data.List (map, filter, foldl, is_nil)
+import Data.List (flatten, map, filter, foldl, is_nil)
 import Data.Foldable (all, elem)
 import Data.String (str_slice, split, starts_with, str_join)
 import Data.Map (
-  map_empty, map_insert, map_member, map_lookup, map_lookup_default
+  map_keys, map_values, map_empty, map_insert, map_member, map_lookup,
+  map_lookup_default
 )
 import Refusal (Refusal, reject, attempt, or_reject)
 import Json (JObj, JStr, JInt, JArr, JNull, encode)
@@ -38,7 +39,8 @@ pub type Entry = Entry {
   metadata: Option(String)
 }
 
-fn read_text(file : String) =
+-- | Read a bounded UTF-8 store file or refuse an incomplete generation.
+pub fn store_text(file : String) =
   if not(file_exists(file)) then
     reject("incomplete store: missing {file}")
   let Some(s) = bytes_to_string(read_bytes(file))
@@ -49,7 +51,7 @@ fn read_text(file : String) =
   s
 
 fn rows(root : String, kind : String) =
-  let content = read_text("{root}/index/{kind}")
+  let content = store_text("{root}/index/{kind}")
   match split(newline, content) of
     header :: rest if header == "prism-store-{kind}\tv1" =>
       map(\(s) -> split(tab, s), filter(\(s) -> s /= "", rest))
@@ -87,8 +89,39 @@ fn add_instance(m, fields) =
     [cls, ty, h] if valid_digest(h) => unique(m, (cls, ty), h)
     _ => reject("invalid canonical instance")
 
+fn present_rows(root, files : List(String), k) =
+  if elem("index/{k}", files) then
+    rows(root, k)
+  else
+    []
+
+-- | A cache may have no named definitions yet. Validate each present
+-- index with the same decoders used by semantic queries.
+pub fn retained(root, files : List(String)) =
+  attempt() fn
+    if store_text("{root}/VERSION") /= "{scheme}\nprism-store-v1\n" then
+      reject("unknown store version")
+    let edges = foldl(add_edge, map_empty, present_rows(root, files, "deps"))
+    flatten([
+        map_values(
+            foldl(add_name, map_empty, present_rows(root, files, "names")),
+          ),
+        map_keys(edges),
+        flatten(map_values(edges)),
+        map_values(
+            foldl(
+                add_instance,
+                map_empty,
+                present_rows(root, files, "canonical"),
+              ),
+          ),
+        map_values(
+            foldl(add_name, map_empty, present_rows(root, files, "refs")),
+          ),
+      ])
+
 fn load(root : String) =
-  if read_text("{root}/VERSION") /= "{scheme}\nprism-store-v1\n" then
+  if store_text("{root}/VERSION") /= "{scheme}\nprism-store-v1\n" then
     reject("unknown store version")
   let names = foldl(add_name, map_empty, rows(root, "names"))
   let reverse_edges = foldl(add_edge, map_empty, rows(root, "deps"))
@@ -108,11 +141,20 @@ fn shard(root : String, kind : String, h : String) =
   let suffix = str_slice(h, shard_width, byte_len(h))
   "{root}/{kind}/{prefix}/{suffix}"
 
+-- | Validate a package pin before using it as a store path.
+pub fn object_path(root, h) =
+  if not(valid_digest(h)) then
+    reject("invalid object digest")
+  shard(root, "objects", h)
+
+-- | Read a text object only after checking the address used for sharding.
+pub fn text_object(root, h) = store_text(object_path(root, h))
+
 fn metadata(path) =
   if not(file_exists(path)) then
     None
   else
-    let text = read_text(path)
+    let text = store_text(path)
     match split(newline, text) of
       h :: name :: ty :: doc :: _ if h == "prism-store-meta\tv1" && starts_with("name\t", name) && starts_with("type\t", ty) && starts_with("doc\t", doc) =>
         Some(text)

@@ -19,14 +19,14 @@ import Infer.Environment (
   Mutable, Global, EnvEntry, BValue, BCells, BGiven, BOperation, mono,
   lookup_scheme, instance_get, env_put, local_put, env_put_instance,
   env_put_operation, env_put_frame, visible_ctor, held_metas, Inputs,
-  InferScope, with_bindings, cell_ops, frame_args, frame_get, string_member,
-  int_member, Goal, index_ctors, family, scope_items, loop_break_op,
-  loop_continue_op, CtorInfo
+  InferScope, with_bindings, cell_ops, frame_args, string_member, int_member,
+  Goal, index_ctors, family, scope_items, scope_classes, class_items,
+  loop_break_op, loop_continue_op, CtorInfo
 )
 import Infer.Variance (stored_arguments)
 import Infer.Annotation (
   nominal_name, tyvars_of, annot_ty_of, row_names_of_params, param_rowvars,
-  rowvars_of, unique_strings, v_has_name, row_has_name, written_row_residuals
+  rowvars_of, unique_strings, written_row_residuals
 )
 import Infer.Eligibility (
   kind_of_expr, field_writes, variable_names, IndexCalls, index_list,
@@ -438,24 +438,6 @@ fn check_scoped(sp : Sp(Expr), tys, rows, scope) =
           fail_at("E1022", at, reason)
         _ => fail_at("E1998", sp.span, show(err))
     return _ => ()
-
-fn check_escape(
-  tys : List(Int),
-  rows : List(Int),
-  scope : Int
-) : Unit ! {Solve(Sol), TcFail} =
-  match (tys, rows) of
-    (x :: rest, _) =>
-      if v_has_name(zonk_v(VMeta(x)), scope) then
-        tc_fail(Mismatch("scoped variable", "escaping type"))
-      else
-        check_escape(rest, rows, scope)
-    ([], r :: rest) =>
-      if row_has_name(zonk_row(row_open([], TailMeta(r))), scope) then
-        tc_fail(Mismatch("scoped variable", "escaping effect"))
-      else
-        check_escape([], rest, scope)
-    ([], []) => ()
 
 fn open_poly(t : VTy) : VTy ! {Solve(Sol)} =
   match zonk_head(t) of
@@ -1156,7 +1138,138 @@ fn check_magnitude(text, ty : VTy, negative, span : Span) : Unit ! {TcFail} =
         None => fail_at("E1005", span, "invalid integer literal")
     _ => ()
 
--- lint: allow(L0102)
+fn infer_neg(
+  sp : Sp(Expr),
+  value : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  tell(Applied("Neg"))
+  let operand =
+    match value.node of
+      EInt(text, suffix) =>
+        let t = integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
+        check_magnitude(text, t, true, sp.span)
+        if scope.record_types then
+          tell(NodeType(value, t))
+        t
+      _ => zonk_v(synth_expr(value, ambient, scope))
+  match operand of
+    VInt | VFloat => operand
+    VCon(n, []) if n == "I64" => operand
+    VCon(n, []) if n == "U64" =>
+      fail_at("E1015", sp.span, "expected a signed operand, found {n}")
+    _ =>
+      tell(DefaultNeg(operand))
+      tell_use(
+          Use {
+            at = sp.span.lo,
+            name = "<neg>",
+            local = None,
+            goals = [Goal { cls = "Num", arg = operand }],
+            chosen = []
+          },
+        )
+      operand
+
+fn infer_let(
+  name : String,
+  pair : (Sp(Expr), Sp(Expr)),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (value, body) = pair
+  tell(Applied("Let"))
+  let (value_ty, owed) = bound_value(value, ambient, scope)
+  let fixed = append(fixed_types(value, value_ty, scope.env), owed)
+  let value_scheme = generalize_with(
+      value_ty,
+      \() -> owing(fixed, held_metas(ambient, scope.env)),
+    )
+  if scope.record_types then
+    tell(LetScheme(name, value_scheme))
+  in_context(
+      body,
+      expected,
+      ambient,
+      with_bindings(scope, local_put(name, value_scheme, scope.env)),
+    )
+
+fn infer_lambda(
+  params : List(Param),
+  body : Sp(Expr),
+  expected : Option(VTy),
+  scope : InferScope
+) : VTy ! {Infer} =
+  tell(Applied("Lam"))
+  let seeds =
+    row_names_of_params(unique_strings(concat_map(param_rowvars, params)))
+  let (param_tys, local) =
+    infer_annot_params(params, scope.env, scope.names, seeds)
+  match expected of
+    Some(VThunk(CFun(domains, CRet(ret, effects)))) =>
+      unify_arg_vectors(domains, param_tys)
+      check_expr(body, ret, effects, with_bindings(scope, local))
+      v_fun(domains, c_ret(ret, effects))
+    _ =>
+      let inner = row_open([], fresh_row_meta())
+      let result = synth_expr(body, inner, with_bindings(scope, local))
+      v_fun(param_tys, c_ret(result, inner))
+
+fn infer_call(
+  sp : Sp(Expr),
+  pair : (Sp(Expr), List(Sp(Expr))),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  let (callee, args) = pair
+  tell(Applied("Call"))
+  match directed_call(callee, args, scope.env) of
+    Some((op, info, rest)) =>
+      tell(Applied("Var"))
+      if callee.synth then
+        ()
+      else
+        tell_use(
+            Use {
+              at = callee.span.lo,
+              name = op,
+              local = None,
+              goals = [],
+              chosen = []
+            },
+          )
+      infer_directed(op, info, rest, ambient, scope)
+    None =>
+      let callee_ty = synth_expr(callee, ambient, scope)
+      if sp.synth then
+        ()
+      else
+        mobility_note(callee, callee_ty, args, scope.env)
+      apply_expr(callee_ty, (sp.span, args), expected, ambient, scope)
+
+fn infer_mask(
+  sp : Sp(Expr),
+  effect_name : String,
+  body : Sp(Expr),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  tell(Applied("Mask"))
+  let inner = row_open([], fresh_row_meta())
+  let result = synth_expr(body, inner, scope)
+  let body_row = zonk_row(inner)
+  let extra =
+    handle (mask_label(nominal_name(effect_name, scope.names), scope.env)) with
+      never tc_abort(_) =>
+        fail_at("E5007", sp.span, "unknown effect {effect_name}")
+      return value => value
+  row_absorb(ambient, row_open(Cons(extra, body_row.labels), body_row.tail))
+  result
+
 fn infer_node(
   sp : Sp(Expr),
   expected : Option(VTy),
@@ -1226,6 +1339,15 @@ fn infer_node(
           None =>
             tell(Applied("Var"))
             open_use(name, sp.span.lo, scope.env)
+    _ => infer_control(sp, expected, ambient, scope)
+
+fn infer_control(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
     EIndex(base, key) => infer_index(base, key, None, ambient, scope)
     EIndexSet(base, key, value) =>
       infer_index(base, key, Some(value), ambient, scope)
@@ -1258,35 +1380,7 @@ fn infer_node(
     EBin(op, left, right) =>
       tell(Applied("Bin"))
       infer_bin((op, sp.span), left, right, ambient, scope)
-    ENeg(value) =>
-      tell(Applied("Neg"))
-      let operand =
-        match value.node of
-          EInt(text, suffix) =>
-            let t =
-              integer_type(sp.span.lo, "<neg>", suffix, expected, scope.env)
-            check_magnitude(text, t, true, sp.span)
-            if scope.record_types then
-              tell(NodeType(value, t))
-            t
-          _ => zonk_v(synth_expr(value, ambient, scope))
-      match operand of
-        VInt | VFloat => operand
-        VCon(n, []) if n == "I64" => operand
-        VCon(n, []) if n == "U64" =>
-          fail_at("E1015", sp.span, "expected a signed operand, found {n}")
-        _ =>
-          tell(DefaultNeg(operand))
-          tell_use(
-              Use {
-                at = sp.span.lo,
-                name = "<neg>",
-                local = None,
-                goals = [Goal { cls = "Num", arg = operand }],
-                chosen = []
-              },
-            )
-          operand
+    ENeg(value) => infer_neg(sp, value, expected, ambient, scope)
     EIf(cond, yes, no) =>
       tell(Applied("If"))
       let ct = synth_expr(cond, ambient, scope)
@@ -1295,66 +1389,15 @@ fn infer_node(
       check_expr(no, yt, ambient, scope)
       yt
     ELet(name, value, body) =>
-      tell(Applied("Let"))
-      let (value_ty, owed) = bound_value(value, ambient, scope)
-      let fixed = append(fixed_types(value, value_ty, scope.env), owed)
-      let value_scheme = generalize_with(
-          value_ty,
-          \() -> owing(fixed, held_metas(ambient, scope.env)),
-        )
-      if scope.record_types then
-        tell(LetScheme(name, value_scheme))
-      in_context(
-          body,
-          expected,
-          ambient,
-          with_bindings(scope, local_put(name, value_scheme, scope.env)),
-        )
-    ELam(params, body) =>
-      tell(Applied("Lam"))
-      let seeds =
-        row_names_of_params(unique_strings(concat_map(param_rowvars, params)))
-      let (param_tys, local) =
-        infer_annot_params(params, scope.env, scope.names, seeds)
-      match expected of
-        Some(VThunk(CFun(domains, CRet(ret, effects)))) =>
-          unify_arg_vectors(domains, param_tys)
-          check_expr(body, ret, effects, with_bindings(scope, local))
-          v_fun(domains, c_ret(ret, effects))
-        _ =>
-          let inner = row_open([], fresh_row_meta())
-          let result = synth_expr(body, inner, with_bindings(scope, local))
-          v_fun(param_tys, c_ret(result, inner))
+      infer_let(name, (value, body), expected, ambient, scope)
+    ELam(params, body) => infer_lambda(params, body, expected, scope)
     ECall(Sp { node = EMarker(marker), .. }, args) =>
       if marker == "interp" then
         infer_interpolation(args, ambient, scope)
       else
         tc_fail(Mismatch("interpolation", marker))
     ECall(callee, args) =>
-      tell(Applied("Call"))
-      match directed_call(callee, args, scope.env) of
-        Some((op, info, rest)) =>
-          tell(Applied("Var"))
-          if callee.synth then
-            ()
-          else
-            tell_use(
-                Use {
-                  at = callee.span.lo,
-                  name = op,
-                  local = None,
-                  goals = [],
-                  chosen = []
-                },
-              )
-          infer_directed(op, info, rest, ambient, scope)
-        None =>
-          let callee_ty = synth_expr(callee, ambient, scope)
-          if sp.synth then
-            ()
-          else
-            mobility_note(callee, callee_ty, args, scope.env)
-          apply_expr(callee_ty, (sp.span, args), expected, ambient, scope)
+      infer_call(sp, (callee, args), expected, ambient, scope)
     EPipe(value, callee) =>
       in_context(
           Sp { node = ECall(callee, [value]), span = sp.span, synth = true },
@@ -1372,21 +1415,20 @@ fn infer_node(
       infer_arms(arms, scrutinee_ty, result, ambient, scope)
       result
     EMask(effect_name, body) =>
-      tell(Applied("Mask"))
-      let inner = row_open([], fresh_row_meta())
-      let result = synth_expr(body, inner, scope)
-      let body_row = zonk_row(inner)
-      let extra =
-        handle (mask_label(nominal_name(effect_name, scope.names), scope.env)) with
-          never tc_abort(_) =>
-            fail_at("E5007", sp.span, "unknown effect {effect_name}")
-          return value => value
-      row_absorb(ambient, row_open(Cons(extra, body_row.labels), body_row.tail))
-      result
+      infer_mask(sp, effect_name, body, ambient, scope)
     EHandle(body, arms, partial) =>
       infer_handle(body, arms, (partial, sp.span), ambient, scope)
     ENamedHandle(instance_name, body, arms) =>
-      infer_named_handle(instance_name, body, arms, ambient, scope)
+      infer_named_handle((instance_name, sp.span), body, arms, ambient, scope)
+    _ => infer_aggregate(sp, expected, ambient, scope)
+
+fn infer_aggregate(
+  sp : Sp(Expr),
+  expected : Option(VTy),
+  ambient : Solve.Row,
+  scope : InferScope
+) : VTy ! {Infer} =
+  match sp.node of
     EList(items) if vector_literal(expected) =>
       let Some(VCon(_, [item, dim])) = expected
       else
@@ -1490,7 +1532,7 @@ fn infer_directed(
   ambient : Solve.Row,
   scope : InferScope
 ) : VTy ! {Infer} =
-  match instance_op_get(op, info.ops) of
+  match assoc_get(info.ops, op) of
     None => tc_fail(Mismatch(want_t1_operation, op))
     Some(scheme) =>
       match (op_parts_with(op, scheme, [(info.source_effect, info.args)])) of
@@ -1531,18 +1573,6 @@ fn private_alias(op : String, info : InstanceInfo) : Evidence =
         owner = info.private_effect
       },
     )
-
-fn instance_op_get(
-  name : String,
-  ops : List((String, Scheme))
-) : Option(Scheme) @ bounded_stack =
-  match ops of
-    [] => None
-    (key, scheme) :: rest =>
-      if key == name then
-        Some(scheme)
-      else
-        instance_op_get(name, rest)
 
 fn unify_arg_vectors(
   wanted : List(VTy),
@@ -1652,7 +1682,9 @@ fn infer_bin(
           else
             "Num"
         let goal = Goal { cls = cls, arg = ty }
-        if is_nil(candidates(scope_items(scope.env), goal)) then
+        if (is_nil(
+              candidates(class_items(scope_classes(scope.env), goal.cls), goal),
+            )) then
           tc_fail(MissingOperator(at, range.hi, cls, show_vty(ty)))
       _ => ()
   check_expr(right, lt, ambient, scope)
@@ -1686,8 +1718,10 @@ fn infer_bin(
       VInt | VFloat => ()
       -- An operand no use has fixed yet is defaulted once the whole
       -- declaration is checked, so a later use can still choose its lane.
-      VMeta(_) => tell(DefaultInt(arg))
       _ =>
+        match arg of
+          VMeta(_) => tell(DefaultInt(arg))
+          _ => ()
         if (equality && (arg == VString || arg == VBool)
             || arg == long_vty
             || arg == word_vty) then
@@ -1852,7 +1886,7 @@ fn open_input_tail(
         ()
       else
         let labels = map(
-            \(n) -> Label { name = n, args = match frame_get(n, frame) of { None => [], Some(args) => args } },
+            \(n) -> Label { name = n, args = match assoc_get(frame, n) of { None => [], Some(args) => args } },
             missing,
           )
         unify_row(row_open([], row.tail), row_open(labels, fresh_row_meta()))
@@ -1917,6 +1951,11 @@ fn check_operation(op : EffOp, params, arms : List(HandlerArm), site) =
       fail_at("E6028", body.span, "unexpected resumption for {op.name}")
     _ => ()
 
+fn validate_clauses(arms, site, scope : InferScope) : Unit ! {TcFail} =
+  unique_clauses(arms, [], false)
+  left_once(arms)
+  check_operations(scope_items(scope.env), handler_ops(arms), arms, site)
+
 fn infer_handle(
   body : Sp(Expr),
   arms : List(HandlerArm),
@@ -1925,9 +1964,7 @@ fn infer_handle(
   scope : InferScope
 ) : VTy ! {Infer} =
   let (partial, _) = site
-  unique_clauses(arms, [], false)
-  left_once(arms)
-  check_operations(scope_items(scope.env), handler_ops(arms), arms, site)
+  validate_clauses(arms, site, scope)
   let frame = handler_frame(arms, scope.env)
   infer_install(arms, frame, ambient, scope)
   let inner = row_open(ambient.labels, fresh_row_meta())
@@ -1982,12 +2019,14 @@ fn infer_handle(
 -- checker: directed calls accumulate in an inner row under one private label,
 -- then only that label is discharged. Source-effect calls remain residual.
 fn infer_named_handle(
-  instance_name : String,
+  site : (String, Span),
   body : Sp(Expr),
   arms : List(HandlerArm),
   ambient : Solve.Row,
   scope : InferScope
 ) : VTy ! {Infer} =
+  let (instance_name, span) = site
+  validate_clauses(arms, (false, span), scope)
   let info = named_instance_info(arms, scope.env)
   let frame = [(info.source_effect, info.args)]
   infer_install(arms, frame, ambient, scope)

@@ -3,10 +3,11 @@ import Lower.Verify (contents)
 import Lower.Drive (instruction_word, frame_word)
 import Lower.Terms (
   target, WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong,
-  WUnsigned, WTuple, WConstructor, WLambda, IgnoreWord, BindWord, SplitWords,
-  MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide,
-  BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp,
-  MakeCell, ReadCell, WriteCell, FailWith, Definition, ModuleBody
+  WUnsigned, WTuple, WConstructor, WMobile, WLambda, IgnoreWord, BindWord,
+  SplitWords, MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord,
+  ApplyTerm, Decide, BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp,
+  PortOp, RuntimeOp, MakeCell, ReadCell, WriteCell, FailWith, Definition,
+  ModuleBody
 )
 import Lower.Fields (
   slot, node, term, ref, number, ret, tuple, call, cond, binary, select
@@ -63,6 +64,11 @@ fn operand(w : WordValue) : Json =
         None => product
         Some((owner, lo, hi)) =>
           term("Located", [JStr(owner), JInt(lo), JInt(hi), product])
+    WMobile(kinds, body) =>
+      term("Mobile", [
+          JObj(map(\(p) -> (fst(p), JStr(snd(p))), kinds)),
+          action(body),
+        ])
     WLambda(params, body) =>
       node("Thunk", term("Lam", [JArr(map(JStr, params)), action(body)]))
 

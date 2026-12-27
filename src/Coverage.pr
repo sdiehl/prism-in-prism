@@ -4,7 +4,7 @@ import Reports (Problem)
 import Data.List (..)
 import Data.Foldable (length)
 import Data.Map (map_from_list, map_insert, map_lookup, map_to_list)
-import Policy (Level)
+import Policy (Level, Route)
 import Syntax.Ast (..)
 
 -- | Whether a body checked, failed or used unsupported syntax.
@@ -29,15 +29,18 @@ pub type ReportMode
   | ShowSchemes
   | EmitCore
   | Identify(String)
+  | SemanticIndex(Bool)
   | SemanticBundle(List((String, String)), List(String))
   | TraceEffect(String, String)
   | EmitTrace
   | EmitOptimized
   | EmitSelected(Level)
-  | AllocationSites(Level, Bool)
-  | EmitNative(Level, Bool, Bool)
-  | EmitMachine(Level, Bool, Bool)
+  | AllocationSites(Level, Route)
+  | EmitNative(Level, Route, Bool)
+  | EmitMachine(Level, Route, Bool)
   | CoreCoverage
+  | ObserveEntry
+  | ConfigProfile(String, String, Int, String, List((String, String)))
   | EmitConfig
   deriving (Eq)
 

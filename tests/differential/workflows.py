@@ -1,6 +1,6 @@
 """Compare everyday CLI workflows in independent disposable projects.
 
-Run with REFERENCE INSTALLED RECEIPT. Use --require COMMAND to gate a port.
+Run with REFERENCE INSTALLED RECEIPT. Use --gate for behavior, --require for exact parity.
 cli_pages.py separately checks the complete public explanation catalog.
 """
 import argparse
@@ -158,6 +158,7 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("installed", type=Path)
     parser.add_argument("receipt", type=Path)
+    parser.add_argument("--gate", action="store_true", help="require every workflow contract")
     parser.add_argument("--require", action="append", choices=COMMANDS, default=[])
     args = parser.parse_args()
     ref, app = (p.resolve(strict=True) for p in (args.reference, args.installed))
@@ -172,13 +173,14 @@ def main():
         left = execute(ref, case, ref)
         if not valid(case, left):
             raise ValueError((case.argv, left))
-        row = dict(argv=case.argv, reference=left)
+        row = dict(argv=case.argv, reference=left, passed=False)
         if key not in present:
             row["verdict"] = "missing"
         else:
             try:
                 right = execute(app, case, ref)
                 row["installed"] = right
+                row["passed"] = valid(case, right)
                 diff = [k for k in ("status", "stdout", "stderr", "changes") if left[k] != right[k]]
                 row.update(differences=diff, verdict="different" if diff else "matched")
             except (subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
@@ -187,9 +189,13 @@ def main():
         rows.setdefault(key, []).append(row["verdict"])
     summary = {k: ("missing" if k not in present else "matched" if set(v) == {"matched"}
                    else "partial") for k, v in rows.items()}
-    receipt = dict(reference=identity(ref), installed=identity(app), cases=cases, summary=summary)
+    failures = [name for name, row in cases.items() if not row["passed"]]
+    receipt = dict(failures=failures, reference=identity(ref), installed=identity(app), cases=cases, summary=summary)
     args.receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(summary)
+    print(f"{len(cases)-len(failures)}/{len(cases)} workflows passed", failures)
+    if args.gate and failures:
+        raise SystemExit(1)
     if any(summary[k] != "matched" for k in args.require):
         raise SystemExit(1)
 

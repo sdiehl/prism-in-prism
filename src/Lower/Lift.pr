@@ -3,14 +3,15 @@ import Lower.Verify (Checked, contents)
 import Lower.Drive (instruction_word, frame_word)
 import Lower.Terms (
   WordValue, WStack, Issue, WUnit, WLocal, WInt, WBool, WText, WLong, WUnsigned,
-  WTuple, WConstructor, WLambda, IgnoreWord, BindWord, SplitWords, MatchWords,
-  Term, Give, SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide, BranchOn,
-  Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp, MakeCell,
-  ReadCell, WriteCell, FailWith, Definition, ModuleBody
+  WTuple, WConstructor, WMobile, WLambda, IgnoreWord, BindWord, SplitWords,
+  MatchWords, Term, Give, SequenceTerm, NamedCall, ForceWord, ApplyTerm, Decide,
+  BranchOn, Arithmetic, NegInt, NegLong, NegReal, MathOp, PortOp, RuntimeOp,
+  MakeCell, ReadCell, WriteCell, FailWith, Definition, ModuleBody
 )
 import Lowered (..)
 import Lowered.Collect (
-  Collect, lift_body, literal, application, collect_program
+  Collect, lift_body, lift_mobile, literal, application, runtime_call,
+  collect_program
 )
 import Refusal (Refusal, reject)
 import Data.Foldable (length)
@@ -55,6 +56,7 @@ fn word(
           if tag /= tag_of(cs, name, length(xs)) then
             reject("tag of {name}")
           Product(tag, origin, operands(cs, xs))
+    WMobile(kinds, body) => lift_mobile(kinds, action(cs, body))
     WLambda(params, body) => lift_body(params, action(cs, body))
 
 fn operands(cs, xs) = map(\(x) -> word(cs, x), xs)
@@ -84,7 +86,7 @@ fn action(
     NegReal(x) => Primitive("NegFloat", [word(cs, x)])
     MathOp(op, x) => Primitive(op, [word(cs, x)])
     PortOp(op, xs) => Primitive(op, operands(cs, xs))
-    RuntimeOp(op, xs) => BuiltinCall(op, operands(cs, xs))
+    RuntimeOp(op, xs) => runtime_call(op, operands(cs, xs))
     MakeCell(x) => Primitive("RefNew", [word(cs, x)])
     ReadCell(x) => Primitive("RefGet", [word(cs, x)])
     WriteCell(a, b) => Primitive("RefSet", [word(cs, a), word(cs, b)])

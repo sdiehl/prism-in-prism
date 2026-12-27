@@ -838,3 +838,133 @@ fn prefix_instantiates() : VTy ! {Solve(Sol), TcFail} =
 
 test fn recursive_absorption_solves_prefix_arguments() =
   expect_equal(Ok(VInt), run_tc(\() -> prefix_instantiates()))
+
+fn dependent_tail() : Unit ! {Solve(Sol), TcFail} =
+  let t = fresh_row_meta()
+  let lhs = Label { name = "F", args = [VRow(row_open([], t))] }
+  let rhs = Label { name = "F", args = [VRow(row_closed([]))] }
+  unify_row(row_open([lhs], t), row_closed([
+      rhs,
+      Label { name = "IO", args = [] },
+    ]))
+
+test fn a_label_argument_can_close_the_shared_tail() =
+  expect_equal(false, held(run_tc(dependent_tail)))
+
+fn quantified_pair() : (Binder(TyVarSpace), Binder(TyVarSpace)) ! {Fresh} =
+  (mint_ty(), mint_ty())
+
+fn compare_quantified(escape : Bool) : Unit ! {Solve(Sol), TcFail} =
+  let (a, b) = run_fresh(quantified_pair)
+  let m = fresh_ty_meta()
+  let t =
+    if escape then
+      VVar(bound_name(b))
+    else
+      VInt
+  unify_v(VForall(a, VTuple([VVar(bound_name(a)), m])), VForall(b, VTuple([
+      VVar(bound_name(b)),
+      t,
+    ])))
+
+test fn quantified_solutions_stay_in_scope() =
+  expect_equal(false, held(run_tc(\() -> compare_quantified(true))))
+  expect_equal(true, held(run_tc(\() -> compare_quantified(false))))
+
+fn recursive_extra() : List(Label) ! {Solve(Sol), TcFail} =
+  let r = fresh_row_meta()
+  row_absorb(row_open([label0("A")], r), row_open([label0("B")], r))
+  zonk_row(row_open([], r)).labels
+
+test fn recursive_absorption_retains_new_labels() =
+  expect_equal(Ok([label0("B")]), run_tc(recursive_extra))
+
+fn quantified_rows() : (Binder(RowVarSpace), Binder(RowVarSpace)) ! {Fresh} =
+  (fresh_binder("r"), fresh_binder("s"))
+
+fn escaping_row() : Unit ! {Solve(Sol), TcFail} =
+  let (a, b) = run_fresh(quantified_rows)
+  let r = fresh_row_meta()
+  unify_v(
+      VRowForall(a, VRow(row_open([], r))),
+      VRowForall(b, VRow(row_open([], TailVar(bound_name(b))))),
+    )
+
+test fn quantified_rows_stay_in_scope() =
+  expect_equal(false, held(run_tc(escaping_row)))
+
+fn extended_ambient() : Row ! {Solve(Sol), TcFail} =
+  let base = row_open([], fresh_row_meta())
+  let r = fresh_row_meta()
+  unify_row(base, row_open([label0("A")], r))
+  row_absorb(base, row_open([label0("B")], r))
+  row_normalize(zonk_row(base))
+
+test fn absorption_finds_shared_residuals_after_zonking() =
+  let Ok(r) = run_tc(extended_ambient) else fail()
+  expect_equal([label0("A"), label0("B")], r.labels)
+
+-- Generate the same unknown in a value and a label argument. A successful
+-- solve must make the original terms equal, including their shared tail.
+fn agree_after_solve(
+  a : VTy,
+  b : VTy,
+  ls : List(Label)
+) : Bool ! {Solve(Sol), TcFail} =
+  let x = fresh_ty_meta()
+  let tail = fresh_row_meta()
+  let left =
+    VTuple([x, VRow(row_open([Label { name = "Witness", args = [x] }], tail))])
+  let right = VTuple([
+      a,
+      VRow(
+          row_open(
+              Cons(Label { name = "Witness", args = [b] }, ls),
+              TailClosed,
+            ),
+        ),
+    ])
+  unify_v(left, right)
+  let VTuple([l, VRow(r)]) = zonk_v(left) else false
+  let VTuple([k, VRow(s)]) = zonk_v(right) else false
+  l == k && row_normalize(r) == row_normalize(s)
+
+fn prop_solutions(input : (VTy, VTy, List(Label))) =
+  let (a, b, ls) = input
+  let positive = run_tc(\() -> agree_after_solve(a, a, ls))
+  let arbitrary = run_tc(\() -> agree_after_solve(a, b, ls))
+  positive == Ok(true) && arbitrary /= Ok(false)
+
+test fn successful_unification_equalizes_both_operands() =
+  match (quickcheck(
+        gen_triple(gen_vty(), gen_vty(), gen_labels_nested()),
+        prop_solutions,
+      )) of
+    Passed(_) => ()
+    Failed(_, _, _, _) => fail()
+
+fn wrap_type(depth : Int, t : VTy) : VTy =
+  if depth == 0 then
+    t
+  else
+    wrap_type(depth - 1, VCon("Box", [VTuple([t, VInt])]))
+
+fn generated_binder(depth : Int, escapes : Bool) : Bool ! {Solve(Sol), TcFail} =
+  let (a, b) = run_fresh(quantified_pair)
+  let outer = fresh_ty_meta()
+  let rhs =
+    if escapes then
+      VVar(bound_name(b))
+    else
+      VBool
+  unify_v(VForall(a, outer), VForall(b, wrap_type(depth, rhs)))
+  zonk_v(outer) == wrap_type(depth, VBool)
+
+fn prop_scope(depth : Int) =
+  run_tc(\() -> generated_binder(depth, false)) == Ok(true)
+    && not(held(run_tc(\() -> generated_binder(depth, true))))
+
+test fn generated_solutions_never_export_local_binders() =
+  match (quickcheck(gen_one_of(0, [1, 2, 3, 4, 5, 6, 7, 8]), prop_scope)) of
+    Passed(_) => ()
+    Failed(_, _, _, _) => fail()

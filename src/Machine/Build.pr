@@ -49,7 +49,12 @@ pub fn function(
       live := true
       k(())
     return _ =>
-      Function { name = name, params = range(0, arity), blocks = reverse(done) }
+      Function {
+        name = name,
+        convention = ordinary(arity),
+        params = range(0, arity),
+        blocks = reverse(done)
+      }
 
 -- | The register holding parameter `i`.
 pub fn param(i : Int) : Value = Reg(i)
@@ -84,7 +89,7 @@ pub fn store(a : Value, base : Value, offset : Int) : Unit ! {Code} =
 
 -- | Call a function. A void call yields a zero word.
 pub fn call(
-  name : String,
+  name : Callee,
   xs : List((Class, Value)),
   result : Class
 ) : Value ! {Code} =

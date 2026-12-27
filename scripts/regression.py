@@ -65,13 +65,17 @@ def main():
 
     if mode == "replay":
         return trial(mode, CORPUS)
-    if mode in ("sweep", "routes"):
-        cases = executable_corpus() if mode == "routes" else list(execution_cases())
+    if mode in ("sweep", "routes", "effects"):
+        cases = list(execution_cases()) if mode == "sweep" else executable_corpus()
         if mode == "sweep" and not any(p.parent.name == "tier_cross" for p in cases):
             sys.exit("Missing execution fixtures")
         with ThreadPoolExecutor(3) as pool:
-            relation = "routes" if mode == "routes" else "run"
-            results = list(pool.map(lambda p: trial(relation, p, "0"), cases))
+            relation = "run" if mode == "sweep" else mode
+            options = args if mode == "routes" else ["0"]
+            results = list(pool.map(lambda p: trial(relation, p, *options), cases))
+        if 1 in results:
+            # A reduced source can end without a newline.
+            print(file=sys.stderr)
         for p, code in zip(cases, results):
             if code:
                 print("disagreement" if code == 1 else "blocked", p, file=sys.stderr)

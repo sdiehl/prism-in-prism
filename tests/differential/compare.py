@@ -55,6 +55,8 @@ def compare_primitives(path):
     # used in signatures. The checker installs fail as an effect operation.
     expected = Counter(["value\t__display\tforall a. (a) -> String",
                         "name\tArray", "name\tArena.Cell"])
+    # Native terminal editing is provided by the successor runtime.
+    expected["value\tprim_terminal_read\t(String, String) -> Result(String, Int) ! {IO}"] += 1
     for item in builtins:
         name = item["name"]
         if name == "fail":

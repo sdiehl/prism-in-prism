@@ -1,17 +1,23 @@
 -- | Reify checked Core into the post-effect input of the ownership pass.
 import Core (..)
-import Lower.Analysis (Analysis, analyze_with, unknown, needs_cleanup)
+import Lower.Analysis (
+  Analysis, analyze_with, unknown, needs_cleanup, deepen, deepened, recursive
+)
+import Policy (Route, Stepwise, Bounded)
+import Lower.Mobility (Mobility, analyze_mobility, slots)
+import Data.Set (set_member)
 import Lower.Verify (verify, Checked)
 import Lower.Reduce (reduce)
 import Lower.Cleanup (Cleanup, analyze_cleanup, needs_guard)
 import Lower.Resume (strict, invokes, usage, strategy, DirectResume)
 import Lower.Terms (
-  WordValue, WText, WLong, WUnsigned, WConstructor, IgnoreWord, BindWord,
-  SplitWords, MatchWords, Term, ApplyTerm, NegInt, NegLong, NegReal, MathOp,
-  PortOp, RuntimeOp, FailWith, Definition, ModuleBody, ref, number, flag, unit,
-  ret, tuple, bound, invoke, closure, call, cond, binary, select, alternative,
-  entry, target
+  WordValue, WText, WLong, WUnsigned, WLambda, WMobile, WConstructor,
+  IgnoreWord, BindWord, SplitWords, MatchWords, Term, Give, ApplyTerm, NegInt,
+  NegLong, NegReal, MathOp, PortOp, RuntimeOp, FailWith, Definition, ModuleBody,
+  ref, number, flag, unit, ret, tuple, bound, invoke, closure, call, cond,
+  binary, select, alternative, entry, target
 )
+import Lower.Twin (deep_name, far_name)
 import Lower.Convention (
   ResultForm, WordResult, StepResult, Named, Indirect, TailOf, Scheduled,
   ProgramEntry, result_form, adapt
@@ -19,7 +25,7 @@ import Lower.Convention (
 import Lower.Drive (done, chain, layouts)
 import Lower.Steps (
   perform, ensure, helpers, install, forward, matching, caught, accept,
-  resume_now, queue_layout
+  resume_now, queue_layout, finish
 )
 import Refusal (Refusal, reject)
 import Data.Name (Name, bound_name, name_id)
@@ -35,6 +41,9 @@ type Context = Context {
   guards: Cleanup,
   optimized: Bool,
   ids: Map(String, Int),
+  mobility: Mobility,
+  owner: String,
+  kinds: List((String, String)),
   cells: List(String)
 }
 
@@ -84,9 +93,11 @@ fn atom(ctx : Context, v : Value) : WordValue ! {Refusal} =
     Packed(vr, _, vs) =>
       WConstructor(symbol(vr), vr.tag, atoms(ctx, vs), vr.origin)
     Thunk(c) =>
+      -- A saved body starts from the driver, so it has the stack to itself.
+      let near = { ctx | facts = deepen(ctx.facts, []) }
       match c.node of
-        Lam(_, params, body) => closure(map(binder, params), lower(ctx, body))
-        _ => closure([], lower(ctx, c))
+        Lam(_, params, body) => closure(map(binder, params), lower(near, body))
+        _ => closure([], lower(near, c))
 
 fn atoms(ctx : Context, vs : List(Value)) = map(\(v) -> atom(ctx, v), vs)
 
@@ -104,7 +115,13 @@ fn sequence(
   form : ResultForm
 ) : Term ! {Refusal} =
   if form == WordResult || strict(ctx.facts, a.node) then
-    bound(emit_body(ctx, a, WordResult), binder(x), body)
+    let rhs = emit_body(ctx, a, WordResult)
+    let marked =
+      match rhs of
+        Give(WLambda([], work)) if set_member((ctx.owner, binder(x)), ctx.mobility.targets) =>
+          ret(WMobile(ctx.kinds, work))
+        _ => rhs
+    bound(marked, binder(x), body)
   else
     -- chain already schedules the action on the driver. A second transfer
     -- around a single call would allocate a thunk just to invoke a thunk.
@@ -155,6 +172,18 @@ fn masked(ctx : Context, names : List(String)) : Term ! {Refusal} =
 
 fn io(name, vs) = PortOp(name, vs)
 
+-- A landed callback has the ordinary indirect calling convention. Drive
+-- its command to completion on a fresh stack, even when this handler was
+-- compiled as a direct function. Only delivery status crosses the boundary.
+fn land_local(values) =
+  let work = invoke(ref("$work"), [])
+  let delivered =
+    bound(finish(work), "$ignored", ret(WConstructor("Ok", 0, [unit], None)))
+  bound(RuntimeOp("MobileDecode", values), "$landing", select(ref("$landing"), [
+      alternative(MatchWords("Ok", [Some("$work")]), delivered),
+      alternative(IgnoreWord, ret(ref("$landing"))),
+    ]))
+
 -- A primitive can perform IO or fail, yet cannot suspend on a user
 -- operation. Keep its strict bind without allocating a resumption.
 fn immediate(ctx : Context, c : Comp) : Term ! {Refusal} =
@@ -180,6 +209,10 @@ fn immediate(ctx : Context, c : Comp) : Term ! {Refusal} =
       match (op.convention, args) of
         (Unary, [x]) => MathOp(op.name, x)
         (Port, _) => io(op.name, args)
+        _ if op.name == "KontEncode" =>
+          RuntimeOp("MobileSeal", WText(ctx.mobility.bundle) :: args)
+        _ if op.name == "KontResume" =>
+          land_local(WText(ctx.mobility.bundle) :: args)
         _ => RuntimeOp(op.name, args)
     _ => reject("expected an immediate computation")
 
@@ -222,7 +255,8 @@ fn emit_body(ctx : Context, c : Comp, form : ResultForm) : Term ! {Refusal} =
         Some(_) if not(ctx.cleanup) =>
           reject("missing finalizer in cleanup analysis")
         Some(fin) => frame(ctx, ensure(handled, closure([], lower(ctx, fin))))
-    Mask(names, body) =>
+    Mask(ops, body) =>
+      let names = map(\(op : Operation) -> op.name, ops)
       frame(
           ctx,
           install(lower(ctx, body), done(ref("value")), masked(ctx, names)),
@@ -236,7 +270,12 @@ fn emit_body(ctx : Context, c : Comp, form : ResultForm) : Term ! {Refusal} =
     _ => bound(immediate(ctx, c), "result", done(ref("result")))
 
 fn named_call(ctx : Context, name, vs, dest) =
-  adapt(ctx.facts, Named(name), dest, call(target(name), atoms(ctx, vs)))
+  let callee =
+    if deepened(ctx.facts, name) then
+      deep_name(target(name))
+    else
+      target(name)
+  adapt(ctx.facts, Named(name), dest, call(callee, atoms(ctx, vs)))
 
 fn application(ctx : Context, g : Comp, vs, dest) =
   match (ctx.known, vs) of
@@ -246,17 +285,28 @@ fn application(ctx : Context, g : Comp, vs, dest) =
       adapt(ctx.facts, Indirect, dest, invocation)
 
 fn definition(ctx : Context, f : CoreFn) : Definition ! {Refusal} =
+  let inner = { ctx | owner = f.name, kinds = slots(ctx.mobility, f) }
   entry(
       target(f.name),
       map(binder, f.params),
-      emit_body(ctx, f.body, result_form(ctx.facts, Named(f.name))),
+      emit_body(inner, f.body, result_form(ctx.facts, Named(f.name))),
     )
+
+-- The stepped twin keeps its recursion on the driver. The word entry beside
+-- it runs one driver to completion.
+fn twins(ctx : Context, f : CoreFn) : List(Definition) ! {Refusal} =
+  let inner = { ctx | owner = f.name, kinds = slots(ctx.mobility, f) }
+  let name = target(f.name)
+  let params = map(binder, f.params)
+  let deep = entry(deep_name(name), params, lower(inner, f.body))
+  let run = finish(call(deep_name(name), map(ref, params)))
+  [deep, entry(far_name(name), params, run)]
 
 fn layout(v : Variant) = (symbol(v), v.tag, length(v.fields))
 
 -- | The runtime ABI is supplied separately by the toolchain.
 pub fn lower_module(
-  optimized : Bool,
+  route : Route,
   cells : List(String),
   ops : List(Operation),
   data : List(DataDef),
@@ -264,6 +314,7 @@ pub fn lower_module(
 ) : (Checked, Analysis) ! {Refusal} =
   let (program, stepped) = selected
   let fs = map(fst, verified_entries(program))
+  let optimized = route /= Stepwise
   let facts =
     if optimized then
       analyze_with(fs, stepped)
@@ -280,14 +331,29 @@ pub fn lower_module(
       cleanup = cleanup,
       guards = analyze_cleanup(fs, optimized, cleanup),
       ids = map_from_list(index_ops(ops, 0)),
+      mobility = analyze_mobility(fs, data, ops, program, optimized),
+      owner = "",
+      kinds = [],
       cells = cells
     }
   let start = entry("main", [], named_call(ctx, "main", [], ProgramEntry))
-  let bodies =
-    append(start :: helpers(cleanup), map(\(f) -> definition(ctx, f), fs))
+  let deep =
+    if route == Bounded then
+      recursive(facts, fs)
+    else
+      []
+  let below = { ctx | facts = deepen(facts, deep) }
+  let paired = filter(\(f) -> deepened(below.facts, f.name), fs)
+  let near = map(\(f) -> definition(ctx, f), fs)
+  let bodies = append(
+      start :: helpers(cleanup),
+      append(near, concat_map(\(f) -> twins(below, f), paired)),
+    )
   let cs = concat_map(\(d) -> map(layout, d.variants), data)
   let module_body = ModuleBody(queue_layout :: append(layouts(), cs), bodies)
   let words =
     filter(\(f) -> result_form(facts, Named(f.name)) == WordResult, fs)
-  let checked = verify(module_body, map(\(f) -> target(f.name), words))
+  let far = map(\(name) -> far_name(target(name)), deep)
+  let direct_names = append(map(\(f) -> target(f.name), words), far)
+  let checked = verify(module_body, direct_names)
   (checked, facts)

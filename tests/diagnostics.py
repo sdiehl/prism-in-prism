@@ -35,8 +35,8 @@ def exercise(image, work):
         "secondary": {"file": "./Leaf.pr", "line": 1, "column": 5, "start": 4, "end": 25},
     }, mismatch
     terminal = run("check")
-    assert terminal.returncode == 1 and "at Main.pr:2:19" in terminal.stderr
-    assert "defined at ./Leaf.pr:1:5" in terminal.stderr
+    assert terminal.returncode == 1 and "--> Main.pr:2:19" in terminal.stderr
+    assert "--> ./Leaf.pr:1:5" in terminal.stderr
     main.write_text("import Leaf (get_value)\nfn main() = get_value() + 1\n")
     overloaded = failure("check")
     assert overloaded["code"] == "E3012" and overloaded["secondary"] == mismatch["secondary"]

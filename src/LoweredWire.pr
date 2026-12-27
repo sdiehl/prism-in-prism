@@ -1,7 +1,8 @@
 -- | Read trusted, versioned captures from the reference compiler.
 import Lowered (..)
 import Lowered.Collect (
-  Collect, lift_body, literal, application, collect_program
+  Collect, lift_body, lift_mobile, literal, application, runtime_call,
+  collect_program
 )
 import Refusal (Refusal, reject, attempt)
 import Json (
@@ -100,6 +101,8 @@ fn atom(cs, j : Json) : Atom ! {Collect, Refusal} =
           Product(tag, None, atoms(cs, xs))
     JObj([(kind, JObj([(inner, JArr([JArr(params), body]))]))]) if kind == "Thunk" && inner == "Lam" =>
       lift_body(map(string, params), action(cs, body))
+    JObj([(kind, JArr([JObj(xs), body]))]) if kind == "Mobile" =>
+      lift_mobile(map(\(p) -> (fst(p), string(snd(p))), xs), action(cs, body))
     JObj([(op, _)]) => reject("unsupported atom {op}")
     _ => reject("malformed atom")
 
@@ -146,7 +149,7 @@ fn action(cs, j : Json) : Action ! {Collect, Refusal} =
     JObj([(kind, JArr([JStr(op), JArr(xs)]))]) if kind == "Io" =>
       Primitive(op, atoms(cs, xs))
     JObj([(kind, JArr([JStr(op), JArr(xs)]))]) if kind == "StrBuiltin" =>
-      BuiltinCall(op, atoms(cs, xs))
+      runtime_call(op, atoms(cs, xs))
     JObj([(kind, JArr([cell, value]))]) if kind == "InitAt" =>
       Initialize(atom(cs, cell), atom(cs, value))
     JObj([(kind, obj)]) if kind == "WithReuse" =>

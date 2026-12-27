@@ -111,9 +111,19 @@ fn compare(a : String, b : String, phases : List((String, String))) =
 -- | Build both compiler tools in the frozen tree of the current stage.
 pub let bootstrap_tools : String = "--bootstrap-tools"
 
-fn compare_unit(previous : String, dir : String, name : String) =
+fn compare_unit(
+  previous : String,
+  dir : String,
+  name : String,
+  backend : String
+) =
   if previous == "" then
     Ok(())
+  elif backend /= "llvm" then
+    compare("{previous}/{name}", "{dir}/{name}", [
+        (".o", "object"),
+        ("", "executable"),
+      ])
   else
     compare("{previous}/{name}", "{dir}/{name}", [
         (".core", "Typed Core"),
@@ -122,8 +132,12 @@ fn compare_unit(previous : String, dir : String, name : String) =
         ("", "executable"),
       ])
 
-fn check_choice(dir : String, compiler, worker, opts : Policy) =
-  eprintln("building {dir}/choice")
+type Settings = Settings { policy: Policy, backend: String, smoke: Bool }
+
+fn build_unit(dir : String, tools, settings : Settings, source, name : String) =
+  let opts = settings.policy
+  let (compiler, worker) = tools
+  eprintln("building {dir}/{name}")
   let _built = invoke(
       dir,
       worker,
@@ -132,9 +146,11 @@ fn check_choice(dir : String, compiler, worker, opts : Policy) =
           [
               "build",
               "--save-temps",
-              "Choice.pr",
+              "--backend",
+              settings.backend,
+              source,
               "-o",
-              "choice",
+              name,
               "-O",
               level_name(opts.level),
               "--backend-opt",
@@ -143,19 +159,20 @@ fn check_choice(dir : String, compiler, worker, opts : Policy) =
           if opts.general then ["--general"] else [],
         ),
     )?
-  let output = invoke(dir, worker, "./choice", [])?
+  Ok(())
+
+fn check_choice(dir, tools, settings) =
+  build_unit(dir, tools, settings, "Choice.pr", "choice")?
+  let output = invoke(dir, snd(tools), "./choice", [])?
   if output /= "[2, 1]\n" then
     Err("incorrect multishot state")
   else
     Ok(())
 
-fn units(dir : String, tools, previous : String, smoke : Bool, opts : Policy) =
+fn build_pair(dir : String, tools, settings : Settings) =
   let (compiler, worker) = tools
-  check_choice(dir, compiler, worker, opts)?
-  compare_unit(previous, dir, "choice")?
-  if smoke then
-    Ok(())
-  else
+  let opts = settings.policy
+  if settings.backend == "llvm" then
     eprintln("building {dir}/frontend and {dir}/compiler")
     let _tools = invoke(dir, worker, compiler, [
         bootstrap_tools,
@@ -163,8 +180,20 @@ fn units(dir : String, tools, previous : String, smoke : Bool, opts : Policy) =
         opts.backend,
         if opts.general then "general" else "auto",
       ])?
-    compare_unit(previous, dir, "frontend")?
-    compare_unit(previous, dir, "compiler")
+    Ok(())
+  else
+    build_unit(dir, tools, settings, "src/Main.pr", "frontend")?
+    build_unit(dir, tools, settings, "src/Compiler.pr", "compiler")
+
+fn units(dir : String, tools, previous : String, settings : Settings) =
+  check_choice(dir, tools, settings)?
+  compare_unit(previous, dir, "choice", settings.backend)?
+  if settings.smoke then
+    Ok(())
+  else
+    build_pair(dir, tools, settings)?
+    compare_unit(previous, dir, "frontend", settings.backend)?
+    compare_unit(previous, dir, "compiler", settings.backend)
 
 -- Freeze the inputs once and lay them down for each rebuilt stage. The answer
 -- is the directory each stage builds in.
@@ -178,7 +207,7 @@ fn stages(home, root : String, packages : List(Kept)) =
   Ok((within(second, place), within(third, place)))
 
 -- | Compare clean builds of the fixture and both compiler tools.
-pub fn bootstrap(smoke, opts) =
+pub fn bootstrap(smoke, opts, backend) =
   let home = getenv("PRISM_HOME")
   let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
   let compiler = "{home}/bin/compiler"
@@ -190,11 +219,17 @@ pub fn bootstrap(smoke, opts) =
   let root = "{str_slice(cwd, 0, byte_len(cwd) - 1)}/{rel}"
   eprintln("bootstrap artifacts {root}")
   let (second, third) = stages(home, root, packages)?
-  restage(smoke, (compiler, worker), second, third, opts)
+  restage(
+      Settings { smoke = smoke, policy = opts, backend = backend },
+      (compiler, worker),
+      second,
+      third,
+    )
 
-fn restage(smoke, tools, second : String, third, opts) =
+fn restage(settings : Settings, tools, second : String, third) =
+  let smoke = settings.smoke
   let (compiler, worker) = tools
-  units(second, tools, "", smoke, opts)?
+  units(second, tools, "", settings)?
   let next =
     if smoke then
       compiler
@@ -205,7 +240,7 @@ fn restage(smoke, tools, second : String, third, opts) =
       worker
     else
       "{second}/frontend"
-  units(third, (next, front), second, smoke, opts)?
+  units(third, (next, front), second, settings)?
   println(
       if smoke then "fixture repeatability passed" else "native fixed point passed",
     )

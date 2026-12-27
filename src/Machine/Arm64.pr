@@ -45,6 +45,16 @@ let add_imm_op = 2432696320
 
 let sub_imm_op = 3506438144
 
+let cmp_imm_op = 4043309056
+
+let word_width = 64
+
+let top_bit = word_width - 1
+
+let asr_imm_op = 2470445056
+
+let lsl_imm_op = 3544186880
+
 -- Conditional set.
 let cset_op = 2594113504
 
@@ -72,7 +82,19 @@ let cbnz_op = 3036676096
 
 let cbz_op = 3019898880
 
+let tbnz_high_op = 3070230528
+
+let high_half = 32
+
+let test_bit_shift = 19
+
 let tbnz_low_op = 922746880
+
+let adr_op = 268435456
+
+let ldrsw_indexed_op = 3097524224
+
+let br_op = 3592355840
 
 let adrp_op = 2415919104
 
@@ -132,6 +154,8 @@ let eq_code = 0
 
 let ne_code = 1
 
+let hs_code = 2
+
 let mi_code = 4
 
 let vs_code = 6
@@ -154,6 +178,7 @@ pub type Condition
   | LessEqual
   | Greater
   | GreaterEqual
+  | UnsignedAtLeast
   | Minus
   | Unordered
 
@@ -161,6 +186,7 @@ fn code(c : Condition) : Int =
   match c of
     Equal => eq_code
     NotEqual => ne_code
+    UnsignedAtLeast => hs_code
     Minus => mi_code
     Unordered => vs_code
     GreaterEqual => ge_code
@@ -256,6 +282,19 @@ pub fn add_imm_high(rd : Int, rn : Int, imm : Int) : Int =
 pub fn sub_imm_high(rd : Int, rn : Int, imm : Int) : Int =
   sub_imm(rd, rn, imm) + at(1, scaled_shift)
 
+-- | Subtract a small unsigned constant for its flags.
+pub fn compare_imm(rn : Int, imm : Int) : Int =
+  two(cmp_imm_op, zr, rn) + at(imm, imm12_shift)
+
+-- | Bitfield aliases for shifts by a constant in 0..63.
+pub fn shift_left(rd : Int, rn : Int, bits : Int) : Int =
+  three(lsl_imm_op, rd, rn, (word_width - bits) % word_width)
+    + at(top_bit - bits, imm12_shift)
+
+-- | Sign-extend the field above the low bits.
+pub fn shift_right(rd : Int, rn : Int, bits : Int) : Int =
+  three(asr_imm_op, rd, rn, bits) + at(top_bit, imm12_shift)
+
 -- | Materialize a condition as one or zero.
 pub fn cset(rd : Int, c : Condition) : Int =
   cset_op + at(inverse(c), condition_shift) + rd
@@ -290,6 +329,10 @@ pub fn bl(distance : Int) : Int = bl_op + field(distance, far_bits)
 pub fn b_cond(c : Condition, distance : Int) : Int =
   near(b_cond_op, distance, code(c))
 
+-- | Branch on the complement, including unordered float outcomes.
+pub fn b_inverse(c : Condition, distance : Int) : Int =
+  near(b_cond_op, distance, inverse(c))
+
 -- | Branch when the register is not zero.
 pub fn cbnz(rt : Int, distance : Int) : Int = near(cbnz_op, distance, rt)
 
@@ -299,6 +342,24 @@ pub fn cbz(rt : Int, distance : Int) : Int = near(cbz_op, distance, rt)
 -- | Branch a short way forward when the lowest bit of the register is set.
 pub fn tbnz_low(rt : Int, distance : Int) : Int =
   tbnz_low_op + at(distance, rn_shift) + rt
+
+-- | Test a bit in the upper half of a word and skip forward if set.
+pub fn tbnz_high(rt : Int, bit : Int, distance : Int) : Int =
+  tbnz_high_op
+    + at(bit - high_half, test_bit_shift)
+    + at(distance, rn_shift)
+    + rt
+
+-- | ADR of a nearby word-aligned target, measured in instructions.
+-- The low two displacement bits are zero for an aligned table.
+pub fn adr_words(rd : Int, distance : Int) : Int = near(adr_op, distance, rd)
+
+-- | Load a signed table displacement, indexed in four-byte entries.
+pub fn ldrsw_indexed(rt : Int, base : Int, index : Int) : Int =
+  three(ldrsw_indexed_op, rt, base, index)
+
+-- | Jump to a computed address without changing the link register.
+pub fn br(rn : Int) : Int = two(br_op, 0, rn)
 
 -- | Address of a page. The linker supplies the displacement.
 pub fn adrp(rd : Int) : Int = adrp_op + rd

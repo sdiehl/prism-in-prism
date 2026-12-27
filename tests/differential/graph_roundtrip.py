@@ -50,9 +50,20 @@ def run(root, tool, *args, fail=False):
     return p.stdout
 
 
-def exchange(root, reference, installed, native_writer):
+def exchange(root, reference, installed, native_writer, reader):
     store = root / "store"
     source = root / "Graph.pr"
+    if not native_writer:
+        # Begin the reverse exchange with only the installed compiler's objects.
+        generation = Path(run(root, installed, "store", "refresh", root / "cache", source)
+                          .decode().strip())
+        shutil.copytree(generation, store)
+        if reader:
+            frozen = snapshot(store)
+            run(root, reader, store)
+            require(snapshot(store) == frozen, "reader changed native input")
+    neighbour = root / "PatchScratchGraph.pr"
+    neighbour.write_bytes(b"user data\n")
 
     def rust(verb, *args, **kw):
         return run(root, reference, "patch", verb, "Graph.pr", *args, **kw)
@@ -83,6 +94,8 @@ def exchange(root, reference, installed, native_writer):
     fetch, cone = inspect()
     (root / "fetch.json").write_text(json.dumps(fetch))
     proposal = json.loads(rust("create", "leaf", "new.pr"))
+    require(json.loads(prism("create", "leaf", "new.pr")) == proposal,
+            "store-backed creation must use semantic pins")
     if not native_writer:
         for key in ("core_hash", "format"):
             (root / "bad.json").write_text(json.dumps(dict(fetch, **{key: "invalid"})))
@@ -136,13 +149,29 @@ def exchange(root, reference, installed, native_writer):
     require(result == b"12\n", "recording disagrees with rebuilt program")
     run(root, reference, "lineage", "verify", "graph.prl", "--replay", "--certify", "graph.cert")
     run(root, reference, "lineage", "check-cert", "graph.cert", "graph.prl")
+    run(root, installed, "lineage", "check-cert", "graph.cert", "graph.prl")
+    diff = ("diff", "graph.prl", "graph.prl", "--json")
+    require(json.loads(run(root, reference, *diff)) == json.loads(run(root, installed, *diff)),
+            "lineage alignment differs")
+    original = (root / "graph.prl").read_bytes()
+    (root / "graph.prl").write_bytes(original + b" ")
+    run(root, installed, "lineage", "check-cert", "graph.cert", "graph.prl", fail=True)
+    (root / "graph.prl").write_bytes(original)
+    run(root, installed, "lineage", "verify", "graph.prl", "--certify", "native.cert")
+    run(root, reference, "lineage", "check-cert", "native.cert", "graph.prl")
     after, _ = inspect()
     require(after["core_hash"] != fetch["core_hash"], "stale graph")
     require(after["namespace"] == report["result_namespace"], "wrong result namespace")
     if native_writer:
         generation = store / "generations" / report["result_namespace"]["digest"]
+        if reader:
+            before = snapshot(generation)
+            run(root, reader, generation)
+            require(before == snapshot(generation), "reference mutated native generation")
         obj = json.loads(run(root, installed, "store", generation, "leaf", "--json"))
         require(obj["address"] == report["core_hash_after"], "unrefreshed generation")
+    require(neighbour.read_bytes() == b"user data\n", "patch touched neighbouring file")
+    require(not list(root.glob(".patch.*")), "patch left a candidate directory")
     return dict(before=fetch["core_hash"], after=after["core_hash"], patch=proposal["digest"])
 
 
@@ -150,7 +179,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("installed", type=Path)
+    parser.add_argument("--reader", type=Path)
     args = parser.parse_args()
+    reader = args.reader.resolve(strict=True) if args.reader else None
     ref, installed = args.reference.resolve(strict=True), args.installed.resolve(strict=True)
     with TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
@@ -161,8 +192,12 @@ def main():
         run(origin, ref, "Graph.pr", "-o", "graph")
         require(run(origin, origin / "graph") == b"10\n", "wrong baseline")
         before = snapshot(origin)
-        rows = [exchange(shutil.copytree(origin, base / name), ref, installed, writer)
-                for name, writer in (("installed", True), ("reference", False))]
+        reverse = base / "reference"
+        reverse.mkdir()
+        for name in ("Graph.pr", "new.pr"):
+            shutil.copy2(origin / name, reverse)
+        rows = [exchange(shutil.copytree(origin, base / "installed"), ref, installed, True, reader),
+                exchange(reverse, ref, installed, False, reader)]
         require(snapshot(origin) == before and rows[0] == rows[1], "round trip mismatch")
         print(json.dumps(rows[0], sort_keys=True))
 

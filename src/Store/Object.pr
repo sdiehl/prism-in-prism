@@ -255,6 +255,24 @@ pub let error_tag = 20
 -- | Definition wire tag for case nodes.
 pub let case_tag = 21
 
+-- | Definition wire tag for unary nodes.
+pub let unary_tag = 22
+
+-- | Definition wire tag for perform nodes.
+pub let perform_tag = 23
+
+-- | Definition wire tag for handler nodes.
+pub let handler_tag = 24
+
+-- | Definition wire tag for mask nodes.
+pub let mask_tag = 25
+
+-- | Definition wire tag for builtin nodes.
+pub let builtin_tag = 26
+
+-- | Definition wire tag for finally nodes.
+pub let finally_tag = 38
+
 -- | Definition wire tag for negate nodes.
 pub let negate_tag = 34
 
@@ -434,13 +452,16 @@ fn computation_parts(t : Table, tag : Int) =
     n if n == error_tag => [Text("<Error>"), operand(t)]
     n if n == case_tag =>
       Text("<Case>") :: operand(t) :: Text("\{") :: arms(t, bounded(max_fields))
-    22 => [Text("<FloatBuiltin>{framed(token(float_tags))}"), operand(t)]
-    23 => Text("<Do>") :: Operation(string_field()) :: vector(t)
-    24 => read_handler(t, false)
-    25 =>
+    n if n == unary_tag =>
+      [Text("<FloatBuiltin>{framed(token(float_tags))}"), operand(t)]
+    n if n == perform_tag =>
+      Text("<Do>") :: Operation(string_field()) :: vector(t)
+    n if n == handler_tag => read_handler(t, false)
+    n if n == mask_tag =>
       let names = sort_by(\(a, b) -> cmp(a, b), labels(bounded(max_fields)))
       [Text("<Mask>{str_join("", map(framed, names))}"), comp(t, 0)]
-    26 => Cons(Text("<StrBuiltin>{framed(token(builtin_tags))}"), vector(t))
+    n if n == builtin_tag =>
+      Cons(Text("<StrBuiltin>{framed(token(builtin_tags))}"), vector(t))
     27 => [Text("<Dup>"), operand(t)]
     28 => [Text("<Drop>"), operand(t)]
     29 => [Text("<WithReuse>"), operand(t), comp(t, 1)]
@@ -451,7 +472,7 @@ fn computation_parts(t : Table, tag : Int) =
     n if n == negate_tag => [Text("<Neg>{framed(token(neg_tags))}"), operand(t)]
     35 => Cons(Text("P"), vector(t))
     36 => Cons(Text("R\{"), fields(t, bounded(max_fields)))
-    38 => read_handler(t, true)
+    n if n == finally_tag => read_handler(t, true)
     37 => [Text("<UnboxedProject>"), operand(t), Text(framed(string_field()))]
     _ => reject("unsupported definition tag {tag}")
 
@@ -665,4 +686,84 @@ pub fn seal_group(count : Int, payload : Buf) =
   map(
       \((h, slot)) -> (h, buf_cat(buf_cat(buf_cat(buf_cat(header, text_field(h)), prefix), integer_field(slot)), payload)),
       zip(ids, range(0, count)),
+    )
+
+-- | Import an unaddressed recursive group. Compute the member identity from
+-- the checked DAG, without reading an expected digest from the envelope.
+pub fn identify_member(bytes : Bytes) =
+  attempt() fn
+    if bytes_length(bytes) > max_object then
+      reject("oversized group")
+    let (target, ms) =
+      eval_state(Cursor { bytes = bytes, pos = 0, fields = None }, parse_group)
+    let Some(address) = nth(target, member_ids(ms))
+    else
+      reject("missing member")
+    let Some(m) = nth(target, ms) else reject("missing contract")
+    (address, m.meta)
+
+-- | Fixed width little endian length framing used by migration identities.
+pub fn sized_text(out, s : String) =
+  buf_append_str(little_endian(out, byte_len(s), word_bytes), s)
+
+let certificate_kind = 4
+
+let lineage_claim = 3
+
+let replay_claim = 2
+
+let max_evidence = 64
+
+fn evidence_rows(n : Int) =
+  if n == 0 then
+    []
+  else
+    let key = string_field()
+    let value = string_field()
+    Cons((key, value), evidence_rows(n - 1))
+
+fn read_certificate(subject) =
+  if string_field() /= scheme || number() /= certificate_kind then
+    reject("invalid certificate envelope")
+  if string_field() /= subject then
+    reject("sidecar digest mismatch")
+  let claim = number()
+  if string_field() /= scheme then
+    reject("foreign certificate scheme")
+  let compiler = string_field()
+  let rows = evidence_rows(bounded(max_evidence))
+  let c = get()
+  if c.pos /= bytes_length(c.bytes) || compiler == "" then
+    reject("corrupt certificate")
+  if claim == lineage_claim then
+    ("lineage-verified", compiler, rows)
+  elif claim == replay_claim then
+    ("replay-verified", compiler, rows)
+  else
+    reject("unrecognized lineage claim")
+
+-- | Validate the bounded envelope and bind its claim to the supplied bytes.
+pub fn lineage_claim_of(bytes, subject) =
+  attempt() fn
+    eval_state(Cursor { bytes = bytes, pos = 0, fields = None }) fn
+      read_certificate(subject)
+
+-- | Only a completed rehash can issue a lineage claim.
+pub fn lineage_bytes(subject, compiler, rows : List((String, String))) =
+  let header = [
+      text_field(scheme),
+      integer_field(certificate_kind),
+      text_field(subject),
+      integer_field(lineage_claim),
+      text_field(scheme),
+      text_field(compiler),
+      integer_field(length(rows)),
+    ]
+  foldl(
+      buf_cat,
+      buf_empty(),
+      append(
+          header,
+          concat_map(\((k, v)) -> [text_field(k), text_field(v)], rows),
+        ),
     )

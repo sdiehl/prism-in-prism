@@ -1,3 +1,4 @@
+import Data.Traversal (bottom_up)
 -- | Spend one dropped product exactly once on every returning path.
 import Lowered (..)
 import Data.Maybe (map_option)
@@ -137,17 +138,15 @@ fn recycle(parent : String, capacity : Int, b : Action) : Action =
     _ => b
 
 fn reuse_arm(a, arm) =
-  let (pat, body) = arm
-  let b = reuse(body)
+  let (pat, b) = arm
   match (a, pat) of
     (NamedLocal(x), Fields(_, slots)) => (pat, recycle(x, length(slots), b))
     _ => (pat, b)
 
 -- | The runtime tests uniqueness and falls back to a fresh cell for shared inputs.
-pub fn reuse(b : Action) : Action =
+pub fn reuse(b : Action) : Action = bottom_up(reuse_node, b)
+
+fn reuse_node(b : Action) : Action =
   match b of
     Inspect(a, arms) => Inspect(a, map(\(arm) -> reuse_arm(a, arm), arms))
-    Bind(first, x, rest) => Bind(reuse(first), x, reuse(rest))
-    Apply(f, xs) => Apply(reuse(f), xs)
-    Choose(a, y, n) => Choose(a, reuse(y), reuse(n))
     _ => b

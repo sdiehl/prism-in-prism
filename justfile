@@ -32,7 +32,7 @@ stage0:
         echo "Expected prism $expected, got $stamp" >&2
         exit 1
     fi
-    printf -- '-- | Version of the compiler used to build this frontend.\npub let compiler_version : String = "%s"\n' "${stamp#prism }" >src/Stage0.pr
+    python3 scripts/successor.py stamp src/Stage0.pr
     python3 scripts/seed.py "{{compiler}}"
     echo "Stage 0: {{compiler}} ($stamp)"
 
@@ -208,10 +208,31 @@ machine-test: stage0
     set -euo pipefail
     for file in tests/machine/*.pr; do "{{compiler}}" test "$file"; done
 
-# Hold both code generators to the same output on every core fixture.
+# Hold all three code generators to the same output on every core fixture.
 [group('machine')]
 backends *cases:
     python3 tests/differential/backends.py "{{host}}" {{cases}}
+
+# Run a hand-built module, then deep recursion in a Node worker and any browsers given.
+[group('machine')]
+[positional-arguments]
+wasm-test *browsers:
+    mkdir -p target
+    "{{host}}" build tests/wasm/Handbuilt.pr -o target/handbuilt
+    target/handbuilt target/handbuilt.wasm
+    node tests/wasm/handbuilt.mjs target/handbuilt.wasm
+    python3 scripts/wasm_stack.py "{{host}}" "$(dirname "{{host}}")/../runtime" "$@"
+
+# Rebuild the vendored wasm runtime, or compare it with its sources: --check.
+[group('machine')]
+wasm-runtime *flags:
+    python3 scripts/wasm.py {{flags}}
+
+# Move a closure over loopback between two copies of the same executable.
+[group('machine')]
+[positional-arguments]
+teleport-tcp *flags:
+    python3 tests/differential/teleport_tcp.py "{{host}}" "$@"
 
 # Rebuild the compiler with itself through the native backend on a frozen copy.
 [group('machine')]
@@ -244,10 +265,16 @@ replay:
 sweep:
     {{regression}} "{{compiler}}" sweep
 
-# Compare the reference and both installed effect routes on the tracked corpus.
+# Compare the interpreter, LLVM and both native backends on the tracked corpus.
 [group('installed')]
-routes:
-    {{regression}} "{{compiler}}" routes
+[positional-arguments]
+routes *options:
+    {{regression}} "{{compiler}}" routes "$@"
+
+# Compare reference execution with default and general effect lowering.
+[group('installed')]
+effect-routes:
+    {{regression}} "{{compiler}}" effects
 
 # Both compilers must build the tools, agree on the scan and pass the same corpus.
 [group('installed')]
@@ -342,6 +369,29 @@ benchmark phase="frontend" runs="3":
 [group('measure')]
 scoreboard *args: stage0
     PRISM="{{compiler}}" python3 benches/scoreboard.py {{args}}
+
+# Compare clean compiler rebuilds across LLVM and both native allocators.
+[group('measure')]
+[positional-arguments]
+compiler-scoreboard image output *args:
+    python3 benches/compiler_scoreboard.py "$@"
+
+# Attribute native driver instructions and cell requests on Darwin arm64.
+[group('measure')]
+[positional-arguments]
+native-profile scoreboard runtime output *args:
+    python3 benches/native_profile.py "$@"
+
+# Compare installed command snapshots and audit successful executions.
+surface image="target/standalone":
+    mkdir -p target
+    "{{compiler}}" tests/surface/Surface.pr -o target/surface-check
+    target/surface-check "$(cd "{{image}}" && pwd)" "$(command -v "{{compiler}}")"
+
+# Compare seeds on the same frontend and driver, then run both installations.
+[group('measure')]
+assembly *args: stage0
+    PRISM="{{compiler}}" python3 benches/assembly.py {{args}}
 
 # Measure clean rebuilds of both tools from a frozen stage-two directory.
 [group('measure')]

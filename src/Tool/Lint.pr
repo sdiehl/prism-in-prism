@@ -1,0 +1,81 @@
+-- | Run the same syntax rules as the reference against parsed sources.
+import Semantic.Namespace (ambient)
+import Syntax.Parse (parse_source)
+import Syntax.Source (SourceFile)
+import Syntax.Codec (SurfaceDoc, surface_schema)
+import Stage0 (compiler_version)
+import Findings (Finding, fd_render, fd_render_json)
+import Rules (lint_report)
+import Data.List (map, filter, concat_map, append)
+import Data.Foldable (length, find)
+import Data.String (str_join, starts_with, contains, str_slice)
+import Data.Blake3 (hash_text, digest_hex)
+import Project (Lint, Allow, Warn, Deny)
+import Tool.Sources (source_files)
+
+fn level_of(levels : List(Lint), f : Finding) =
+  match find(\(l : Lint) -> l.rule == f.code, levels) of
+    Some(l) => l.level
+    None => Deny
+
+fn scan(name, known, levels, json) =
+  let raw = read_file(name)
+  let Ok(items) = parse_source(raw) else Err("{name}: does not parse")
+  let doc =
+    SurfaceDoc {
+      schema = surface_schema(),
+      compiler = compiler_version,
+      source = SourceFile { digest = digest_hex(hash_text(raw)), text = raw },
+      items = items
+    }
+  let report = lint_report(known, doc)
+  let kept = filter(\(f) -> level_of(levels, f) /= Allow, report.findings)
+  let denied = filter(\(f) -> level_of(levels, f) /= Warn, kept)
+  let lines = map(
+      \(f) -> if json then fd_render_json(name, raw, f) else fd_render(name, raw, f),
+      kept,
+    )
+  Ok((
+      lines,
+      report.suppressed + length(report.findings) - length(kept),
+      length(denied),
+    ))
+
+fn scans(
+  files : List(String),
+  known : List(String),
+  levels : List(Lint),
+  json : Bool
+) : Result((List(String), Int, Int), String) ! {FileSystem} =
+  match files of
+    [] => Ok(([], 0, 0))
+    file :: rest =>
+      let (first, suppressed, denied) = scan(file, known, levels, json)?
+      let (other, hidden, errors) = scans(rest, known, levels, json)?
+      Ok((append(first, other), suppressed + hidden, denied + errors))
+
+fn flat_name(row : List(String)) =
+  match row of
+    key :: _ if starts_with("def ", key) && not(contains(".", key)) =>
+      [str_slice(key, byte_len("def "), byte_len(key))]
+    _ => []
+
+-- | Print every finding, then apply the requested exit policy.
+pub fn lint_files(names, levels, json, advisory) =
+  let files = source_files(names)?
+  let (lines, hidden, denied) = scans(files, concat_map(flat_name, ambient()), levels, json)?
+  let count = length(lines)
+  let total = length(files)
+  if json then
+    let values = str_join(",", lines)
+    println(
+        "\{\"schema\":\"prism-lint-v1\",\"files\":{total},\"suppressed\":{hidden},\"findings\":[{values}]\}",
+      )
+  else
+    if count > 0 then
+      println(str_join("\n", lines))
+    println("{total} files, {count} findings, {hidden} suppressed")
+  if advisory || denied == 0 then
+    Ok(())
+  else
+    Err("Module Error[E7204]: {denied} lint findings")

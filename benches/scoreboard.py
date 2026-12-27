@@ -59,8 +59,15 @@ def measure(argv, work, env, dest, label, timeout=1200):
         elapsed = monotonic() - start
     if p.returncode:
         raise RuntimeError(f"{label} exited {p.returncode}: {err.read_bytes()[-400:]!r}")
-    return dict(seconds=elapsed, rss=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+    return dict(seconds=elapsed, cpu=usage.ru_utime + usage.ru_stime,
+                rss=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
                 exit=p.returncode, stdout=digest(out), stderr=digest(err))
+
+
+def phase_times(log):
+    return {row[1]: float(row[2].removesuffix("ms"))
+            for line in log.read_text().splitlines()
+            if len(row := line.split("\t")) >= 3 and row[0] == "phase" and row[2].endswith("ms")}
 
 
 def trial(case, level, backend, image, tool, dest, capture, inputs):
@@ -82,9 +89,7 @@ def trial(case, level, backend, image, tool, dest, capture, inputs):
         result["size"] = (work / "app").stat().st_size
         result["rss"] = result["clean"]["rss"]
         if not host:
-            result["phases_ms"] = {row[1]: float(row[2].removesuffix("ms"))
-                                   for line in (dest / "clean.err").read_text().splitlines()
-                                   if (row := line.split("\t"))[0] == "phase" and row[2].endswith("ms")}
+            result["phases_ms"] = phase_times(dest / "clean.err")
         args = []
         if case == "emitter":
             with (work / "input.json").open("wb") as stream:

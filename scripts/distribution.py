@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from build import COMPILER, ROOT
 import seed
-from runtime import libraries
+from runtime import libraries, install_tools
 
 
 def assemble(prefix):
@@ -32,6 +32,7 @@ def assemble(prefix):
             subprocess.run([COMPILER, src / f"{entry}.pr", "-o", work / name],
                            cwd=work, env=env, check=True)
             (work / name).rename(tools / name)
+        install_tools(image, src, env)
         image.rename(prefix)
 
 

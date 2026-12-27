@@ -1,23 +1,23 @@
 -- | Stop at the first source error within one checking boundary. Solver
 -- errors stay structured until the caller chooses how to report them.
-import Reports (Problem, problem)
+import Reports (Problem, Site, problem, located)
 
--- | Abort with a structured problem or a legacy message.
+-- | Abort with a structured problem.
 pub effect Refusal
-  never reject(String) : a
   never refuse(Problem) : a
+
+-- | A refusal with no more precise site yet.
+pub fn reject(msg : String) : a ! {Refusal} = refuse(problem("check", msg))
 
 -- | Retain source locations across a checking boundary.
 pub fn capture_problem(action : () -> a ! {Refusal | e}) : Result(a, Problem) ! { | e} =
   handle action() with
-    never reject(msg) => Err(problem("check", msg))
     never refuse(p) => Err(p)
     return value => Ok(value)
 
 -- | Return the first refusal as an error.
 pub fn attempt(action : () -> a ! {Refusal | e}) : Result(a, String) ! { | e} =
   handle action() with
-    never reject(msg) => Err(msg)
     never refuse(p) => Err(p.message)
     return value => Ok(value)
 
@@ -26,3 +26,18 @@ pub fn or_reject(result : Result(a, String)) : a ! {Refusal} =
   match result of
     Ok(value) => value
     Err(msg) => reject(msg)
+
+-- | An inconsistency in evidence supplied by the compiler.
+pub fn invariant(site : Site, message : String) : a ! {Refusal} =
+  refuse(
+      located(
+          "E9996",
+          "internal Core error: {message}",
+          site.owner,
+          site.range,
+        ),
+    )
+
+-- | A source construct that cannot be elaborated.
+pub fn unsupported_at(site : Site, message : String) : a ! {Refusal} =
+  refuse(located("elaborate", message, site.owner, site.range))

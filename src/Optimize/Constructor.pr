@@ -3,7 +3,7 @@
 -- Both loops use ordinary owned products so reuse needs no writable holes.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
-import CoreWire (Verified, verified_entries, verify_linked)
+import CoreWire (Verified, verified_entries, reverify)
 import Data.Foldable (elem, length)
 import Data.List (..)
 import Data.Name (bound_name)
@@ -272,6 +272,6 @@ pub fn constructors(
     (program, stepped)
   else
     (
-        verify_linked(concat_map(fst, results)),
+        reverify(program, concat_map(fst, results)),
         filter(\(n) -> not(elem(n, changed)), stepped),
       )

@@ -2,7 +2,7 @@
 -- conventions. Recognize operation semantics by binder identity and the
 -- shape of the verified clauses, independent of effect and operation names.
 import Core (..)
-import CoreWire (Verified, verified_entries, verify_linked)
+import CoreWire (Verified, verified_entries, reverify)
 import Control.Fresh (Fresh, fresh)
 import Control.State (State, get, put, run_state)
 import Data.Name (bound_name)
@@ -484,7 +484,7 @@ pub fn handlers(
       \() -> map(\(p) -> (rewrite(index, fst(p), snd(p)), snd(p)), entries),
     )
   if copies.edits > 0 then
-    verify_linked(append(out, reverse(copies.added)))
+    reverify(program, append(out, reverse(copies.added)))
   else
     program
 

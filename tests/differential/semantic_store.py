@@ -73,7 +73,7 @@ def exercise(root, rust, native, reader):
     store("refresh", root / "cache", fail=True)
     require(broken.read_bytes() == b"corrupt", "overwrote existing shard")
     stable = snapshot(root / "cache")
-    for bad in ("effect Ask\n  ask() : Int", "fn unsupported(x : t, y : t) : Bool given Eq(t) = x == y",
+    for bad in ("fn unsupported(x : t, y : t) : Bool given Eq(t) = x == y",
                 "fn erase(n : Int) = match n of { x => x }",
                 "fn hole(n : Int) = let (a, _) = (n, n) in a"):
         source.write_text(bad + "\n" + SOURCE)
@@ -92,6 +92,24 @@ def exercise(root, rust, native, reader):
     require(third.name == reference["namespace"]["digest"], "imported namespace")
     module.write_text(module.read_text().replace("+ 1", "+ 2"))
     require(store("namespace").decode().strip() != third.name, "missed private dependency")
+    module.write_text("type Box = Box(Int)\n"
+                      "fn project(x : Box) = match x of { Box(n) => n }\n"
+                      "pub fn extra() = project(Box(3))\n")
+    source.write_text("""import Extra (extra)
+effect Ask
+  ask() : Int
+fn request() : Int ! {Ask} = ask()
+fn answer() = handle request() with { ask() resume k => k(4), return x => x }
+fn implicit() = handle request() with { ask() resume k => k(4) }
+fn main() = println(extra() + answer() + implicit())
+""")
+    generation = refresh()
+    reference = json.loads(run(root, rust, "patch", "fetch", source, "main"))
+    require(generation.name == reference["namespace"]["digest"], "handler namespace")
+    run(root, rust, source, "-o", "graph")
+    for shard in generation.glob("objects/*/*"):
+        require(shard.read_bytes() == (root / "store" / shard.relative_to(generation)).read_bytes(),
+                f"handler or private type payload mismatch {shard}")
     print(f"Verified native authoring, four queries and {len(names)} edited bindings")
 
 

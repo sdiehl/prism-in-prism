@@ -1,0 +1,37 @@
+-- | Observe a verified entry before native lowering discards its result.
+import CoreWire (Verified)
+import Execution.Machine (execute, prepare)
+import Evaluate (
+  Datum, MInt, MFloat, MBool, MText, MUnit, MTuple, stuck_message
+)
+import Execution.Trace (Written, Diagnostic, Consumed)
+import Data.List (map, concat_map)
+import Data.String (str_join)
+
+let report_steps = 1000000
+
+fn printed(d : Datum) : String =
+  match d of
+    MInt(n) => show(n)
+    MFloat(x) => show(x)
+    MBool(b) => show(b)
+    MText(s) => show(s)
+    MUnit => "()"
+    MTuple(items) => "({str_join(", ", map(printed, items))})"
+    _ => "<opaque>"
+
+fn output(event) =
+  match event of
+    Written(s) if s /= "\n" => [s]
+    Diagnostic(s) => [s]
+    Written(_) | Consumed(_) => []
+
+-- | Preserve the observed prefix and distinguish a refusal from a value.
+pub fn observation(program : Verified) =
+  let report = execute(prepare(program), "main", [], report_steps)
+  let seen = str_join(", ", concat_map(output, report.events))
+  let outcome =
+    match report.result of
+      Ok((d, _)) => "result: {printed(d)}"
+      Err(why) => "stopped: {stuck_message(why)}"
+  "output: [{seen}]\n{outcome}"

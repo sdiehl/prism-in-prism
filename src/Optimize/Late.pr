@@ -121,9 +121,4 @@ pub fn simplify_body(body) =
   walk(Facts { words = map_empty, expressions = [] }, body)
 
 -- | Preserve closure slots and entry identities across rewrites.
-pub fn simplify_program(p : Program) =
-  let entries =
-    map(\(f : Entry) -> { f | body = simplify_body(f.body) }, p.entries)
-  let lifted =
-    map(\(f : Lifted) -> { f | body = simplify_body(f.body) }, p.lambdas)
-  { p | entries = entries, lambdas = lifted }
+pub fn simplify_program(p : Program) = map_bodies(simplify_body, p)

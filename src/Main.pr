@@ -1,8 +1,9 @@
 import Semantic.Shape (source_facts)
 import Data.Sha256 (sha256_text)
 import Semantic.Pin (library_pin)
-import Reports (problem, render_problem)
-import Policy (Standard, parse_level)
+import Reports (problem)
+import Reports.Render (render_problem)
+import Policy (Standard, Stepwise, Fast, Bounded, parse_level)
 import Refusal (Refusal, attempt, or_reject, reject)
 import Data.Result (map_err)
 import Tool.Suite (suite)
@@ -12,11 +13,14 @@ import Resolve (Search, read_sources)
 import Infer (infer_sources)
 import Coverage (
   Report, ReportMode, CheckOnly, CheckJson, ParseOnly, ShowTypes, CheckCoverage,
-  ShowSchemes, Identify, SemanticBundle, TraceEffect, EmitCore, CoreCoverage,
-  EmitTrace, EmitOptimized, EmitNative, EmitMachine, AllocationSites,
-  EmitSelected, EmitConfig
+  ShowSchemes, Identify, SemanticIndex, SemanticBundle, TraceEffect, EmitCore,
+  CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitMachine,
+  AllocationSites, EmitSelected, EmitConfig, ConfigProfile, ObserveEntry
 )
-import Configure (entry_declared, with_codec)
+import Configure (entry_declared, with_codec, profile_source, shape_rows)
+import Content (framed)
+import Parser (parse_written)
+import Desugar.Stable (clear_stable)
 import Primitives (primitive_signatures, primitive_names)
 import Data.List (map, filter, sort_by, filter_map)
 import Data.Foldable (length, any)
@@ -40,10 +44,13 @@ fn check_source(
   mode : ReportMode
 ) : Report ! {FileSystem, Refusal} =
   let items = or_reject(parse_source_items(text))
-  if mode == EmitConfig then
-    manifest(file, lib, text, items, false)
-  else
-    check_items((file, text), lib, items, mode)
+  match mode of
+    EmitConfig => manifest(file, lib, text, items, false)
+    ConfigProfile(entry, format, _, _, _) =>
+      let wrapped = or_reject(profile_source(items, text, entry, format))
+      let encoding = or_reject(parse_source_items(wrapped))
+      check_items((file, text), lib, encoding, mode)
+    _ => check_items((file, text), lib, items, mode)
 
 fn manifest(file, lib, text, items, save) =
   or_reject(entry_declared(items))
@@ -52,6 +59,11 @@ fn manifest(file, lib, text, items, save) =
 
 fn check_items(file, lib : Search, items, mode) =
   check_inputs(file, lib, items, mode, false)
+
+fn written_data(text) =
+  match parse_written(text) of
+    Ok(decls) => clear_stable(decls)
+    Err(_) => []
 
 fn check_inputs(file, lib : Search, items, mode, save) =
   let prelude = "{lib.library}/prelude.pr"
@@ -67,6 +79,27 @@ fn check_inputs(file, lib : Search, items, mode, save) =
   let deps = or_reject(read_sources(file, lib, items, base))
   let checked_mode =
     match mode of
+      ConfigProfile(entry, format, budget, _, _) =>
+        let libs = set_from_list(map(\(m) -> m.path, deps.library))
+        let local =
+          filter(\(part) -> let (key, _, _) = part in not(set_member(key, libs)), deps.files)
+        let files = map(
+            \((key, _, source)) -> "{framed(key)}{framed(blake3(source))}",
+            local,
+          )
+        let inputs = str_join("", sort_by(\(a, b) -> cmp(a, b), files))
+        let recipe = blake3(
+            "prism-config-source-v1{library_pin}{framed(entry)}{framed(snd(file))}{inputs}",
+          )
+        let rows =
+          map(\((key, _, source)) -> (key, written_data(source)), local)
+        ConfigProfile(
+            entry,
+            format,
+            budget,
+            recipe,
+            shape_rows(written_data(snd(file)), rows),
+          )
       SemanticBundle(_, _) =>
         let libs = set_from_list(map(\(m) -> m.path, deps.library))
         let hashes = filter_map(
@@ -121,6 +154,8 @@ fn print_primitives() =
 
 let reports : List((String, ReportMode)) =
   [
+      ("semantic-index", SemanticIndex(false)),
+      ("semantic-objects", SemanticIndex(true)),
       ("semantic-bundle", SemanticBundle([], [])),
       ("parse", ParseOnly),
       ("infer", ShowTypes),
@@ -130,18 +165,20 @@ let reports : List((String, ReportMode)) =
       ("core-coverage", CoreCoverage),
       ("trace", EmitTrace),
       ("optimized", EmitOptimized),
-      ("sites", AllocationSites(Standard, true)),
-      ("sites-general", AllocationSites(Standard, false)),
-      ("machine", EmitMachine(Standard, true, false)),
-      ("machine-general", EmitMachine(Standard, false, false)),
-      ("machine-save", EmitMachine(Standard, true, true)),
-      ("machine-save-general", EmitMachine(Standard, false, true)),
-      ("native", EmitNative(Standard, true, true)),
-      ("lowered", EmitNative(Standard, true, false)),
-      ("lowered-general", EmitNative(Standard, false, false)),
+      ("sites", AllocationSites(Standard, Fast)),
+      ("sites-general", AllocationSites(Standard, Stepwise)),
+      ("machine", EmitMachine(Standard, Fast, false)),
+      ("machine-general", EmitMachine(Standard, Stepwise, false)),
+      ("machine-save", EmitMachine(Standard, Fast, true)),
+      ("machine-save-general", EmitMachine(Standard, Stepwise, true)),
+      ("native", EmitNative(Standard, Fast, true)),
+      ("lowered", EmitNative(Standard, Fast, false)),
+      ("lowered-bounded", EmitNative(Standard, Bounded, false)),
+      ("lowered-general", EmitNative(Standard, Stepwise, false)),
       ("check", CheckOnly),
-      ("native-general", EmitNative(Standard, false, true)),
+      ("native-general", EmitNative(Standard, Stepwise, true)),
       ("config", EmitConfig),
+      ("observe", ObserveEntry),
     ]
 
 fn is_report(command : String) = any(\(p) -> fst(p) == command, reports)
@@ -172,7 +209,7 @@ fn test_module(file, lib, roots : List(String), mode) =
         Err(report.text)
 
 let usage : String =
-  "usage: prism-in-prism [parse|check|infer|coverage|schemes|core|core-coverage|trace|optimized|lowered|lowered-general|native|native-general|config [--lib DIR [--root DIR]...]] FILE.pr"
+  "usage: prism-in-prism [parse|check|infer|coverage|schemes|core|core-coverage|trace|optimized|lowered|lowered-bounded|lowered-general|native|native-general|config [--lib DIR [--root DIR]...]] FILE.pr"
 
 -- The package directories named before the entry file, in search order.
 fn package_roots(rest : List(String)) : Option((List(String), String)) =
@@ -192,18 +229,32 @@ fn test_suite(lib : String, rest : List(String), mode) =
         Ok(output) => print(output)
         Err(message) => report_failure("{file}: {message}")
 
+fn convention(fast : Bool) =
+  if fast then
+    Fast
+  else
+    Stepwise
+
 fn configured(cmd, level, lib, rest) =
   if cmd == "machine-tests" || cmd == "machine-tests-general" then
-    test_suite(lib, rest, EmitMachine(level, cmd == "machine-tests", false))
+    test_suite(
+        lib,
+        rest,
+        EmitMachine(level, convention(cmd == "machine-tests"), false),
+      )
   elif cmd == "test-suite" || cmd == "test-suite-general" then
-    test_suite(lib, rest, EmitNative(level, cmd == "test-suite", false))
+    test_suite(
+        lib,
+        rest,
+        EmitNative(level, convention(cmd == "test-suite"), false),
+      )
   else
     let Some((dirs, path)) = package_roots(rest) else report_failure(usage)
     let mode =
       match report_mode(cmd) of
-        EmitMachine(_, fast, save) => EmitMachine(level, fast, save)
-        EmitNative(_, fast, save) => EmitNative(level, fast, save)
-        AllocationSites(_, fast) => AllocationSites(level, fast)
+        EmitMachine(_, route, save) => EmitMachine(level, route, save)
+        EmitNative(_, route, save) => EmitNative(level, route, save)
+        AllocationSites(_, route) => AllocationSites(level, route)
         EmitCore => EmitSelected(level)
         _ => report_failure(usage)
     process_file(path, Some(Search(lib, dirs)), mode)
@@ -264,6 +315,14 @@ fn default_library() =
 
 fn main() =
   match args() of
+    cmd :: entry :: format :: steps :: flag :: lib :: rest if cmd == "config-profile" && flag == "--lib" =>
+      let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
+      let Some(budget) = parse_int(steps) else report_failure(usage)
+      process_file(
+          file,
+          Some(Search(lib, dirs)),
+          ConfigProfile(entry, format, budget, "", []),
+        )
     cmd :: candidate :: flag :: lib :: rest if cmd == "semantic-candidate" && flag == "--lib" =>
       let Some((dirs, file)) = package_roots(rest) else report_failure(usage)
       if not(file_exists(candidate)) then
@@ -292,7 +351,7 @@ fn main() =
         Some(level) => configured(cmd, level, lib, rest)
         None => report_failure(usage)
     cmd :: flag :: lib :: rest if cmd == "test-suite" && flag == "--lib" =>
-      test_suite(lib, rest, EmitNative(Standard, true, false))
+      test_suite(lib, rest, EmitNative(Standard, Fast, false))
     [flag] if flag == "--primitives" => print_primitives()
     [path] => process_file(path, None, ShowTypes)
     [command, path] if is_report(command) =>

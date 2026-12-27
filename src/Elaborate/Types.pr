@@ -30,7 +30,7 @@ pub fn checked_term(body : CheckedBody, rows : List(Int)) : Term =
       body.body
     else
       retyped(\(ty) -> apply_v(sub, ty), body.body)
-  specialize_terms(info.lets, term)
+  specialize_terms(term)
 
 -- | Non-lambda lets are evaluated once. Recover the concrete use of any
 -- locally generalized payload (for example a phantom namespace).
@@ -107,26 +107,21 @@ fn apply_term(s : Subst, t : Term) : Term =
 
 -- Core binds row variables only at a declaration, so a row generalized
 -- at a local binding takes the row of its use, or closes when unused.
-fn specialize_terms(lets : List((String, Scheme)), t : Term) : Term =
-  let children = map(\(child) -> specialize_terms(lets, child), t.children)
+fn specialize_terms(t : Term) : Term =
+  let children = map(specialize_terms, t.children)
   match (t.expr.node, children) of
     (ELet(key, _, _), [rhs, body]) =>
       let once =
         match rhs.expr.node of
           ELam(_, _) => false
           _ => true
-      { t | children = [specialize_let(key, lets, once, (rhs, body)), body] }
+      { t | children = [specialize_let(key, once, (rhs, body)), body] }
     _ => { t | children = children }
 
-fn specialize_let(
-  key : String,
-  lets : List((String, Scheme)),
-  once : Bool,
-  parts : (Term, Term)
-) =
+fn specialize_let(key : String, once : Bool, parts : (Term, Term)) =
   let (rhs, body) = parts
-  match filter(\(p) -> fst(p) == key, lets) of
-    [(_, scheme)] if not(is_nil(scheme.rowvars)) || once && not(is_nil(scheme.tyvars)) =>
+  match rhs.scheme of
+    Some(scheme) if not(is_nil(scheme.rowvars)) || once && not(is_nil(scheme.tyvars)) =>
       let types =
         if once then
           scheme.tyvars

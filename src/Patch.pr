@@ -1,13 +1,15 @@
 -- | Semantic proposals can be authored from checked project identities.
--- Semantic stages are rejudged against live sources on commit. Legacy
--- name-index patches retain their separate store contract.
+-- Apply and commit both require judgment against the live semantic namespace.
 import Semantic.Namespace (Artifact, Project, artifacts, namespace_root)
 import Store.Project (refresh)
 import Tool.Candidate (candidate)
 import Data.Graph (graph_reachable, graph_reverse)
 import Store.Index (Index, open_index)
 import Store.Object (scheme, valid_digest)
-import Store.Transaction (within, put, set_ref, remove_ref, get_ref, get_object)
+import Store.Transaction (
+  within, put, set_ref, remove_ref, get_ref, get_object, replace_durable,
+  forget_journal, flush_generation
+)
 import Refusal (Refusal, reject, or_reject)
 import Json (Json, JObj, JStr, JArr, JNull, encode, decode)
 import Syntax.Ast (..)
@@ -27,7 +29,6 @@ import Data.Map (
 import Data.String (str_slice, str_join, starts_with, trim)
 import Filesystem (Fs, FsError, read_text, explain)
 import Path (path)
-import Tool.Atomic (write_text_atomic)
 
 let newline = 10
 
@@ -52,14 +53,6 @@ let names_scheme = "prism-store-names-v1"
 let fetch_format = "prism-patch-store-fetch-v1"
 
 let impact_format = "prism-patch-store-impact-v1"
-
-let report_format = "prism-patch-store-report-v1"
-
-let report_domain = "prism-patch-store-report-address-v1"
-
-let stage_format = "prism-patch-store-stage-v1"
-
-let stage_domain = "prism-patch-store-stage-address-v1"
 
 let head_ref_domain = "prism-patch-store-head-ref-v1"
 
@@ -445,15 +438,14 @@ pub fn impact(root : String, name : String) =
       ("importers", importers(index, target)),
     ])))
 
--- | A patch that replaces the named definition with the one in `replacement`.
-pub fn create(root : String, name : String, replacement : String) =
+-- | A name lookup is a hint only. Require a matching checked target.
+pub fn create(root : String, entry : String, name : String, replacement : String) =
   let index = or_reject(open_index(root))
-  proposal(
-      name,
-      replacement,
-      pin(names_scheme, names_digest(root)),
-      pin(scheme, bound(index, name)),
-    )
+  let project = artifacts(or_reject(candidate(entry, read_source(entry))))
+  let target = selected(project, name)
+  if target.address /= bound(index, name) then
+    refuse("stale-target", name)
+  semantic_proposal(name, replacement, namespace_root(project), target.address)
 
 -- | Author against a semantic namespace supplied by a reference fetch.
 -- Check the local identity and source term independently. The receiving
@@ -504,42 +496,11 @@ fn stage_ref(key : String) : String =
 fn head_ref(key : String) : String =
   "patch-head-{address(head_ref_domain, key)}"
 
-fn stored(root : String, tag : String, domain : String, h : String) =
-  verified(tag, domain, parsed_json(string_of_buf(get_object(root, h))))
-
--- A commit made here does not refresh the store, so a second patch to the
--- same file would be judged against identities the source no longer has.
-fn fresh_store(root : String, key : String, names : String) =
-  match get_ref(root, head_ref(key)) of
-    None => ()
-    Some(h) =>
-      let raw = parsed_json(string_of_buf(get_object(root, h)))
-      if text_at(raw, "format") == semantic_stage then
-        refuse("stale-store", "use the committed generation")
-      let prior = member(verified(stage_format, stage_domain, raw), "report")
-      if text_at(member(prior, "store_names"), "digest") == names then
-        refuse(
-            "stale-store",
-            "the store predates the last committed patch, rebuild it first",
-          )
-
-fn judged(recheck, before : Json, after : Json, result : String) =
-  if text_at(before, "digest") == text_at(after, "digest") then
-    "digest-identical"
-  else
-    match recheck(result) of
-      Ok(_) => "rechecked"
-      Err(msg) => refuse("recheck-failed", msg)
-
 -- | Judge a patch against the file at `entry` and stage the result. `key`
 -- is the file's canonical path. Nothing outside the store changes.
-pub fn apply(
-  root : String,
-  entry : String,
-  key : String,
-  artifact : String,
-  recheck
-) =
+pub fn apply(root : String, entry : String, key : String, artifact : String) =
+  if file_exists(journal(root, key)) then
+    refuse("pending-commit", "retry commit or discard the interrupted stage")
   let patch = checked_patch(parsed_json(artifact))
   let tag = text_at(member(patch, "base_namespace"), "scheme")
   if tag == scheme then
@@ -548,54 +509,11 @@ pub fn apply(
     if read_source(entry) /= source then
       refuse("stale-source", "source changed during judgment")
     stage_judgment(root, key, judgment)
-  elif tag == names_scheme then
-    apply_frozen(root, entry, key, patch, recheck)
   else
-    refuse("foreign-artifact", "unknown namespace scheme")
-
-fn apply_frozen(root, entry, key, patch, recheck) =
-  let index = or_reject(open_index(root))
-  let term = member(patch, "replacement")
-  let name = text_at(term, "name")
-  let names = names_digest(root)
-  let base = member(patch, "base_namespace")
-  let target = text_at(member(patch, "target"), "digest")
-  if (text_at(base, "scheme") == names_scheme && text_at(base, "digest") /= names) then
-    refuse("stale-namespace", "the store changed after the patch was created")
-  elif bound(index, name) /= target then
     refuse(
-        "stale-target",
-        "definition `{name}` no longer has the patched identity",
+        "foreign-artifact",
+        "recreate this patch against a semantic namespace",
       )
-  else
-    fresh_store(root, key, names)
-    let source = read_source(entry)
-    let before = extract_term(source, name)
-    let result = replace_term(source, term)
-    let evidence = judged(recheck, before, term, result)
-    let report = sealed(report_format, report_domain, [
-        ("patch", JStr(text_at(patch, "digest"))),
-        ("store_names", pin(names_scheme, names)),
-        ("target", pin(scheme, target)),
-        ("name", JStr(name)),
-        ("term_digest_before", JStr(text_at(before, "digest"))),
-        ("term_digest_after", JStr(text_at(term, "digest"))),
-        ("evidence", JStr(evidence)),
-        ("importer_cone", importers(index, target)),
-      ])
-    let stage = sealed(stage_format, stage_domain, [
-        ("source_digest", JStr(address(source_domain, source))),
-        ("patch", patch),
-        ("result_source", JStr(result)),
-        ("report", report),
-      ])
-    let digest = text_at(stage, "digest")
-    within(root) fn(txn)
-      let held =
-        put(txn, text_at(report, "digest"), buf_of_string(encode(report)))
-      let full = put(held, digest, buf_of_string(encode(stage)))
-      set_ref(full, stage_ref(key), digest)
-    encode(report)
 
 -- Rust's addressed records use declaration order for the hash and the
 -- stored bytes. The CLI's JSON view sorts keys independently.
@@ -761,29 +679,89 @@ fn stage_judgment(root, key, j : Judgment) =
   within(root) fn(txn)
     let held = put(txn, j.report.digest, buf_of_string(j.report.wire))
     let full = put(held, j.stage.digest, buf_of_string(j.stage.wire))
-    set_ref(full, stage_ref(key), j.stage.digest)
+    match get_ref(root, stage_ref(key)) of
+      Some(current) if current /= j.stage.digest =>
+        refuse("pending-stage", "commit or discard the existing stage first")
+      _ => set_ref(full, stage_ref(key), j.stage.digest)
   encode(parsed_json(j.report.wire))
 
-fn commit_judgment(root, entry, key, stage : Json) =
-  let source = read_source(entry)
+-- The record contains no destination paths. Always derive them from the
+-- command and check its original bytes against the recomputed stage.
+fn journal(root : String, key : String) =
+  "{root}/index/pending-{stage_ref(key)}"
+
+fn replace_file(name, text) =
+  let Ok(p) = path(name) else refuse("io", "invalid source path")
+  replace_durable(p, text)
+
+fn pending(root, key) =
+  let file = journal(root, key)
+  if not(file_exists(file)) then
+    None
+  else
+    let record = parsed_json(read_source(file))
+    if text_at(record, "format") /= "prism.patch-recovery/1" then
+      refuse("invalid-journal", "unknown recovery format")
+    Some((text_at(record, "stage"), text_at(record, "original")))
+
+fn read_stage(root, digest) =
+  let raw = parsed_json(string_of_buf(get_object(root, digest)))
+  if text_at(raw, "format") /= semantic_stage then
+    refuse("foreign-artifact", "discard this stage and apply a semantic patch")
+  raw
+
+fn checked_judgment(entry, h, stage, source) =
   if (address(source_domain, source) /= text_at(stage, "source_digest")) then
     refuse("stale-source", "source changed after judgment")
   let patch = checked_patch(member(stage, "patch"))
   let j = semantic_judgment(source, patch, entry)
-  let h = staged(root, key)
   if (j.stage.digest /= h || encode(parsed_json(j.stage.wire)) /= encode(stage)) then
     refuse(
         "non-deterministic-judgment",
         "the stage and recomputed evidence differ",
       )
-  let _generation =
-    refresh("{root}/generations", j.project.definitions, j.namespace)
-  if read_source(entry) /= source || staged(root, key) /= h then
-    refuse("stale-source", "source or stage changed during judgment")
-  let Ok(p) = path(entry) else refuse("io", "invalid source path")
-  sure(write_text_atomic(p, j.result))
-  within(root) fn(txn)
-    remove_ref(set_ref(txn, head_ref(key), h), stage_ref(key))
+  j
+
+fn commit_judgment(
+  root : String,
+  entry : String,
+  key : String,
+  recovery : Option((String, String))
+) =
+  let (h, source, recovering) =
+    match recovery of
+      None => (staged(root, key), read_source(entry), false)
+      Some((digest, original)) => (digest, original, true)
+  let stage = read_stage(root, h)
+  let live = read_source(entry)
+  let j = checked_judgment(entry, h, stage, source)
+  if live /= source && (not(recovering) || live /= j.result) then
+    refuse("stale-source", "source changed during recovery")
+  let file = journal(root, key)
+  match get_ref(root, stage_ref(key)) of
+    None =>
+      if (not(recovering)
+          || get_ref(root, head_ref(key)) /= Some(h)
+          || live /= j.result) then
+        refuse("stale-stage", "head does not match interrupted publication")
+    Some(current) =>
+      if current /= h then
+        refuse("stale-stage", "another stage is pending")
+      let dir =
+        refresh("{root}/generations", j.project.definitions, j.namespace)
+      flush_generation(dir)
+      if not(recovering) then
+        replace_file(file, encode(JObj(tagged("prism.patch-recovery/1", [
+            ("stage", JStr(h)),
+            ("original", JStr(source)),
+          ]))))
+      if read_source(entry) /= live || staged(root, key) /= h then
+        refuse("stale-source", "source or stage changed during judgment")
+      if live /= j.result then
+        replace_file(key, j.result)
+      within(root) fn(txn)
+        remove_ref(set_ref(txn, head_ref(key), h), stage_ref(key))
+  forget_journal(file)
   encode(JObj(tagged(commit_format, [
       ("stage", JStr(h)),
       ("path", JStr(entry)),
@@ -795,52 +773,24 @@ fn staged(root : String, key : String) =
     Some(h) => h
     None => refuse("no-staged-patch", "this source has no staged patch")
 
--- | Publish the staged result over the file at `entry`, then record it as
--- the head of the file's patch lineage and drop the stage ref.
-pub fn commit(root : String, entry : String, key : String, recheck) =
-  let digest = staged(root, key)
-  let raw = parsed_json(string_of_buf(get_object(root, digest)))
-  if text_at(raw, "format") == semantic_stage then
-    commit_judgment(root, entry, key, raw)
-  else
-    commit_frozen(root, entry, key, digest, recheck)
+-- | Retrying a commit rechecks both programs even after source replacement.
+pub fn commit(root : String, entry : String, key : String) =
+  commit_judgment(root, entry, key, pending(root, key))
 
-fn commit_frozen(root, entry, key, digest, recheck) =
-  let stage = stored(root, stage_format, stage_domain, digest)
-  let patch = checked_patch(member(stage, "patch"))
-  if (text_at(member(patch, "base_namespace"), "scheme") /= names_scheme) then
-    refuse("foreign-artifact", "semantic stages require rejudgment")
-  let source = read_source(entry)
-  let result = text_at(stage, "result_source")
-  if (address(source_domain, source) /= text_at(stage, "source_digest")) then
-    refuse(
-        "stale-source",
-        "the source changed after the patch was judged; fetch and apply again",
-      )
-  elif (replace_term(source, member(member(stage, "patch"), "replacement"))
-      /= result) then
-    refuse(
-        "non-deterministic-judgment",
-        "the staged result is not reproducible",
-      )
-  else
-    match recheck(result) of
-      Err(msg) => refuse("recheck-failed", msg)
-      Ok(_) =>
-        match path(entry) of
-          Err(_) => refuse("io", "invalid path {entry}")
-          Ok(p) =>
-            sure(write_text_atomic(p, result))
-            within(root) fn(txn)
-              remove_ref(set_ref(txn, head_ref(key), digest), stage_ref(key))
-            encode(JObj(tagged(commit_format, [
-                ("stage", JStr(digest)),
-                ("path", JStr(entry)),
-                ("report", member(stage, "report")),
-              ])))
-
--- | Drop the staged patch of a file. The stage object stays in the store.
-pub fn discard(root : String, key : String) =
+-- | Roll back an interrupted replacement only while its stage still owns
+-- the source. A committed head and subsequent user edits are never undone.
+pub fn discard(root : String, entry : String, key : String) =
   let digest = staged(root, key)
+  match pending(root, key) of
+    None => ()
+    Some((h, original)) =>
+      if h /= digest then
+        refuse("stale-stage", "another stage is pending")
+      if read_source(entry) /= original then
+        let j = checked_judgment(entry, h, read_stage(root, h), original)
+        if read_source(entry) /= j.result then
+          refuse("stale-source", "cannot discard over an edited file")
+        replace_file(key, original)
+      forget_journal(journal(root, key))
   within(root, \(txn) -> remove_ref(txn, stage_ref(key)))
   encode(JObj(tagged(discard_format, [("discarded", JStr(digest))])))

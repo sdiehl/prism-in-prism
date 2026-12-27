@@ -3,4 +3,19 @@
 set -eu
 bin=$(CDPATH='' cd -P "${0%/*}" && pwd)
 export PRISM_HOME="${PRISM_HOME:-${bin%/*}}"
+case "${1-} ${2-}" in
+    "store gc")
+        root=${PRISM_STORE_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/prism/store}
+        for arg do
+            if [ "$arg" = --dry-run ]; then exec "$bin/compiler" "$@"; fi
+        done
+        if [ -f "$root/VERSION" ] && [ ! -L "$root" ]; then
+            mkdir -p "$root/index"
+            exec "$bin/store-host" lock "$root/index" "$bin/compiler" "$@"
+        fi ;;
+    "patch apply"|"patch commit"|"patch discard")
+        if [ "$#" -ge 4 ] && [ -d "$3/index" ]; then
+            exec "$bin/store-host" lock "$3/index" "$bin/compiler" "$@"
+        fi ;;
+esac
 exec "$bin/compiler" "$@"

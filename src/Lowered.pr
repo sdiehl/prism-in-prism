@@ -1,5 +1,5 @@
 -- | The portable word ABI after effect lowering.
-import Data.List (foldl)
+import Data.List (foldl, map)
 import Data.Set (set_delete, set_empty, set_insert, set_union, set_to_list)
 
 -- | Names of captured locals follow lexical scope, in spelling order.
@@ -40,6 +40,7 @@ pub type Action
   | Initialize(Atom, Atom)
   | Recycle(String, Atom, Action)
   | Rebuild(String, Atom)
+  deriving (Plate)
 
 -- | A lifted function receives captures before ordinary arguments.
 pub type Entry = Entry { name: String, params: List(String), body: Action }
@@ -83,6 +84,12 @@ pub type Program = Program {
   applications: List(Int),
   strings: List((String, Int))
 }
+
+-- | Rewrite every body and leave signatures and identities alone.
+pub fn map_bodies(rewrite : (Action) -> Action, p : Program) : Program =
+  let entries = map(\(f : Entry) -> { f | body = rewrite(f.body) }, p.entries)
+  let lifted = map(\(f : Lifted) -> { f | body = rewrite(f.body) }, p.lambdas)
+  { p | entries = entries, lambdas = lifted }
 
 -- | Physical evidence available before ownership. An arbitrary local
 -- can contain a pointer even when it was used in integer arithmetic.

@@ -8,6 +8,10 @@ import LLVM.Builder (..)
 import LLVM.Intrinsic (..)
 import LLVM.Vector (fcmp)
 import Backend.ABI (Context, word, invoke_name)
+import Runtime.Primitive (
+  select_primitive, CallWords, CallSmall, CallDouble, RandomWord, CountWord,
+  NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
+)
 import Data.List (map, zip_with)
 import Data.Map (map_lookup)
 import Refusal (or_reject)
@@ -144,11 +148,6 @@ fn int_op(c, op, x, y) =
     let b = icmp(predicate(op), order, word(0))
     retag(build(Convert(ZExt, b, i64)))
 
-fn consuming(c, name, x) =
-  let result = invoke_name(c, name, [x])
-  release(x)
-  result
-
 let hardware =
   [
       ("AbsFloat", AbsF),
@@ -169,64 +168,40 @@ pub fn math_declarations() =
 fn unary(op, value) =
   call(intrinsic_signature(op), Global(intrinsic_name(op)), [value])
 
-fn float_primitive(c : Context, op, x) =
-  if op == "ToFloat" then
-    float_out(c, build(Convert(SIToFP, build(Binary(AShr, x, word(1))), F64)))
-  else
-    let f = float_in(c, x)
-    if op == "Truncate" || op == "FloorToInt" || op == "CeilToInt" then
-      let rounded =
-        if op == "FloorToInt" then
-          unary(FloorF, f)
-        elif op == "CeilToInt" then
-          unary(CeilF, f)
-        else
-          f
-      invoke_name(c, "prism_int_of_long", [unary(SaturateI64, rounded)])
-    else
-      match assoc_get(hardware, op) of
-        Some(kind) => float_out(c, unary(kind, f))
-        None =>
-          match map_lookup(op, c.layout.math) of
-            None => invalid_ir("unsupported primitive {op}")
-            Some(symbol) => float_out(c, invoke_name(c, symbol, [f]))
-
--- | Call primitives according to their runtime ownership contracts.
+-- | Emit the selected word operation before consuming its borrowed input.
 pub fn primitive(c : Context, op : String, xs : List(Value)) : Value ! {Build} =
-  match xs of
-    [_] if op == "Fatal" => invoke_name(c, "prism_fatal", xs)
-    [n] if op == "ErrorInt" =>
-      invoke_name(c, "prism_error_int", [build(Binary(AShr, n, word(1)))])
-    [] if op == "Rand" => retag(invoke_name(c, "prism_prim_rand", []))
-    [seed] if op == "Srand" =>
-      invoke_name(c, "prism_srand", [build(Binary(AShr, seed, word(1)))])
-    [] if op == "PrintNl" => invoke_name(c, "prism_print_nl", [])
-    [] if op == "ReadInt" => invoke_name(c, "prism_prim_read_int", [])
-    [] if op == "ReadLine" => invoke_name(c, "prism_prim_read_line", [])
-    [x] if op == "Print" || op == "PrintS" => consuming(c, "prism_print_int", x)
-    [x] if op == "PrintF" =>
-      let r = invoke_name(c, "prism_print_float", [
-          invoke_name(c, "prism_unbox", [x]),
-        ])
-      release(x)
-      r
-    [x] if op == "NegFloat" =>
-      let r = float_out(c, build(NegFloat(float_in(c, x))))
-      release(x)
-      r
-    [x] if op == "Dup" => count_word(retain_name, x)
-    [x] if op == "Drop" => count_word(release_name, x)
-    [_] if op == "RefNew" => invoke_name(c, "prism_ref_new", xs)
-    [x] if op == "RefGet" => consuming(c, "prism_ref_get", x)
-    [cell, _] if op == "RefSet" =>
-      let r = invoke_name(c, "prism_ref_set", xs)
-      release(cell)
-      r
-    [x] =>
-      let r = float_primitive(c, op, x)
-      release(x)
-      r
-    _ => invalid_ir("unsupported primitive {op}")
+  let (step, consumed) = select_primitive(op, xs)
+  let result =
+    match step of
+      CallWords(name, args) => invoke_name(c, name, args)
+      CallSmall(name, n) =>
+        invoke_name(c, name, [build(Binary(AShr, n, word(1)))])
+      CallDouble(name, n) =>
+        invoke_name(c, name, [invoke_name(c, "prism_unbox", [n])])
+      RandomWord => retag(invoke_name(c, "prism_prim_rand", []))
+      CountWord(name, n) => count_word(name, n)
+      NegDouble(n) => float_out(c, build(NegFloat(float_in(c, n))))
+      ToInteger(mode, n) =>
+        let f = float_in(c, n)
+        let rounded =
+          match mode of
+            TowardZero => f
+            Downward => unary(FloorF, f)
+            Upward => unary(CeilF, f)
+        invoke_name(c, "prism_int_of_long", [unary(SaturateI64, rounded)])
+      MathFunction(key, n) =>
+        let f = float_in(c, n)
+        match assoc_get(hardware, key) of
+          Some(kind) => float_out(c, unary(kind, f))
+          None =>
+            match map_lookup(key, c.layout.math) of
+              None => invalid_ir("unsupported primitive {op}")
+              Some(symbol) => float_out(c, invoke_name(c, symbol, [f]))
+      Unsupported => invalid_ir("unsupported primitive {op}")
+  match consumed of
+    None => ()
+    Some(value) => release(value)
+  result
 
 fn adapt(c, mode, x) =
   match mode of

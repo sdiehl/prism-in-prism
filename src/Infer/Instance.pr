@@ -13,12 +13,11 @@ import Syntax.Source (Span)
 import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
-  want_t1_binding, want_instance, Global, Bound, Mutable, EnvEntry, BValue,
-  BPending, BGlobals, BPublished, BOperation, BInstance, string_member, Goal
+  ClassScope, class_items, want_t1_binding, want_instance, Global, Bound,
+  Mutable, EnvEntry, BValue, BPending, BGlobals, BPublished, BOperation,
+  BInstance, string_member, Goal
 )
-import Infer.Annotation (
-  tyname_get, nominal_name, ty_of, binder_index, tyvars_of
-)
+import Infer.Annotation (nominal_name, ty_of, binder_index, tyvars_of)
 
 -- | Facts recorded while checking an expression.
 pub type Evidence
@@ -112,7 +111,7 @@ pub type Inferred = Inferred {
   cells: List(CellInfo),
   aliases: List(Alias),
   nodes: List((Sp(Expr), VTy)),
-  lets: List((String, Scheme)),
+  lets: Map(Int, Scheme),
   scheme: Scheme,
   predicates: List(Goal),
   qualified: List(Goal),
@@ -279,7 +278,7 @@ fn match_head(
 ) : Option(List((String, VTy))) ! {Fresh} =
   match (head, arg) of
     (TyVar(x), t) =>
-      match tyname_get(x, names) of
+      match assoc_get(names, x) of
         None => Some(Cons((x, t), names))
         Some(u) =>
           if t == u then
@@ -348,7 +347,7 @@ pub fn parents(items : List(Item), key : String) : List(String) @ bounded_stack 
 
 -- | Obtain superclass evidence from a subclass dictionary.
 pub fn project(
-  items : List(Item),
+  items : ClassScope,
   from : String,
   to : String,
   dict : String,
@@ -359,13 +358,13 @@ pub fn project(
   elif string_member(from, seen) then
     None
   else
-    project_parents(items, parents(items, from), to, dict, (
+    project_parents(items, parents(class_items(items, from), from), to, dict, (
         Cons(from, seen),
         0,
       ))
 
 fn project_parents(
-  items : List(Item),
+  items : ClassScope,
   supers : List(String),
   to : String,
   dict : String,
@@ -384,7 +383,7 @@ fn project_parents(
         None => project_parents(items, rest, to, dict, (seen, i + 1))
 
 fn assumption(
-  items : List(Item),
+  items : ClassScope,
   goal : Goal,
   given_goals : List(Goal),
   i : Int
@@ -419,7 +418,7 @@ let instance_depth_limit = 32
 
 -- | Resolve a class goal and its prerequisites.
 pub fn solve_goal(
-  items : List(Item),
+  items : ClassScope,
   assumptions : List(Goal),
   goal : Goal,
   seen : List(Goal)
@@ -446,20 +445,21 @@ pub fn solve_goal(
             _ => solve_instance(items, assumptions, goal, seen)
 
 fn solve_instance(
-  items : List(Item),
+  items : ClassScope,
   assumptions : List(Goal),
   goal : Goal,
   seen : List(Goal)
 ) : String ! {Fresh, TcFail} =
+  let group = class_items(items, goal.cls)
   instance_evidence(
       items,
       assumptions,
       (goal, seen),
-      select_instance(items, goal, candidates(items, goal)),
+      select_instance(group, goal, candidates(group, goal)),
     )
 
 fn instance_evidence(
-  items : List(Item),
+  items : ClassScope,
   assumptions : List(Goal),
   wanted : (Goal, List(Goal)),
   choices : List((String, List(Goal)))
@@ -469,7 +469,7 @@ fn instance_evidence(
     [(name, context)] =>
       let supers = map(
           \(cls) -> Goal { cls = cls, arg = goal.arg },
-          parents(items, goal.cls),
+          parents(class_items(items, goal.cls), goal.cls),
         )
       let args = solve_goals(
           items,
@@ -483,19 +483,22 @@ fn instance_evidence(
 
 -- A named instance answers its goal without the search choosing one.
 fn selected_goals(
-  items : List(Item),
+  items : ClassScope,
   assumptions : List(Goal),
   picks : List((Goal, String))
 ) : List(String) ! {Fresh, TcFail} =
   match picks of
     [] => []
     (goal, name) :: rest =>
-      let named = filter(\(pair) -> fst(pair) == name, candidates(items, goal))
+      let named = filter(
+          \(pair) -> fst(pair) == name,
+          candidates(class_items(items, goal.cls), goal),
+        )
       let d = instance_evidence(items, assumptions, (goal, []), named)
       Cons(d, selected_goals(items, assumptions, rest))
 
 fn solve_goals(
-  items : List(Item),
+  items : ClassScope,
   assumptions : List(Goal),
   goals : List(Goal),
   seen : List(Goal)
@@ -526,7 +529,7 @@ pub fn insert_use(u : Use, uses : List(Use)) : List(Use) =
 pub fn prove(
   uses : List(Use),
   assumptions : List(Goal),
-  items : List(Item),
+  items : ClassScope,
   locals : List(String)
 ) : List(Proof) ! {Fresh, Solve(Sol), TcFail} =
   match uses of

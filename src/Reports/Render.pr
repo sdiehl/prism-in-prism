@@ -1,0 +1,57 @@
+-- | Human and machine output share the same checked source ranges.
+import Reports (Problem, Site)
+import Diagnostic (report_error, primary, secondary, plain_report)
+import Data.SourceMap (
+  source_file, line_column, span_of, span_source, source_path, span_start,
+  span_end
+)
+import Data.List (filter)
+import Json (JStr, JInt, JObj, JArr, JNull, encode)
+
+fn label(files : List((String, String, String)), site : Option(Site)) =
+  let Some(at) = site else None
+  let found =
+    filter(\(p) -> match p of { (key, _, _) => key == at.owner }, files)
+  let (_, file, text) :: _ = found else None
+  let source = source_file(file, text)
+  span_of(source, at.range.lo, at.range.hi)
+
+fn position_json(site) =
+  match site of
+    None => JNull
+    Some(span) =>
+      let source = span_source(span)
+      let (line, column) = line_column(source, span_start(span))
+      JObj([
+          ("file", JStr(source_path(source))),
+          ("start", JInt(span_start(span))),
+          ("end", JInt(span_end(span))),
+          ("line", JInt(line)),
+          ("column", JInt(column)),
+        ])
+
+-- | Resolve ranges once. JSON retains its independent public schema.
+pub fn render_problem(p : Problem, files, json) =
+  let here = label(files, p.primary)
+  let there = label(files, p.secondary)
+  if json then
+    encode(JArr([
+        JObj([
+            ("schema", JStr("prism.diagnostic/1")),
+            ("code", JStr(p.code)),
+            ("message", JStr(p.message)),
+            ("primary", position_json(here)),
+            ("secondary", position_json(there)),
+          ]),
+      ]))
+  elif p.code == "check" then
+    p.message
+  else
+    let heading = report_error(p.code, p.message)
+    let marked =
+      match here of
+        None => heading
+        Some(span) => primary(span, "here", heading)
+    match there of
+      None => plain_report(marked)
+      Some(span) => plain_report(secondary(span, "defined here", marked))

@@ -30,10 +30,7 @@ pub fn insert_program(info, p : Program) =
   { p | entries = entries, lambdas = lifted }
 
 -- | Recycle compatible shells after the last use of their previous contents.
-pub fn reuse_program(p : Program) =
-  let entries = map(\(f : Entry) -> { f | body = reuse(f.body) }, p.entries)
-  let lifted = map(\(f : Lifted) -> { f | body = reuse(f.body) }, p.lambdas)
-  { p | entries = entries, lambdas = lifted }
+pub fn reuse_program(p : Program) = map_bodies(reuse, p)
 
 fn check_entry(info, f : Entry) =
   balanced(info, f.params, [], f.body)

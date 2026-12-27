@@ -1,12 +1,14 @@
 -- | Command surface for staged single-declaration patches.
-import Patch (fetch, impact, create, create_from, apply, commit, discard)
-import Filesystem (run_filesystem, write_text, remove_all, explain)
-import Path (path, parent, file_name, join, relative, path_str)
+import Store.Native (native_store, native_impact)
+import Json (JStr, JObj, encode)
+import Patch (
+  extract_term, render, fetch, impact, create, create_from, apply, commit,
+  discard
+)
+import Filesystem (run_filesystem)
 import Refusal (attempt, reject)
 import Tool.Host (utility)
 import Data.String (trim)
-
-let scratch_prefix = "PatchScratch"
 
 -- The stage ref is keyed by the resolved path, as the reference keys it.
 fn settled(file : String) : String =
@@ -19,41 +21,60 @@ fn settled(file : String) : String =
     Ok(s) => trim(s)
     Err(_) => file
 
--- Check a candidate beside the file it would replace, so that its imports
--- and project roots resolve the same way.
-fn beside(file : String, check) =
-  \(text) -> match path(file) of { Err(_) => Err("invalid path {file}"), Ok(p) => match (parent(p), file_name(p)) of { (Some(dir), Some(name)) => let scratch = join(dir, relative(["{scratch_prefix}{name}"])) in match write_text(scratch, text) of { Err(e) => Err(explain(e)), Ok(_) => let verdict = check(path_str(scratch)) in let _gone = remove_all(scratch) in match verdict of { Ok(_) => Ok(()), Err(msg) => Err(msg) } }, _ => Err("invalid path {file}") } }
-
 fn dispatch(
   verb : String,
   root : String,
   file : String,
-  operands : (String, String),
-  check
+  operands : (String, String)
 ) =
-  let (arg, extra) = operands
+  if ((verb == "apply" || verb == "commit" || verb == "discard")
+      && getenv("PRISM_LOCKED_INDEX") /= "{root}/index") then
+    reject("patch writes require a locked store index")
+  let (operand, extra) = operands
   match verb of
-    v if v == "fetch" => fetch(root, file, arg)
-    v if v == "impact" => impact(root, arg)
-    v if v == "create" => create(root, arg, read_file(extra))
-    v if v == "create-from" => create_from(root, file, arg, extra)
-    v if v == "apply" =>
-      apply(root, file, settled(file), read_file(arg), beside(file, check))
-    v if v == "commit" => commit(root, file, settled(file), beside(file, check))
-    v if v == "discard" => discard(root, settled(file))
+    v if v == "fetch" => fetch(root, file, operand)
+    v if v == "impact" && native_store(root) =>
+      encode(
+          JObj(
+              Cons(
+                  ("format", JStr("prism.core-impact/1")),
+                  native_impact(root, operand, None),
+                ),
+            ),
+        )
+    v if v == "impact" => impact(root, operand)
+    v if v == "create" => create(root, file, operand, read_file(extra))
+    v if v == "create-from" => create_from(root, file, operand, extra)
+    v if v == "apply" => apply(root, file, settled(file), read_file(operand))
+    v if v == "commit" => commit(root, file, settled(file))
+    v if v == "discard" => discard(root, file, settled(file))
     _ =>
       reject(
           "expected fetch, impact, create, create-from, apply, commit or discard",
         )
 
--- | Run one patch verb against a store root and a source file. `check`
--- answers whether the source at a path passes the frontend.
+-- | Only return source terms from the same checked generation.
+pub fn fetch_native(root, name, source, live) =
+  attempt() fn
+    let fields = native_impact(root, name, Some(live))
+    let term = extract_term(source, name)
+    encode(
+        JObj(
+            Cons(
+                ("format", JStr("prism.core-fetch/1")),
+                Cons(
+                    ("term", term),
+                    Cons(("rendered", JStr(render(term))), fields),
+                  ),
+              ),
+          ),
+      )
+
+-- | Run one patch verb against a store root and a source file.
 pub fn run_patch(
   verb : String,
   root : String,
   file : String,
-  operands : (String, String),
-  check
+  operands : (String, String)
 ) =
-  attempt() fn
-    run_filesystem(\() -> dispatch(verb, root, file, operands, check))
+  attempt(\() -> run_filesystem(\() -> dispatch(verb, root, file, operands)))

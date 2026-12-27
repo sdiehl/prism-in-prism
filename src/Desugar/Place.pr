@@ -120,6 +120,17 @@ fn settled_pats(ps : List(Sp(Pat)), next : Int) : (List(Sp(Pat)), Int) =
       let (others, last) = settled_pats(rest, after)
       (Cons(first, others), last)
 
+-- | Rewrite the body of a declaration and every binding of its where block.
+pub fn rebodied(rewrite : (Sp(Expr)) -> Sp(Expr), d : Decl) : Decl =
+  Decl {
+    ..d,
+    body = rewrite(d.body),
+    wheres = map(
+        \(w : NamedExpr) -> NamedExpr { ..w, value = rewrite(w.value) },
+        d.wheres,
+      )
+  }
+
 -- | Rewrite every declaration an item holds: its own, or the methods of an
 -- instance.
 pub fn redeclared(rewrite : (Decl) -> Decl, item : Item) : Item =

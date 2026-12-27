@@ -1,6 +1,7 @@
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import Syntax.Walk (expr_children, expr_rebuild)
+import Syntax.Walk (expr_children, expr_rebuild, expr_layer)
+import Control.Rewrite (rw_everywhere)
 import Deriving (derive_items)
 import Desugar.Place (minted_param, redeclared)
 import Desugar.Paths (clear_paths)
@@ -13,11 +14,13 @@ import Data.List (
 import Data.Foldable (any, length, elem)
 
 fn lower_expr(e : Sp(Expr)) : Sp(Expr) =
-  let tree = expr_rebuild(e, map(lower_expr, expr_children(e)))
-  match tree.node of
+  rw_everywhere(expr_layer(), lower_pipe, e)
+
+fn lower_pipe(e : Sp(Expr)) : Option(Sp(Expr)) =
+  match e.node of
     EPipe(value, callee) =>
-      Sp { node = ECall(callee, [value]), span = e.span, synth = true }
-    _ => tree
+      Some(Sp { node = ECall(callee, [value]), span = e.span, synth = true })
+    _ => None
 
 -- A name the source cannot spell, so the binder cannot capture.
 fn sugar_binder(role : String) : String = "@{role}"
@@ -445,7 +448,10 @@ fn bound(e : Sp(Expr)) : List(List(String)) =
   match e.node of
     ELet(n, _, _) | EVarDecl(n, _, _) => [[], [n]]
     ELam(ps, _) =>
-      let names = map(\(p : Param) -> p.name, ps)
+      let names = concat_map(
+          \(p : Param) -> match p.pat of { Some(pat) => pat_binders(pat), None => [p.name] },
+          ps,
+        )
       map(\(_) -> names, expr_children(e))
     EMatch(_, arms) => Cons([], concat_map(arm_bound, arms))
     EHandle(_, arms, _) => Cons([], map(handler_bound, arms))
@@ -461,13 +467,21 @@ fn expand_expr(e : Sp(Expr), cells : List(String)) : Sp(Expr) =
   let inner =
     match e.node of
       EVarDecl(name, value, rest) =>
-        [expand_expr(value, cells), expand_expr(rest, Cons(name, cells))]
-      ELet(name, value, rest) =>
         [
             expand_expr(value, cells),
-            expand_expr(rest, filter(\(c) -> not(c == name), cells)),
+            expand_expr(
+                rest,
+                Cons(name, filter(\(c) -> not(c == name), cells)),
+              ),
           ]
-      _ => map(\(child) -> expand_expr(child, cells), expr_children(e))
+      _ =>
+        match cells of
+          [] => map(\(child) -> expand_expr(child, []), expr_children(e))
+          _ =>
+            map(
+                \(p) -> expand_expr(fst(p), filter(\(c) -> not(elem(c, snd(p))), cells)),
+                zip(expr_children(e), bound(e)),
+              )
   let tree = expr_rebuild(e, inner)
   let at = Span { lo = e.span.lo, hi = e.span.lo }
   match (e.node, tree.node) of

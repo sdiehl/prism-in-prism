@@ -18,9 +18,10 @@ import Data.String (str_join, to_lower)
 import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
-  CtorInfo, index_ctors, Global, EnvEntry, BValue, BScope, BTypes, BOperation,
-  mono, env_put, scope_items, env_put_operation, operation_get, ctor_get,
-  string_member, Goal, type_scope
+  CtorInfo, index_ctors, Global, EnvEntry, BValue, BScope, ClassScope,
+  class_items, scoped, index_classes, BTypes, BOperation, mono, env_put,
+  scope_items, env_put_operation, operation_get, ctor_get, string_member, Goal,
+  type_scope
 )
 import Infer.Annotation (
   AnnotationNames, annotation_scope, item_decls, item_data, names_of_params,
@@ -515,7 +516,7 @@ pub fn instance_issues(
   scope : List(EnvEntry),
   dependencies : List(ModuleSource)
 ) : List(String) ! {Fresh} =
-  let evidence = class_scope(scope, dependencies)
+  let evidence = index_classes(class_scope(scope, dependencies))
   let names = type_scope(scope)
   concat_map(\(i) -> data_issues(i, local, (names, evidence)), items)
 
@@ -619,7 +620,7 @@ fn declares_class(cls : String, item : Item) : Bool =
 fn data_issues(
   i : Item,
   local : List(CtorInfo),
-  known : (List((String, VTy)), List(Item))
+  known : (List((String, VTy)), ClassScope)
 ) : List(String) ! {Fresh} =
   let (names, evidence) = known
   match i of
@@ -629,7 +630,8 @@ fn data_issues(
           derive_classes(ds),
         )
     IInstance { name = name, cls = cls, decls = ds, head = head, .. } =>
-      match (filter(\(c) -> declares_class(nominal_name(cls, names), c), evidence)) of
+      let key = nominal_name(cls, names)
+      match (filter(\(c) -> declares_class(key, c), class_items(evidence, key))) of
         IClass { methods = ms, .. } :: _ =>
           let names = map(\(d) -> d.name, ds)
           let missing = filter(\(m) -> not(string_member(m.name, names)), ms)
@@ -657,10 +659,10 @@ fn class_issues(
   name : String,
   cs : List(Ctor),
   local : List(CtorInfo),
-  evidence : List(Item)
+  evidence : ClassScope
 ) : List(String) ! {Fresh} =
   let (cls, symbol) = derived
-  if not(any(\(i) -> declares_class(symbol, i), evidence)) then
+  if (not(any(\(i) -> declares_class(symbol, i), class_items(evidence, symbol)))) then
     ["unknown class in deriving: {cls}"]
   elif traversal_class(cls) then
     []
@@ -673,7 +675,7 @@ fn check_derived_ctor(
   cls : String,
   name : String,
   local : List(CtorInfo),
-  evidence : List(Item)
+  evidence : ClassScope
 ) : List(String) ! {Fresh} =
   match ctor_get(name, local) of
     None => ["missing constructor {name} for derived {cls}"]
@@ -699,7 +701,7 @@ fn field_issues(
   name : String,
   ty : VTy,
   assumptions : List(Goal),
-  evidence : List(Item)
+  evidence : ClassScope
 ) : List(String) ! {Fresh} =
   handle (solve_goal(evidence, assumptions, Goal { cls = cls, arg = ty }, [])) with
     never tc_abort(err) =>
@@ -747,8 +749,9 @@ pub fn with_instances(
   evidence : List(Item)
 ) : List(EnvEntry) =
   match env of
-    [] => [BScope(evidence)]
-    BScope(items) :: rest => Cons(BScope(append(evidence, items)), rest)
+    [] => [scoped(evidence)]
+    BScope(index) :: rest =>
+      Cons(scoped(append(evidence, index.declarations)), rest)
     entry :: rest => Cons(entry, with_instances(rest, evidence))
 
 -- | A prelude declaration shadows an open import, while qualified calls
@@ -1133,7 +1136,7 @@ pub fn prepare_module(
   let scope = op_env(
       m.items,
       Cons(
-          BScope(
+          scoped(
               append(
                   map(
                       \(i) -> resolved_header(names, i),

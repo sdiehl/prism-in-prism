@@ -2,6 +2,8 @@
 -- version two. Version three adds operation declarations. Version four
 -- gives each declared parameter a kind, so a parameter can stand for a row.
 import Core (..)
+import Core.Contracts (contracts)
+import Data.Index (index_by)
 import Control.Writer (Writer, tell, exec_writer)
 import Data.Name (Name, bound_name, name_id)
 import Data.Foldable (length, elem, any)
@@ -15,12 +17,32 @@ import Json (Json, JInt, JStr, JBool, encode)
 import Syntax.Source (Span)
 import Refusal (Refusal, reject)
 
-fn tag(s : String) = tell(JStr(s))
+-- | Keep identity-bearing positions distinct until rendering. A literal
+-- spelling like "local@1" must never be rewritten as a binder.
+pub type CoreToken
+  = Scalar(Json)
+  | Slot(String, Int)
+  | Target(String)
+  | Nominal(String)
+  | OperationRef(String)
+
+fn literal(j : Json) = tell(Scalar(j))
+
+fn as_json(t : CoreToken) =
+  match t of
+    Scalar(j) => j
+    Slot(prefix, id) => JStr("{prefix}{id}")
+    Target(name) | Nominal(name) | OperationRef(name) => JStr(name)
+
+fn wire(write : () -> Unit ! {Writer(CoreToken)}) =
+  map(as_json, exec_writer(write))
+
+fn tag(s : String) = literal(JStr(s))
 
 fn write_items(
-  write_one : (a) -> Unit ! {Writer(Json)},
+  write_one : (a) -> Unit ! {Writer(CoreToken)},
   xs : List(a)
-) : Unit ! {Writer(Json)} =
+) : Unit ! {Writer(CoreToken)} =
   match xs of
     [] => ()
     x :: rest =>
@@ -28,19 +50,19 @@ fn write_items(
       write_items(write_one, rest)
 
 fn vector(
-  write_one : (a) -> Unit ! {Writer(Json)},
+  write_one : (a) -> Unit ! {Writer(CoreToken)},
   xs : List(a)
-) : Unit ! {Writer(Json)} =
-  tell(JInt(length(xs)))
+) : Unit ! {Writer(CoreToken)} =
+  literal(JInt(length(xs)))
   write_items(write_one, xs)
 
-fn type_name(id : Int) = tag("t{id}")
+fn type_name(id : Int) = tell(Slot("t", id))
 
 -- The nullable is a representation the backend owns: it has a type form of
 -- its own and its two constructors are never declared.
 let wired_nullable : String = "OrNull"
 
-fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
+fn source_type(t : CoreType) : Unit ! {Writer(CoreToken)} =
   match t of
     TUnit => tag("Unit")
     TInt => tag("Int")
@@ -52,7 +74,7 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
     TBool => tag("Bool")
     TNat(n) =>
       tag("Nat")
-      tell(JInt(n))
+      literal(JInt(n))
     TParam(id) =>
       tag("Var")
       type_name(id)
@@ -69,7 +91,7 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       vector(named_type, zip(unboxed_labels(name), args))
     TData(name, args) =>
       tag("Con")
-      tag(name)
+      tell(Nominal(name))
       vector(source_type, args)
     TThunk(result) => source_type(result)
     TFunction(ids, params, result, row) =>
@@ -87,13 +109,13 @@ fn source_type(t : CoreType) : Unit ! {Writer(Json)} =
       write_items(source_type, args)
 
 fn source_binder(tails : List(Int)) =
-  \(id) -> if elem(id, tails) then let _ = tag("RowForall") in tag("r{id}") else let _ = tag("Forall") in type_name(id)
+  \(id) -> if elem(id, tails) then let _ = tag("RowForall") in tell(Slot("r", id)) else let _ = tag("Forall") in type_name(id)
 
-fn named_type(field : (String, CoreType)) : Unit ! {Writer(Json)} =
+fn named_type(field : (String, CoreType)) : Unit ! {Writer(CoreToken)} =
   tag(fst(field))
   source_type(snd(field))
 
-fn write_type(t : CoreType) : Unit ! {Writer(Json)} =
+fn write_type(t : CoreType) : Unit ! {Writer(CoreToken)} =
   match t of
     TThunk(result) =>
       tag("Thunk")
@@ -111,19 +133,19 @@ fn quantifier(id : Int) =
   tag("Type")
   type_name(id)
 
-fn type_argument(ty : CoreType) : Unit ! {Writer(Json)} =
+fn type_argument(ty : CoreType) : Unit ! {Writer(CoreToken)} =
   match ty of
     TRow(row) => row_argument(row)
     _ =>
       tag("Type")
       source_type(ty)
 
-fn write_row(row : List(CoreEffect)) : Unit ! {Writer(Json)} =
+fn write_row(row : List(CoreEffect)) : Unit ! {Writer(CoreToken)} =
   match row of
     [] => tag("Empty")
     OpenTail(id) :: _ =>
       tag("Var")
-      tag("r{id}")
+      tell(Slot("r", id))
     NamedEffect(name, ts) :: rest =>
       tag("Extend")
       tag(name)
@@ -133,13 +155,13 @@ fn write_row(row : List(CoreEffect)) : Unit ! {Writer(Json)} =
 fn signature(
   result : CoreType,
   row : List(CoreEffect)
-) : Unit ! {Writer(Json)} =
+) : Unit ! {Writer(CoreToken)} =
   write_type(result)
   write_row(row)
 
 fn row_quantifier(id : Int) =
   tag("Row")
-  tag("r{id}")
+  tell(Slot("r", id))
 
 fn row_argument(row : List(CoreEffect)) =
   tag("Row")
@@ -151,21 +173,21 @@ fn function_sig(
   params : List(CoreType),
   result : CoreType,
   row : List(CoreEffect)
-) : Unit ! {Writer(Json)} =
-  tell(JInt(length(variables) + length(rows)))
+) : Unit ! {Writer(CoreToken)} =
+  literal(JInt(length(variables) + length(rows)))
   write_items(quantifier, variables)
   write_items(row_quantifier, rows)
   vector(write_type, params)
   signature(result, row)
 
-fn write_name(key : Name(LocalSpace)) = tag("local@{name_id(key)}")
+fn write_name(key : Name(LocalSpace)) = tell(Slot("local@", name_id(key)))
 
 fn write_local(x : Local) =
   write_name(bound_name(x.binder))
   write_type(x.ty)
   tag("Identity")
 
-fn write_value(v : Value) : Unit ! {Writer(Json)} =
+fn write_value(v : Value) : Unit ! {Writer(CoreToken)} =
   match v of
     UnitVal =>
       write_type(TUnit)
@@ -185,11 +207,11 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
     WordVal(i) =>
       write_type(word_type)
       tag("U64")
-      tell(JInt(i))
+      literal(JInt(i))
     LongVal(i) =>
       write_type(long_type)
       tag("I64")
-      tell(JInt(i))
+      literal(JInt(i))
     AsChar(x) =>
       write_type(char_type)
       tag("Reinterpret")
@@ -201,11 +223,11 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
     IntVal(i) =>
       write_type(TInt)
       tag("Int")
-      tell(JInt(i))
+      literal(JInt(i))
     BoolVal(b) =>
       write_type(TBool)
       tag("Bool")
-      tell(JBool(b))
+      literal(JBool(b))
     Var(key, ty, types) =>
       write_type(ty)
       tag("Var")
@@ -215,7 +237,7 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
       write_type(TData(variant.parent, types))
       tag("Ctor")
       tag(variant.symbol)
-      tell(JInt(variant.tag))
+      literal(JInt(variant.tag))
       vector(type_argument, types)
       vector(write_value, fields)
     Thunk(body) =>
@@ -224,21 +246,21 @@ fn write_value(v : Value) : Unit ! {Writer(Json)} =
       write_comp(body)
 
 fn write_request(r : Request) =
-  tag(r.op.name)
+  tell(OperationRef(r.op.name))
   vector(type_argument, r.types)
 
-fn write_forward(r : Request) : Unit ! {Writer(Json)} =
-  tag(r.op.name)
+fn write_forward(r : Request) : Unit ! {Writer(CoreToken)} =
+  tell(OperationRef(r.op.name))
   tag(r.op.owner)
   vector(source_type, take(r.op.arity, r.types))
 
-fn write_clause(arm : ClauseBody) : Unit ! {Writer(Json)} =
+fn write_clause(arm : ClauseBody) : Unit ! {Writer(CoreToken)} =
   write_request(arm.request)
   vector(write_local, arm.params)
   write_local(arm.resume)
   write_comp(arm.body)
 
-fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
+fn write_comp(c : Comp) : Unit ! {Writer(CoreToken)} =
   match c.node of
     Bind(_, _, _) => write_sequence(c, bind_rows(c))
     _ => write_sequence(c, [])
@@ -246,7 +268,7 @@ fn write_comp(c : Comp) : Unit ! {Writer(Json)} =
 fn write_sequence(
   c : Comp,
   rows : List(List(CoreEffect))
-) : Unit ! {Writer(Json)} =
+) : Unit ! {Writer(CoreToken)} =
   match c.node of
     Bind(_, _, _) =>
       match rows of
@@ -265,12 +287,12 @@ fn write_sequence(
       tag("Handle")
       write_comp(action)
       optional_local(Some(x))
-      tell(JBool(true))
+      literal(JBool(true))
       write_comp(ret)
       match cleanup of
-        None => tell(JBool(false))
+        None => literal(JBool(false))
         Some(body) =>
-          tell(JBool(true))
+          literal(JBool(true))
           write_comp(body)
       vector(write_clause, arms)
       vector(write_forward, forwarded)
@@ -284,9 +306,9 @@ fn write_sequence(
       match rows of
         _ :: rest => write_sequence(body, rest)
         [] => write_comp(body)
-    Mask(names, body) =>
+    Mask(ops, body) =>
       tag("Mask")
-      vector(tag, names)
+      vector(\(op : Operation) -> tell(OperationRef(op.name)), ops)
       write_comp(body)
     Force(v) =>
       tag("Force")
@@ -298,7 +320,7 @@ fn write_sequence(
     App(callee, args) =>
       tag("App")
       write_comp(callee)
-      tell(JInt(0))
+      literal(JInt(0))
       vector(write_value, args)
     IfThenElse(test, yes, no) =>
       tag("If")
@@ -311,8 +333,8 @@ fn write_sequence(
       vector(write_arm, arms)
     Direct(name, types, rows, args, _) =>
       tag("Call")
-      tag(name)
-      tell(JInt(length(types) + length(rows)))
+      tell(Target(name))
+      literal(JInt(length(types) + length(rows)))
       write_items(type_argument, types)
       write_items(row_argument, rows)
       vector(write_value, args)
@@ -327,7 +349,7 @@ fn write_sequence(
     Newline =>
       tag("Io")
       tag("PrintNl")
-      tell(JInt(0))
+      literal(JInt(0))
     BuiltinCall(op, vs) =>
       match (op.convention, vs) of
         (Unary, [v]) =>
@@ -365,12 +387,12 @@ fn write_sequence(
 
 fn optional_local(x : Option(Local)) =
   match x of
-    None => tell(JBool(false))
+    None => literal(JBool(false))
     Some(b) =>
-      tell(JBool(true))
+      literal(JBool(true))
       write_local(b)
 
-fn write_arm(arm : (Branch, Comp)) : Unit ! {Writer(Json)} =
+fn write_arm(arm : (Branch, Comp)) : Unit ! {Writer(CoreToken)} =
   match fst(arm) of
     Otherwise => tag("Wild")
     Split(xs) =>
@@ -406,8 +428,11 @@ fn kinded_data(d : DataDef) =
   vector(\(id) -> kinded(d.rows, id), d.params)
   vector(write_variant, d.variants)
 
-fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
+fn write_function(f : CoreFn) : Unit ! {Writer(CoreToken)} =
   tag(f.name)
+  write_definition(f)
+
+fn write_definition(f : CoreFn) : Unit ! {Writer(CoreToken)} =
   vector(write_local, f.params)
   write_comp(f.body)
   function_sig(
@@ -417,13 +442,13 @@ fn write_function(f : CoreFn) : Unit ! {Writer(Json)} =
       f.body.result,
       f.row,
     )
-  tell(JInt(0))
+  literal(JInt(0))
 
 -- | Encode one function as a flat prefix stream.
 pub fn function_tokens(f : CoreFn) : Result(List(Json), CoreError) =
   match verify_function(f) of
     Err(problem) => Err(problem)
-    Ok(_) => Ok(exec_writer(\() -> write_function(f)))
+    Ok(_) => Ok(wire(\() -> write_function(f)))
 
 fn write_operation(op : Operation) =
   let (params, locals) = split_at(op.arity, op.variables)
@@ -525,14 +550,14 @@ pub fn document(
   declared : List(DataDef),
   entries : List((CoreFn, Span))
 ) : String ! {Refusal} =
-  checked_document(ops, declared, verify_linked(entries))
+  checked_document(ops, declared, verify_module(declared, entries))
 
 -- | A successful check belongs to these exact definitions and their siblings.
-opaque type Verified = Verified(List((CoreFn, Span)))
+opaque type Verified = Verified(Contracts, List((CoreFn, Span)))
 
 -- | Read the immutable program for lowering.
 pub fn verified_entries(module_ : Verified) =
-  let Verified(entries) = module_
+  let Verified(_, entries) = module_
   entries
 
 -- | Serialize the same verified definitions consumed by lowering.
@@ -556,22 +581,18 @@ pub fn checked_document(
     _ if rows =>
       encode_document(
           with_rows,
-          exec_writer(\() -> kinded_declarations(data, live)),
+          wire(\() -> kinded_declarations(data, live)),
           records,
         )
     (_, _ :: _) =>
       encode_document(
           with_operations,
-          exec_writer(\() -> declarations(data, live)),
+          wire(\() -> declarations(data, live)),
           records,
         )
     ([], []) => encode_document(functions_only, [], records)
     _ =>
-      encode_document(
-          with_data,
-          exec_writer(\() -> vector(write_data, data)),
-          records,
-        )
+      encode_document(with_data, wire(\() -> vector(write_data, data)), records)
 
 -- Encode one function at a time so completed functions release their
 -- token arrays before the next body is traversed.
@@ -582,7 +603,7 @@ fn record_function(
 ) : (Map(String, Unit), List(String)) =
   let (f, span) = entry
   let (found, records) = state
-  let tokens = exec_writer(\() -> write_function(f))
+  let tokens = wire(\() -> write_function(f))
   let next =
     match owners of
       (true, _) => found
@@ -601,19 +622,76 @@ fn checked_index(functions) =
 
 -- | Apply the same verification as a wire export without building the tokens.
 pub fn verify_linked(entries : List((CoreFn, Span))) : Verified ! {Refusal} =
+  verify_module([], entries)
+
+-- | Use the module declarations at every full compilation boundary.
+pub fn verify_module(data : List(DataDef), entries : List((CoreFn, Span))) =
+  verify_declarations(data, None, entries)
+
+-- | Restrict an isolated Core fragment to a subset of declared primitives.
+pub fn verify_declarations(
+  data : List(DataDef),
+  required : Option(List(String)),
+  entries : List((CoreFn, Span))
+) =
+  let Ok(layouts) = index_by(\(d : DataDef) -> d.name, data)
+  else
+    reject("duplicate data declaration")
+  verify_with(
+      Contracts { data = layouts, builtins = contracts(required) },
+      entries,
+    )
+
+-- | A rewrite can change the function set but not its declaration authority.
+pub fn reverify(previous : Verified, entries : List((CoreFn, Span))) =
+  let Verified(table, _) = previous
+  verify_with(table, entries)
+
+fn verify_with(table : Contracts, entries : List((CoreFn, Span))) =
   let functions = map(fst, entries)
   let index = checked_index(functions)
-  check_all(index, functions)
-  Verified(entries)
+  check_all(table, index, functions)
+  Verified(table, entries)
 
-fn check_all(index : FunctionIndex, fs : List(CoreFn)) : Unit ! {Refusal} =
+fn check_all(
+  table : Contracts,
+  index : FunctionIndex,
+  fs : List(CoreFn)
+) : Unit ! {Refusal} =
   match fs of
     [] => ()
     f :: rest =>
-      require_valid(index, f)
-      check_all(index, rest)
+      require_valid(table, index, f)
+      check_all(table, index, rest)
 
-fn require_valid(fs : FunctionIndex, f : CoreFn) : Unit ! {Refusal} =
-  match verify_indexed(fs, f) of
+fn require_valid(
+  table : Contracts,
+  fs : FunctionIndex,
+  f : CoreFn
+) : Unit ! {Refusal} =
+  match verify_against(Some(table), fs, f) of
     Err(problem) => reject("invalid Core in {f.name} {show(problem)}")
     Ok(_) => ()
+
+-- | Spans and the definition's own spelling are absent from this stream.
+pub fn definition_tokens(f : CoreFn) = exec_writer(\() -> write_definition(f))
+
+-- | Preserve source class obligations even when two dictionaries have
+-- identical runtime layouts. Use the definition's binder numbering.
+pub fn predicate_tokens(pair : (String, CoreType)) =
+  let (cls, arg) = pair
+  Cons(Scalar(JStr(cls)), exec_writer(\() -> write_type(arg)))
+
+-- | Preserve record labels in addition to the positional wire layout.
+pub fn layout_tokens(d : DataDef) =
+  exec_writer() fn
+    kinded_data(d)
+    vector(\(v : Variant) -> vector(tag, v.labels), d.variants)
+
+-- | Include the operation grade, which affects resumption.
+pub fn operation_tokens(op : Operation) =
+  exec_writer() fn
+    kinded_operation(op)
+    match op.grade of
+      Some(g) => tag(g)
+      None => ()

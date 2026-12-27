@@ -2,6 +2,7 @@
 -- Eq superclass so equality keeps the instance's own semantics.
 import Control.Fresh (Fresh)
 import Core (..)
+import Distinct (distinct)
 import Data.List (..)
 import Data.String (str_slice)
 import Data.Map (map_from_list, map_lookup)
@@ -224,9 +225,9 @@ pub fn method_variables(m : DictMethod) : (List(Int), List(Int)) =
       (
           filter(
               \(id) -> not(id == class_id),
-              distinct_ids(type_parameters(whole)),
+              distinct(type_parameters(whole)),
             ),
-          distinct_ids(open_tails(whole)),
+          distinct(open_tails(whole)),
         )
     _ => ([], [])
 

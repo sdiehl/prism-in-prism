@@ -1,11 +1,12 @@
 -- | Write a relocatable Mach-O object for arm64.
 -- lint: allow-file(L0108)
 import Machine.Object (
-  Object, Reloc, Fixup, Branch26, Page21, PageOffset12, put32, put64, pad
+  Object, Reloc, Fixup, CallSite, JumpSite, AddressSite, PageOffset12,
+  LoadOffset64, put32, put64, pad, zeros, copy, align, number, undefined, count
 )
 import Data.List (map, foldl, append)
-import Data.Map (map_from_list, map_lookup, map_member, map_to_list)
-import Data.Set (set_empty, set_insert, set_to_list)
+import Data.Map (map_from_list, map_lookup, map_to_list)
+import Data.Set (set_empty, set_to_list)
 
 let magic = 4277009103
 
@@ -89,20 +90,8 @@ let page_type = 3
 
 let page_offset_type = 4
 
-fn zeros(out : Buf, n : Int) : Buf =
-  if n == 0 then
-    out
-  else
-    zeros(buf_push(out, 0), n - 1)
-
 fn fixed_name(out : Buf, s : String) : Buf =
   zeros(buf_append_str(out, s), name_bytes - byte_len(s))
-
-fn copy(out : Buf, src : Buf, i : Int) : Buf =
-  if i == buf_len(src) then
-    out
-  else
-    copy(buf_push(out, buf_get(src, i)), src, i + 1)
 
 fn section(
   out : Buf,
@@ -120,9 +109,9 @@ fn section(
 
 fn reloc_word(kind : Fixup) : Int =
   match kind of
-    Branch26 => pc_relative + branch_type * type_shift
-    Page21 => pc_relative + page_type * type_shift
-    PageOffset12 => page_offset_type * type_shift
+    CallSite | JumpSite => pc_relative + branch_type * type_shift
+    AddressSite => pc_relative + page_type * type_shift
+    PageOffset12 | LoadOffset64 => page_offset_type * type_shift
 
 fn reloc(numbers : Map(String, Int), out : Buf, r : Reloc) : Buf =
   let n =
@@ -152,35 +141,6 @@ fn symbols(
   match rows of
     [] => state
     row :: rest => symbols(symbol(state, row), rest)
-
-fn number(
-  rows : List((String, Int, Int, Int)),
-  i : Int,
-  acc : List((String, Int))
-) : List((String, Int)) =
-  match rows of
-    [] => acc
-    (name, _, _, _) :: rest => number(rest, i + 1, (name, i) :: acc)
-
-fn undefined(
-  defined : Map(String, Int),
-  rs : List(Reloc),
-  acc : Map(String, Unit)
-) : Map(String, Unit) =
-  match rs of
-    [] => acc
-    r :: rest =>
-      if map_member(r.symbol, defined) then
-        undefined(defined, rest, acc)
-      else
-        undefined(defined, rest, set_insert(r.symbol, acc))
-
-fn count(xs : List(a), n : Int) : Int =
-  match xs of
-    [] => n
-    _ :: rest => count(rest, n + 1)
-
-fn align(n : Int, to : Int) : Int = (n + to - 1) / to * to
 
 -- | The bytes of an object file with a text and a constant section.
 -- Constants are local. Functions are visible to the linker.

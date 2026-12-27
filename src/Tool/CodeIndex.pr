@@ -1,0 +1,155 @@
+-- | Derive documentation and changes from checked definition addresses.
+import Semantic.Namespace (Project, Artifact, artifacts, namespace_root)
+import Store.Object (scheme)
+import Refusal (attempt)
+import Syntax.Ast (IDecl)
+import Syntax.Parse (parse_source)
+import Rules (rl_item_span)
+import Data.List (map, filter_map, concat_map, append)
+import Data.Foldable (length)
+import Data.Map (map_from_list, map_lookup)
+import Data.String (ends_with, str_join, str_slice, index_of, split, trim)
+import Path (path, stem)
+import Json (encode, JObj, JStr, JArr, JInt, JNull)
+import Tool.Host (ensure_dir)
+import Tool.Atomic (publish_text)
+import Stage0 (compiler_version)
+
+let short_width = 16
+
+let comma = 44
+
+fn location(item) =
+  match item of
+    IDecl { decl = d, .. } =>
+      Some((d.name, (rl_item_span(item).lo, rl_item_span(item).hi)))
+    _ => None
+
+fn effects(sig : String) =
+  let start = index_of(" ! \{", sig)
+  if start < 0 then
+    ""
+  else
+    str_slice(sig, start + byte_len(" ! "), byte_len(sig))
+
+fn row(context, a : Artifact) =
+  let (title, raw, spans, hide) = context
+  let (source, span) =
+    match map_lookup(a.name, spans) of
+      None => (JNull, JNull)
+      Some((lo, hi)) =>
+        let fragment =
+          if hide then
+            JNull
+          else
+            JStr(str_slice(raw, lo, hi))
+        (fragment, JObj([("start", JInt(lo)), ("end", JInt(hi))]))
+  JObj([
+      ("id", JStr(a.name)),
+      ("name", JStr(a.name)),
+      ("module", JStr(title)),
+      ("kind", JStr("value")),
+      ("hash", JStr(a.address)),
+      ("ty", JStr(a.signature)),
+      ("effects", JStr(effects(a.signature))),
+      ("source", source),
+      ("span", span),
+      ("refs", JArr(map(JStr, a.calls))),
+      ("tokens", JStr("")),
+      ("types", JStr("")),
+      ("ty_tokens", JStr("")),
+      ("ty_refs", JArr([])),
+      ("eff_tokens", JStr("")),
+      ("eff_refs", JArr([])),
+    ])
+
+fn edges(a : Artifact) =
+  let edge = \(kind) -> \(target) -> JObj([("kind", JStr(kind)), ("from", JStr(a.name)), ("to", JStr(target))])
+  let eff = effects(a.signature)
+  let labels =
+    if byte_len(eff) <= byte_len("\{\}") then
+      []
+    else
+      split(comma, str_slice(eff, 1, byte_len(eff) - 1))
+  append(
+      map(edge("calls"), a.calls),
+      map(\(label) -> edge("performs")(trim(label)), labels),
+    )
+
+fn document(file, raw, project : Project, hide) =
+  let Ok(items) = parse_source(raw) else Err("cannot parse {file}")
+  let Ok(p) = path(file) else Err("invalid path")
+  let Some(title) = stem(p) else Err("missing module name")
+  let envelope = JObj([
+      ("format", JStr("prism-index-v1")),
+      ("scheme", JStr(scheme)),
+      ("compiler", JStr(compiler_version)),
+      ("contract", JStr(namespace_root(project))),
+      ("title", JStr(title)),
+      ("tests", JStr("empty")),
+    ])
+  let module_row = JObj([
+      ("dotted", JStr(title)),
+      ("path", JStr(file)),
+      ("source", if hide then JNull else JStr(raw)),
+    ])
+  let context = (title, raw, map_from_list(filter_map(location, items)), hide)
+  Ok(encode(JObj([
+      ("envelope", envelope),
+      ("modules", JArr([module_row])),
+      (
+          "defs",
+          JArr(map(\(a : Artifact) -> row(context, a), project.definitions)),
+        ),
+      ("edges", JArr(concat_map(edges, project.definitions))),
+      ("builtins", JArr([])),
+      ("token_classes", JArr(map(JStr, ["kw", "op", "num", "ty", "ctor"]))),
+      ("type_table", JArr([])),
+    ])))
+
+-- | Check mode never creates output directories.
+pub fn code_index(file, text, output, hide, check) =
+  let project = attempt(\() -> artifacts(text))?
+  let contents = document(file, read_file(file), project, hide)?
+  if ends_with(".pr", output) || output == file then
+    Err("refusing to overwrite source {output}")
+  elif check then
+    if file_exists(output) && read_file(output) == contents then
+      Ok(())
+    else
+      Err("stale index {output}")
+  elif output == "-" then
+    Ok(println(contents))
+  else
+    let ready =
+      if output == "target/index.json" then
+        ensure_dir("target")
+      else
+        Ok(())
+    ready?
+    publish_text(output, contents)
+
+fn short(h) = str_slice(h, 0, short_width)
+
+fn unmatched(xs, other, marker : String) =
+  let missing = \(a : Artifact) -> match map_lookup(a.name, other) of { None => Some("  {marker} {a.name}  {short(a.address)}"), _ => None }
+  filter_map(missing, xs)
+
+-- | Whole definition identities include the dependency closure.
+pub fn source_diff(before, after) =
+  let old = attempt(\() -> artifacts(before))?
+  let new = attempt(\() -> artifacts(after))?
+  let entries = \(p : Project) -> map_from_list(map(\(a : Artifact) -> (a.name, a.address), p.definitions))
+  let prior = entries(old)
+  let added = unmatched(new.definitions, prior, "+")
+  let removed = unmatched(old.definitions, entries(new), "-")
+  let change = \(a : Artifact) -> match map_lookup(a.name, prior) of { Some(h) if h /= a.address => Some("  ~ {a.name}  {short(h)} -> {short(a.address)}"), _ => None }
+  let changed = filter_map(change, new.definitions)
+  let same = length(new.definitions) - length(added) - length(changed)
+  println(
+      "diff: {length(changed)} changed, {length(added)} added, {length(removed)} removed, {same} unchanged",
+    )
+  let lines = append(changed, append(added, removed))
+  if length(lines) > 0 then
+    println(str_join("\n", lines))
+  Ok(())

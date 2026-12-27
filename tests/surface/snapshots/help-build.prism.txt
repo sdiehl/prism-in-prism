@@ -2,7 +2,7 @@ $ compiler build --help
 status Proc.Exited(0)
 balance clean
 stdout:
-Usage: prism build [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [<FILE>] [--help]
+Usage: prism build [--output PATH] [--opt LEVEL] [--general] [--backend-opt N] [--save-temps] [--json] [--backend NAME] [<FILE>] [--help]
 
 Build a native executable
 
@@ -16,6 +16,7 @@ Options:
       --backend-opt N   Clang optimization (0/1/2/3/s/z)
       --save-temps      Retain Core, lowered and LLVM artifacts
       --json            Emit build diagnostics as JSON
+      --backend NAME    Code generator (llvm or native)
   -h, --help            show this help and exit
 
 stderr:

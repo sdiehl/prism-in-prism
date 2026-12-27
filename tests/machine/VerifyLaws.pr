@@ -15,18 +15,24 @@ fn sound() : Module =
         Function {
           name = "walk",
           params = [0, 1],
+          convention = ordinary(2),
           blocks = [
               block(
                   "entry",
                   [
                       Call(
                           Some(2),
-                          "measure",
+                          External("measure"),
                           [(Word, Reg(0)), (Double, Reg(1))],
                           Word,
                         ),
-                      Call(None, "report", [(Word, Symbol("table"))], Void),
-                      Call(Some(3), "step", [(Word, Reg(2))], Word),
+                      Call(
+                          None,
+                          External("report"),
+                          [(Word, Symbol("table"))],
+                          Void,
+                        ),
+                      Call(Some(3), Internal("step"), [(Word, Reg(2))], Word),
                     ],
                   Branch(Reg(3), "again", "done"),
                 ),
@@ -37,6 +43,7 @@ fn sound() : Module =
         Function {
           name = "step",
           params = [0],
+          convention = ordinary(1),
           blocks = [block("entry", [], Return(Reg(0)))]
         },
       ],
@@ -58,7 +65,7 @@ fn keep_term(t : Term) : Term = t
 
 fn replace_call(name : String, r : Inst, i : Inst) : Inst =
   match i of
-    Call(_, n, _, _) if n == name => r
+    Call(_, n, _, _) if callee_name(n) == name => r
     _ => i
 
 fn replace_tail(name : String, r : Term, t : Term) : Term =
@@ -85,19 +92,65 @@ fn first_function(m : Module, change : (Function) -> Function) : Module =
 -- Each row breaks one invariant and names the complaint it must draw.
 fn breakages() : List((String, (Module) -> Module)) =
   [
+      ("walk takes 2 words but receives 1", on_tail("walk", Recur([Reg(0)]))),
+      (
+          "invalid saved closure target",
+          on_call(
+              "step",
+              Call(Some(3), AllocateClosure("step"), [(Word, Imm(0))], Word),
+            ),
+        ),
+      (
+          "one ownership mode required",
+          \(m) -> first_function(m, \(f) -> { f | convention = ordinary(1) }),
+        ),
+      (
+          "captured parameters must be borrowed",
+          \(m) -> first_function(m, \(f) -> { f | convention = { f.convention | captures = Some(1) } }),
+        ),
+      (
+          "unproved non-suspending call",
+          \(m) -> first_function(m, \(f) -> { f | convention = { f.convention | suspension = NoSuspend } }),
+        ),
+      (
+          "wrong capture count",
+          on_call(
+              "step",
+              Call(Some(3), KnownClosure("step", 1), [(Word, Reg(2))], Word),
+            ),
+        ),
+      (
+          "invalid storage convention",
+          on_call("step", Call(Some(3), ReuseStorage, [(Word, Reg(2))], Word)),
+        ),
+      (
+          "marked external",
+          on_call(
+              "step",
+              Call(Some(3), External("step"), [(Word, Reg(2))], Word),
+            ),
+        ),
       (
           "a call to the undeclared symbol measure",
           \(m) -> { m | externs = [Extern { name = "report", result = Void, params = [Word] }] },
         ),
       (
           "measure takes 2 arguments but receives 1",
-          on_call("measure", Call(Some(2), "measure", [(Word, Reg(0))], Word)),
+          on_call(
+              "measure",
+              Call(Some(2), External("measure"), [(Word, Reg(0))], Word),
+            ),
         ),
       (
           "the arguments to measure have the wrong classes",
           on_call(
               "measure",
-              Call(Some(2), "measure", [(Word, Reg(0)), (Word, Reg(1))], Word),
+              Call(
+                  Some(2),
+                  External("measure"),
+                  [(Word, Reg(0)), (Word, Reg(1))],
+                  Word,
+                ),
             ),
         ),
       (
@@ -106,7 +159,7 @@ fn breakages() : List((String, (Module) -> Module)) =
               "measure",
               Call(
                   Some(2),
-                  "measure",
+                  External("measure"),
                   [(Word, Reg(0)), (Double, Reg(1))],
                   Double,
                 ),
@@ -124,26 +177,39 @@ fn breakages() : List((String, (Module) -> Module)) =
           "a void call to report has a result",
           on_call(
               "report",
-              Call(Some(4), "report", [(Word, Symbol("table"))], Void),
+              Call(
+                  Some(4),
+                  External("report"),
+                  [(Word, Symbol("table"))],
+                  Void,
+                ),
             ),
         ),
       (
           "the undeclared symbol nowhere",
           on_call(
               "report",
-              Call(None, "report", [(Word, Symbol("nowhere"))], Void),
+              Call(None, External("report"), [(Word, Symbol("nowhere"))], Void),
             ),
         ),
       (
           "step takes 1 words but receives 2",
           on_call(
               "step",
-              Call(Some(3), "step", [(Word, Reg(2)), (Word, Reg(2))], Word),
+              Call(
+                  Some(3),
+                  Internal("step"),
+                  [(Word, Reg(2)), (Word, Reg(2))],
+                  Word,
+                ),
             ),
         ),
       (
           "step passes and returns only words",
-          on_call("step", Call(Some(3), "step", [(Double, Reg(2))], Word)),
+          on_call(
+              "step",
+              Call(Some(3), Internal("step"), [(Double, Reg(2))], Word),
+            ),
         ),
       (
           "a tail call to measure, which this module does not define",
@@ -210,3 +276,19 @@ test fn the_sound_module_verifies() = expect_equal(verify(sound()), [])
 
 test fn each_broken_invariant_is_reported() =
   expect_equal(missed(breakages()), [])
+
+fn cycle_fixture(initial : List(Inst)) : Module =
+  let blocks = [
+      block("a", initial, Jump("b")),
+      block("b", [], Jump("c")),
+      block("c", [], Branch(Reg(0), "b", "z")),
+      block("z", [], Return(Reg(9))),
+    ]
+  first_function(sound(), \(f) -> { f | blocks = blocks })
+
+-- The exit is visited last. Its read must propagate through the cycle
+-- and back to the already visited entry before the queue drains.
+test fn liveness_revisits_predecessors_across_a_loop() =
+  let complaint = "walk: %9 may be read before it is assigned"
+  expect_equal(verify(cycle_fixture([])), [complaint])
+  expect_equal(verify(cycle_fixture([Copy(9, Reg(1))])), [])

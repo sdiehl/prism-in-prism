@@ -4,7 +4,8 @@ balance leaked
 stdout:
 
 stderr:
-frontend Proc.Exited(1) Mismatch.pr: [E1022] Mismatch.main: Solve.Mismatch("Bool", "Int") E1022 at bytes 18..22
-  at Mismatch.pr:1:19
-  fn main() : Int = true
+frontend Proc.Exited(1) Mismatch.pr: error[E1022]: Mismatch.main: Solve.Mismatch("Bool", "Int") E1022 at bytes 18..22
+  --> Mismatch.pr:1:19
+1 | fn main() : Int = true
+  |                   ^^^^ here
 

@@ -1,6 +1,11 @@
 -- | Core selection, effect convention and native code generation are independent.
 pub type Level = Raw | Standard | Full deriving (Eq)
 
+-- | How a call returns. Stepwise calls all go through the driver. Fast calls
+-- return words wherever that is proved safe. Bounded calls do the same, and
+-- recursion that would exhaust a small native stack moves to the driver.
+pub type Route = Stepwise | Fast | Bounded deriving (Eq)
+
 -- | A policy crosses the frontend boundary as an explicit argument.
 pub type Policy = Policy { level: Level, general: Bool, backend: String }
 

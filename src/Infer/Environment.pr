@@ -70,7 +70,7 @@ pub type Origin = Global(String) | Bound(String) | Mutable(String, String)
 -- | A lexical binding or boundary in the inference environment.
 pub type EnvEntry
   = BValue(String, Scheme, Origin, List(Goal))
-  | BScope(List(Item))
+  | BScope(ClassScope)
   | BCells(List((String, Json)))
   | BPending(Map(String, Unit))
   | BGiven(List(Goal))
@@ -166,12 +166,40 @@ pub fn local_put(
 ) : List(EnvEntry) ! {Fresh} =
   Cons(BValue(name, scheme, Bound(gensym(name)), []), env)
 
--- | Retrieve the declarations at the nearest scope marker.
-pub fn scope_items(env : List(EnvEntry)) : List(Item) @ bounded_stack =
+-- | Declarations stay ordered. Each dictionary search sees only the
+-- instances, canonical choices and superclass edges for its class.
+pub type ClassScope = ClassScope {
+  declarations: List(Item),
+  groups: Map(String, List(Item))
+}
+
+-- | Group declarations once in source order.
+pub fn index_classes(items : List(Item)) : ClassScope =
+  ClassScope { declarations = items, groups = group_by(class_key, items) }
+
+fn class_key(item : Item) : String =
+  match item of
+    IInstance { cls = c, .. } | ICanonical { cls = c, .. } => c
+    IClass { name = n, .. } => n
+    _ => ""
+
+-- | Read the ordered candidates of one class.
+pub fn class_items(index : ClassScope, key : String) : List(Item) =
+  map_lookup_default(key, [], index.groups)
+
+-- | Mark a new dictionary scope.
+pub fn scoped(items : List(Item)) : EnvEntry = BScope(index_classes(items))
+
+-- | Stop at the nearest scope. Local bindings and frames remain ordered.
+pub fn scope_classes(env : List(EnvEntry)) : ClassScope =
   match env of
-    [] => []
-    BScope(items) :: _ => items
-    _ :: rest => scope_items(rest)
+    [] => index_classes([])
+    BScope(index) :: _ => index
+    _ :: rest => scope_classes(rest)
+
+-- | Read the original declarations in source order.
+pub fn scope_items(env : List(EnvEntry)) : List(Item) =
+  scope_classes(env).declarations
 
 -- | Introduce a named handler instance.
 pub fn env_put_instance(

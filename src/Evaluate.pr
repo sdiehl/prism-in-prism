@@ -12,12 +12,12 @@ import Core (
   IntAdd, IntDiv, IntEq, IntGe, IntGt, IntLe, IntLt, IntMul, IntNe, IntOp,
   IntPrim, IntRem, IntSub, IntVal, Lam, Local, LongVal, Mask, Negate, Newline,
   Operation, Otherwise, Packed, Perform, Port, PrintInt, PrintText, Product,
-  Request, Return, Split, Switch, TextVal, Thunk, Trap, UnitVal, Unboxed,
-  Unpack, Value, Var, Whole, WordVal
+  Return, Split, Switch, TextVal, Thunk, Trap, UnitVal, Unboxed, Unpack, Value,
+  Var, Whole, WordVal
 )
-import Data.Foldable (elem, length)
+import Data.Foldable (elem, find, length)
 import Data.List (..)
-import Data.Map (map_empty, map_insert, map_lookup)
+import Data.Map (map_empty, map_insert, map_lookup, map_member)
 import Data.Name (bound_name, name_id)
 import Data.String (str_join)
 
@@ -35,15 +35,20 @@ pub type Datum
   | MThunk(Map(Int, Datum), Comp)
   | MBuf(Buf)
   | MArray(Array(Datum))
-  | MResume(List(Frame))
+  | MResume(Int, List(Frame))
 
 -- | Work a computation left pending. Each frame that returns into a
 -- function names it, which is where a trace of the calls comes from.
 pub type Frame
   = Then(String, Local, Comp, Map(Int, Datum))
   | Applying(List(Datum))
-  | Handler(String, Local, Comp, List(ClauseBody), List(String), Map(Int, Datum))
+  | Handler(String, Local, Comp, List(ClauseBody), Map(Int, Datum))
   | Masked(List(String))
+  | Unwind(Cleanup)
+  | Trigger(Int, List(Cleanup))
+  | Held(Datum, List(Cleanup))
+
+type Cleanup = Cleanup(String, Comp, Map(Int, Datum))
 
 -- | Why a run produced no value: the budget ran out inside the named calls,
 -- the program reached outside the sandbox, it failed by its own rules, or
@@ -66,7 +71,12 @@ type Machine = Machine { functions: Map(String, CoreFn), budget: Int }
 
 -- Where a run stands: the function whose body is running, the work
 -- pending around it and the steps taken so far.
-type Point = Point { owner: String, stack: List(Frame), steps: Int }
+type Point = Point {
+  owner: String,
+  stack: List(Frame),
+  steps: Int,
+  taken: Map(Int, Unit)
+}
 
 -- The clause that answers an operation, the function and bindings it was
 -- written in, and how many frames up the stack its handler sits.
@@ -142,7 +152,7 @@ pub fn run_pinned(
 
 fn execute(functions, name, args, budget) =
   let m = Machine { functions = functions, budget = budget }
-  let start = Point { owner = name, stack = [], steps = 0 }
+  let start = Point { owner = name, stack = [], steps = 0, taken = map_empty }
   handle call(m, name, args, start) with
     never halt(why) => Err(why)
     return done => Ok(done)
@@ -194,7 +204,7 @@ fn call(
 -- run of frames it owns and the innermost kept when there are too many.
 fn calls(at : Point) : List(String) =
   let owners = concat_map(
-      \(f) -> match f of { Then(o, _, _, _) => [o], Handler(o, _, _, _, _, _) => [o], _ => [] },
+      \(f) -> match f of { Then(o, _, _, _) => [o], Handler(o, _, _, _, _) => [o], _ => [] },
       at.stack,
     )
   let chain = foldl(
@@ -225,7 +235,7 @@ fn enter(
     Force(v) =>
       match operand(env, v) of
         MThunk(held, body) => enter(m, body, held, at)
-        MResume(frames) => leave(m, MResume(frames), at)
+        MResume(_, _) => leave(m, operand(env, v), at)
         _ => halt(Illformed("forced a value that is not suspended"))
     Lam(_, params, body) => leave(m, MClosure(env, params, body), at)
     App(callee, args) =>
@@ -238,16 +248,20 @@ fn enter(
     Switch(v, arms) =>
       let (body, inner) = chosen(env, operand(env, v), arms)
       enter(m, body, inner, at)
-    Handle(_, _, _, Some(_), _, _, _) =>
-      halt(Forbidden("a handler with a finally clause is outside the sandbox"))
-    Handle(action, x, ret, None, arms, forwarded, _) =>
-      let effects = append(
-          map(\(arm) -> arm.request.op.owner, arms),
-          map(\(r : Request) -> r.op.owner, forwarded),
+    Handle(action, x, ret, cleanup, arms, _, _) =>
+      let outside =
+        match cleanup of
+          None => at
+          Some(fin) => pushed(Unwind(Cleanup(at.owner, fin, env)), at)
+      let frame = Handler(at.owner, x, ret, arms, env)
+      enter(m, action, env, pushed(frame, outside))
+    Mask(ops, body) =>
+      enter(
+          m,
+          body,
+          env,
+          pushed(Masked(map(\(op : Operation) -> op.name, ops)), at),
         )
-      let frame = Handler(at.owner, x, ret, arms, effects, env)
-      enter(m, action, env, pushed(frame, at))
-    Mask(names, body) => enter(m, body, env, pushed(Masked(names), at))
     Perform(r, args) =>
       match answering(r.op, at.stack, 0, 1) of
         None =>
@@ -256,8 +270,19 @@ fn enter(
           let (captured, below) = split_at(found.depth, at.stack)
           let clause = found.clause
           let params = bound_all(clause.params, operands(env, args), found.env)
-          let inner = bound(clause.resume, MResume(captured), params)
-          let outside = { at | owner = found.owner, stack = below }
+          let owed = concat_map(\(frame) -> pending(at, frame), captured)
+          let ticket =
+            if is_nil(owed) then
+              0
+            else
+              at.steps
+          let inner = bound(clause.resume, MResume(ticket, captured), params)
+          let stack =
+            if ticket == 0 then
+              below
+            else
+              Cons(Trigger(ticket, owed), below)
+          let outside = { at | owner = found.owner, stack = stack }
           enter(m, clause.body, inner, outside)
     _ => leave(m, computed(env, c.node), at)
 
@@ -276,7 +301,7 @@ fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt, Console} =
     Negate(v) =>
       match operand(env, v) of
         MInt(x) => MInt(0 - x)
-        MFloat(x) => MFloat(0.0 - x)
+        MFloat(x) => MFloat(-x)
         _ => halt(Illformed("negated a value that is not a number"))
     BuiltinCall(op, []) if op.convention == Port && op.name == "ReadLine" =>
       let Some(LineInput(s)) = exchange(NextLine)
@@ -316,20 +341,57 @@ fn computed(env : Map(Int, Datum), node : CompNode) : Datum ! {Halt, Console} =
     _ =>
       halt(Illformed("a node that moves control was left to finish in a step"))
 
+-- An operation owns the cleanups of the segment it crossed until its
+-- first resumption. Copies of that segment each run their own finalizers.
+fn pending(at : Point, frame : Frame) =
+  match frame of
+    Unwind(fin) => [fin]
+    Trigger(ticket, owed) if not(map_member(ticket, at.taken)) => owed
+    Held(_, rest) => rest
+    _ => []
+
+fn drain(
+  m : Machine,
+  d : Datum,
+  owed : List(Cleanup),
+  at : Point
+) : (Datum, Int) ! {Halt, Console} =
+  match owed of
+    [] => leave(m, d, at)
+    Cleanup(owner, body, env) :: rest =>
+      enter(m, body, env, pushed(Held(d, rest), { at | owner = owner }))
+
 fn leave(m : Machine, d : Datum, at : Point) : (Datum, Int) ! {Halt, Console} =
   match at.stack of
     [] => (d, at.steps)
     Then(o, x, rest, env) :: below =>
       enter(m, rest, bound(x, d, env), { at | owner = o, stack = below })
-    Handler(o, x, ret, _, _, env) :: below =>
+    Handler(o, x, ret, _, env) :: below =>
       enter(m, ret, bound(x, d, env), { at | owner = o, stack = below })
+    Held(value, rest) :: below => drain(m, value, rest, { at | stack = below })
+    Unwind(fin) :: below => drain(m, d, [fin], { at | stack = below })
+    Trigger(ticket, owed) :: below =>
+      let next = { at | stack = below }
+      if not(map_member(ticket, at.taken)) then
+        drain(m, d, owed, next)
+      else
+        leave(m, d, next)
     Masked(_) :: below => leave(m, d, { at | stack = below })
     Applying(args) :: below =>
       match (d, args) of
         (MClosure(env, params, body), _) =>
           enter(m, body, bound_all(params, args, env), { at | stack = below })
-        (MResume(frames), [answer]) =>
-          leave(m, answer, { at | stack = append(frames, below) })
+        (MResume(ticket, frames), [answer]) =>
+          let taken =
+            if ticket == 0 then
+              at.taken
+            else
+              map_insert(ticket, (), at.taken)
+          leave(
+              m,
+              answer,
+              { at | stack = append(frames, below), taken = taken },
+            )
         _ => halt(Illformed("applied a value that is not a function"))
 
 -- Find the clause for an operation, counting the frames up to and
@@ -344,18 +406,14 @@ fn answering(
 ) : Option(Answer) =
   match stack of
     [] => None
-    Masked(names) :: below if elem(op.owner, names) =>
+    Masked(names) :: below if elem(op.name, names) =>
       answering(op, below, passes + 1, depth + 1)
-    Handler(o, _, _, arms, effects, env) :: below if elem(op.owner, effects) =>
-      if passes > 0 then
-        answering(op, below, passes - 1, depth + 1)
-      else
-        match filter(\(arm) -> answers(arm, op), arms) of
-          clause :: _ =>
-            Some(
-                Answer { clause = clause, owner = o, env = env, depth = depth },
-              )
-          [] => answering(op, below, 0, depth + 1)
+    Handler(o, _, _, arms, env) :: below =>
+      match find(\(arm) -> answers(arm, op), arms) of
+        None => answering(op, below, passes, depth + 1)
+        Some(_) if passes > 0 => answering(op, below, passes - 1, depth + 1)
+        Some(clause) =>
+          Some(Answer { clause = clause, owner = o, env = env, depth = depth })
     _ :: below => answering(op, below, passes, depth + 1)
 
 fn answers(arm : ClauseBody, op : Operation) : Bool =
@@ -476,6 +534,7 @@ fn primitive(name : String, args : List(Datum)) : Datum ! {Halt} =
     [MFloat(x)] if name == "FloorToInt" => MInt(floor_to_int(x))
     [MFloat(x)] if name == "CeilToInt" => MInt(ceil_to_int(x))
     [] if name == "BufEmpty" => MBuf(buf_empty())
+    [MBuf(a), MBuf(b)] if name == "BufCat" => MBuf(buf_cat(a, b))
     [MBuf(b)] if name == "BufLen" => MInt(buf_len(b))
     [MBuf(b)] if name == "StringOfBuf" => MText(string_of_buf(b))
     [MBuf(b), MInt(byte)] if name == "BufPush" => MBuf(buf_push(b, byte))

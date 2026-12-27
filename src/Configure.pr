@@ -4,12 +4,21 @@
 -- library's own encoder, run the same way, turns its value into JSON. The
 -- manifest therefore reads the same on any host, and reading it cannot
 -- touch one.
-import Core (CoreEffect, CoreFn, CoreType, NamedEffect, OpenTail, TData)
-import Data.Foldable (all)
-import Data.List (concat_map, filter, is_nil, map)
+import Core (
+  CoreEffect, CoreFn, CoreType, NamedEffect, OpenTail, TInt, TBool, TFloat,
+  TString, TUnit, TData
+)
+import Data.Foldable (all, any)
+import Data.List (append, concat_map, filter, is_nil, map)
 import Data.String (contains, starts_with, str_join)
-import Evaluate (Exhausted, MText, function_table, run_function, stuck_message)
-import Syntax.Ast (IDecl, Item)
+import Evaluate (
+  MBuf, MTuple, Exhausted, MText, function_table, run_function, stuck_message
+)
+import Syntax.Ast (IDecl, Item, IData, Deriving)
+import Desugar.Shape (shape_digest)
+import Data.Bytes (hex_encode)
+import Wire (bytes_of_buf)
+import Json (JObj, JArr, JStr, JInt, encode)
 
 -- | The function a manifest is evaluated at.
 pub fn config_entry() : String = "config"
@@ -47,9 +56,12 @@ pub fn with_codec(source : String) : String =
 -- The syntax answers this, so the answer does not wait on an encoder that
 -- cannot be typed when the entry wants arguments.
 pub fn entry_declared(items : List(Item)) : Result(Unit, String) =
-  let entry = "configuration entry `{config_entry()}`"
+  named_entry(items, config_entry())
+
+fn named_entry(items : List(Item), name : String) =
+  let entry = "configuration entry `{name}`"
   let named = concat_map(
-      \(i) -> match i of { IDecl { decl = d, declkind = kind, .. } if kind == "fn" && d.name == config_entry() => [d], _ => [] },
+      \(i) -> match i of { IDecl { decl = d, declkind = kind, .. } if kind == "fn" && d.name == name => [d], _ => [] },
       items,
     )
   match named of
@@ -68,10 +80,11 @@ fn effect_name(e : CoreEffect) : String =
 fn closed_data(t : CoreType) : Bool =
   match t of
     TData(_, args) => all(closed_data, args)
+    TInt | TBool | TFloat | TString | TUnit => true
     _ => false
 
 fn admitted(f : CoreFn) : Result(Unit, String) =
-  let entry = "configuration entry `{config_entry()}`"
+  let entry = "configuration entry `{f.name}`"
   if not(is_nil(f.params)) then
     Err("{entry} must be a nullary function without dictionary parameters")
   elif not(is_nil(f.row)) || not(is_nil(f.rows)) then
@@ -125,3 +138,122 @@ fn encoded(
     Ok(_) => Err("configuration encoding did not produce text")
     Err(Exhausted(steps, _)) => Err("encoding exceeded {steps} steps")
     Err(why) => Err(stuck_message(why))
+
+-- | Require an actual declaration before putting its name into the codec.
+pub fn profile_source(items, source, entry, format) =
+  named_entry(items, entry)?
+  let codec = unused(source, codec_stem)
+  let wire = unused(source, "ConfigWire")
+  let json = unused(source, "ConfigJson")
+  let extra =
+    if format == "json" then
+      "import Json as {json}"
+    else
+      ""
+  let projection =
+    if format == "json" then
+      "{json}.to_json_string({codec}_value)"
+    else
+      "\"\""
+  Ok(str_join("\n", [
+      source,
+      "import Wire as {wire}",
+      extra,
+      "fn {codec}({codec}_input) =",
+      "  let {codec}_value = if true then {codec}_input else {entry}()",
+      "  ({wire}.bytes_buf({wire}.wire_encode_stable({codec}_value)), {projection})",
+      "",
+    ]))
+
+fn contracts(items : List(Item), prefix : String) =
+  concat_map(\(i) -> contract(i, prefix), items)
+
+fn contract(i, prefix : String) =
+  match i of
+    IData { name = name, derivs = ds, .. } =>
+      let has = \(cls) -> any(\(d : Deriving) -> d.name == cls, ds)
+      match shape_digest(i) of
+        Some(h) if has("Stable") && has("Serialize") => [("{prefix}{name}", h)]
+        _ => []
+    _ => []
+
+-- | Only a declared stable serialization contract admits a configuration.
+pub fn shape_rows(items, modules : List((String, List(Item)))) =
+  append(
+      contracts(items, ""),
+      concat_map(\((key, decls)) -> contracts(decls, "{key}@"), modules),
+    )
+
+fn failed(fields, code, reason) =
+  Ok(encode(JArr([
+      JObj(append(fields, [("code", JStr(code)), ("message", JStr(reason))])),
+      JStr(""),
+    ])))
+
+-- | Check without calling the guest, or evaluate under an exact budget.
+-- Hex keeps arbitrary Wire bytes out of the text worker protocol.
+pub fn profile_result(fs : List(CoreFn), entry, format, budget, identity) =
+  let (recipe, shapes) = identity
+  let shape = checked_shape(fs, entry, shapes)?
+  let Some(codec) = codec_of(fs) else Err("missing configuration encoder")
+  let fields = [
+      ("schema", JStr("prism-config-status-v1")),
+      ("entry", JStr(entry)),
+      ("recipe", JStr(recipe)),
+      ("output_shape", JStr(shape)),
+      ("inputs", JArr([])),
+      ("totality_badge", JStr("no claim")),
+    ]
+  if format == "check" then
+    Ok(encode(JArr([
+        JObj(Cons(("status", JStr("checked")), fields)),
+        JStr(""),
+      ])))
+  else
+    evaluate_profile(fs, (entry, codec), format, budget, fields)
+
+fn evaluate_profile(fs, names, format, budget, fields) =
+  let (entry, codec) = names
+  let table = function_table(fs)
+  let base = Cons(("step_budget", JInt(budget)), fields)
+  match run_function(table, entry, [], budget) of
+    Err(Exhausted(n, stack)) =>
+      failed(
+          append(base, [
+              ("steps_consumed", JInt(n)),
+              ("stack", JArr(map(JStr, stack))),
+            ]),
+          "ConfigBudgetExceeded",
+          "step budget exceeded",
+        )
+    Err(why) => failed(base, "ConfigEvaluationError", stuck_message(why))
+    Ok((value, used)) =>
+      match (run_function(table, codec, [value], max(budget, config_steps()))) of
+        Ok((MTuple([MBuf(frame), MText(json)]), count)) =>
+          let status = append(base, [
+              ("status", JStr("evaluated")),
+              ("kind", JStr("ConfigEval")),
+              ("steps_consumed", JInt(used)),
+              ("codec_steps", JInt(count)),
+              ("projection", JStr(format)),
+              ("value", JStr(buf_hash(frame))),
+            ])
+          let output =
+            if format == "json" then
+              json
+            else
+              hex_encode(bytes_of_buf(frame))
+          Ok(encode(JArr([JObj(status), JStr(output)])))
+        Err(why) => failed(base, "ConfigEncodingError", stuck_message(why))
+        _ => Err("invalid configuration encoder result")
+
+fn checked_shape(fs, entry, shapes) =
+  let [f] = filter(\(f : CoreFn) -> f.name == entry, fs)
+  else
+    Err("missing configuration entry")
+  admitted(f)?
+  let TData(name, _) = f.body.result else Err("expected stable data")
+  let Some(shape) = assoc_get(shapes, name)
+  else
+    Err("expected data deriving (Serialize, Stable)")
+  Ok(shape)

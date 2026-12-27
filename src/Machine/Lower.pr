@@ -9,7 +9,13 @@ import Backend.Mangle (
   literal_name, arm_label, number_closure, native_symbol, lambda_symbol,
   apply_symbol
 )
+import Ownership.Borrow (Loans)
+import Optimize.Graph (Proof, decision, Allowed)
 import Refusal (Refusal, reject, attempt)
+import Runtime.Primitive (
+  select_primitive, CallWords, CallSmall, CallDouble, RandomWord, CountWord,
+  NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported
+)
 import Data.List (
   append, map, range, zip, flatten, replicate, map_accum, zip_with, concat_map
 )
@@ -18,12 +24,13 @@ import Data.Map (
   map_lookup, map_lookup_default, map_from_list, map_values, map_size
 )
 import Data.Foldable (length)
-import Data.Set (set_to_list, set_from_list, set_difference)
+import Data.Set (set_member, set_to_list, set_from_list, set_difference)
 
 type Context = Context {
   layout: Layout,
   signatures: Map(String, (Class, List(Class))),
-  tags: Map(Int, Int)
+  tags: Map(Int, Int),
+  arities: Map(Int, Int)
 }
 
 fn physical(s : String) : Class ! {Refusal} =
@@ -53,7 +60,12 @@ fn context(p : Program, groups : Map(Int, List(Lifted))) : Context ! {Refusal} =
     reject("duplicate lifted function")
   let all =
     append(map(entry_signature, p.entries), map(prototype, p.layout.runtime))
-  Context { layout = p.layout, signatures = map_from_list(all), tags = tags }
+  Context {
+    arities = map_from_list(map(\(f : Lifted) -> (f.id, length(f.params)), p.lambdas)),
+    layout = p.layout,
+    signatures = map_from_list(all),
+    tags = tags
+  }
 
 fn closure_tag(c : Context, id : Int) : Int ! {Refusal} =
   match map_lookup(id, c.tags) of
@@ -64,7 +76,7 @@ fn word_args(xs : List(Value)) = map(\(x) -> (Word, x), xs)
 
 -- A generated function takes and returns words.
 fn helper(name : String, xs : List(Value)) : Value ! {Code} =
-  call(name, word_args(xs), Word)
+  call(Internal(name), word_args(xs), Word)
 
 fn signature(
   c : Context,
@@ -84,8 +96,15 @@ fn runtime(
   name : String,
   xs : List(Value)
 ) : Value ! {Code, Refusal} =
-  let (result, params) = signature(c, name, length(xs))
-  call(name, zip(params, xs), result)
+  invoke(c, External(name), xs)
+
+fn invoke(
+  c : Context,
+  target : Callee,
+  xs : List(Value)
+) : Value ! {Code, Refusal} =
+  let (result, params) = signature(c, callee_name(target), length(xs))
+  call(target, zip(params, xs), result)
 
 fn cell_tag(c : Context, x : Value) = load(x, c.layout.tag)
 
@@ -121,8 +140,8 @@ let release_name = "prism_rc_dec"
 let tag_modulus = 2
 
 -- An Int may promote to a heap cell, so the guard inspects the physical
--- word. Only a real cell reaches the runtime, where static cells, arenas
--- and final releases are handled.
+-- word. A selector may update ordinary counts inline and delegate final
+-- release and instrumentation to the runtime.
 fn count_word(name : String, x : Value) : Value ! {Code} =
   match x of
     Imm(n) if n == 0 || not(n % tag_modulus == 0) => ()
@@ -219,11 +238,6 @@ fn int_op(
           retag(compare(t, runtime(c, "prism_rt_int_cmp", [x, y]), Imm(0)))
         None => reject("unknown binary operation {op}")
 
-fn consuming(c : Context, name : String, x : Value) : Value ! {Code, Refusal} =
-  let result = runtime(c, name, [x])
-  release(x)
-  result
-
 let hardware =
   [
       ("AbsFloat", FloatAbs),
@@ -234,74 +248,42 @@ let hardware =
       ("Trunc", FloatTrunc),
     ]
 
-let to_integer =
-  [
-      ("Truncate", None),
-      ("FloorToInt", Some(FloatFloor)),
-      ("CeilToInt", Some(FloatCeil)),
-    ]
-
-fn rounded(step : Option(UnOp), f : Value) : Value ! {Code} =
-  match step of
-    Some(op) => unary(op, f)
-    None => f
-
-fn float_primitive(
-  c : Context,
-  op : String,
-  x : Value
-) : Value ! {Code, Refusal} =
-  if op == "ToFloat" then
-    float_out(c, unary(IntToFloat, untag(x)))
-  else
-    let f = float_in(c, x)
-    match assoc_get(to_integer, op) of
-      Some(step) =>
-        runtime(c, "prism_int_of_long", [unary(FloatToInt, rounded(step, f))])
-      None =>
-        match assoc_get(hardware, op) of
-          Some(kind) => float_out(c, unary(kind, f))
-          None =>
-            match map_lookup(op, c.layout.math) of
-              None => reject("unsupported primitive {op}")
-              Some(symbol) => float_out(c, runtime(c, symbol, [f]))
-
--- Call primitives according to their runtime ownership contracts.
+-- | Emit the selected word operation before consuming its borrowed input.
 fn primitive(
   c : Context,
   op : String,
   xs : List(Value)
 ) : Value ! {Code, Refusal} =
-  match xs of
-    [_] if op == "Fatal" => runtime(c, "prism_fatal", xs)
-    [n] if op == "ErrorInt" => runtime(c, "prism_error_int", [untag(n)])
-    [] if op == "Rand" => retag(runtime(c, "prism_prim_rand", []))
-    [seed] if op == "Srand" => runtime(c, "prism_srand", [untag(seed)])
-    [] if op == "PrintNl" => runtime(c, "prism_print_nl", [])
-    [] if op == "ReadInt" => runtime(c, "prism_prim_read_int", [])
-    [] if op == "ReadLine" => runtime(c, "prism_prim_read_line", [])
-    [x] if op == "Print" || op == "PrintS" => consuming(c, "prism_print_int", x)
-    [x] if op == "PrintF" =>
-      let r = runtime(c, "prism_print_float", [float_in(c, x)])
-      release(x)
-      r
-    [x] if op == "NegFloat" =>
-      let r = float_out(c, unary(FloatNeg, float_in(c, x)))
-      release(x)
-      r
-    [x] if op == "Dup" => count_word(retain_name, x)
-    [x] if op == "Drop" => count_word(release_name, x)
-    [_] if op == "RefNew" => runtime(c, "prism_ref_new", xs)
-    [x] if op == "RefGet" => consuming(c, "prism_ref_get", x)
-    [cell, _] if op == "RefSet" =>
-      let r = runtime(c, "prism_ref_set", xs)
-      release(cell)
-      r
-    [x] =>
-      let r = float_primitive(c, op, x)
-      release(x)
-      r
-    _ => reject("unsupported primitive {op}")
+  let (step, consumed) = select_primitive(op, xs)
+  let result =
+    match step of
+      CallWords(name, args) => runtime(c, name, args)
+      CallSmall(name, n) => runtime(c, name, [untag(n)])
+      CallDouble(name, n) => runtime(c, name, [float_in(c, n)])
+      RandomWord => retag(runtime(c, "prism_prim_rand", []))
+      CountWord(name, n) => count_word(name, n)
+      NegDouble(n) => float_out(c, unary(FloatNeg, float_in(c, n)))
+      ToInteger(mode, n) =>
+        let f = float_in(c, n)
+        let rounded =
+          match mode of
+            TowardZero => f
+            Downward => unary(FloatFloor, f)
+            Upward => unary(FloatCeil, f)
+        runtime(c, "prism_int_of_long", [unary(FloatToInt, rounded)])
+      MathFunction(key, n) =>
+        let f = float_in(c, n)
+        match assoc_get(hardware, key) of
+          Some(kind) => float_out(c, unary(kind, f))
+          None =>
+            match map_lookup(key, c.layout.math) of
+              None => reject("unsupported primitive {op}")
+              Some(symbol) => float_out(c, runtime(c, symbol, [f]))
+      Unsupported => reject("unsupported primitive {op}")
+  match consumed of
+    None => ()
+    Some(value) => release(value)
+  result
 
 fn adapt(c : Context, mode : InputMode, x : Value) : Value ! {Code, Refusal} =
   match mode of
@@ -362,7 +344,9 @@ fn operand(
       allocate(c, "prism_alloc", [], tag, operands(c, env, xs))
     Closure(id, names) =>
       let captured = map(\(x) -> lookup_word(env, x), names)
-      allocate(c, "prism_alloc_closure", [], closure_tag(c, id), captured)
+      let target = AllocateClosure(lambda_symbol(id))
+      let cell = invoke(c, target, [Imm(length(captured))])
+      fill(c, cell, closure_tag(c, id), captured)
 
 fn operands(
   c : Context,
@@ -388,13 +372,13 @@ fn bind_slots(c : Context, env, x : Value, slots, i : Int) =
       let value = cell_field(c, x, i)
       bind_slots(c, (name, value) :: env, x, rest, i + 1)
 
--- A return position remembers the arity of the function it returns from.
-type Destination = ContinueHere | ReturnToCaller(Int)
+-- A return position remembers the name and arity of the function it returns from.
+type Destination = ContinueHere | ReturnToCaller(String, Int)
 
 fn deliver(dest : Destination, x : Value) : Value ! {Code} =
   match dest of
     ContinueHere => x
-    ReturnToCaller(_) =>
+    ReturnToCaller(_, _) =>
       close(Return(x))
       Imm(0)
 
@@ -407,7 +391,7 @@ fn split(
 ) : Value ! {Code, Refusal} =
   match dest of
     ContinueHere => choose(cond, yes, no)
-    ReturnToCaller(_) =>
+    ReturnToCaller(_, _) =>
       let a = label("then")
       let b = label("else")
       close(Branch(cond, a, b))
@@ -462,7 +446,10 @@ fn direct_call(
   signature(c, symbol, length(args))
   match dest of
     ContinueHere => helper(symbol, args)
-    ReturnToCaller(n) =>
+    ReturnToCaller(caller, _) if caller == symbol =>
+      close(Recur(args))
+      Imm(0)
+    ReturnToCaller(_, n) =>
       close(TailCall(tail_mode(n, length(args)), symbol, args))
       Imm(0)
 
@@ -478,6 +465,15 @@ fn emit_term(
       let value = emit_term(c, env, first, ContinueHere)
       emit_term(c, (x, value) :: env, rest, dest)
     Direct(name, xs) => direct_call(c, name, operands(c, env, xs), dest)
+    Apply(Yield(Closure(id, names)), xs) if map_lookup_default(id, 0 - 1, c.arities) == length(xs) =>
+      -- Ownership insertion has already supplied the closure's credits.
+      -- Lend them to the body, then drop them in place of the closure.
+      let captured = map(\(x) -> lookup_word(env, x), names)
+      let args = operands(c, env, xs)
+      let callee = KnownClosure(lambda_symbol(id), length(captured))
+      let r = call(callee, word_args(append(captured, args)), Word)
+      release_all(captured)
+      deliver(dest, r)
     Apply(f, xs) =>
       let closure = emit_term(c, env, f, ContinueHere)
       let args = operands(c, env, xs)
@@ -504,14 +500,13 @@ fn emit_term(
       deliver(dest, fill(c, p, tag, operands(c, env, xs)))
     Initialize(_, _) => reject("expected a product for arena initialization")
     Recycle(x, a, rest) =>
-      let token = runtime(c, "prism_reuse_token", [operand(c, env, a)])
+      let token = invoke(c, TakeStorage, [operand(c, env, a)])
       emit_term(c, (x, token) :: env, rest, dest)
     Rebuild(x, Product(tag, _, xs)) =>
       let token = lookup_word(env, x)
-      deliver(
-          dest,
-          allocate(c, "prism_reuse_alloc", [token], tag, operands(c, env, xs)),
-        )
+      let fields = operands(c, env, xs)
+      let storage = invoke(c, ReuseStorage, [token, Imm(length(fields))])
+      deliver(dest, fill(c, storage, tag, fields))
     Rebuild(_, _) => reject("expected a product for reuse")
 
 fn emit_function(
@@ -523,15 +518,31 @@ fn emit_function(
   let n = length(params)
   function(name, n) fn
     let env = zip(params, map(param, range(0, n)))
-    emit_term(c, env, body, ReturnToCaller(n))
+    emit_term(c, env, body, ReturnToCaller(name, n))
     ()
 
-fn directs(c : Context, fs : List(Entry)) : List(Function) ! {Refusal} =
+fn directs(
+  c : Context,
+  fs : List(Entry),
+  proof : Proof,
+  loans : Loans
+) : List(Function) ! {Refusal} =
   match fs of
     [] => []
     f :: rest =>
       let first = emit_function(c, native_symbol(f.name), f.params, f.body)
-      first :: directs(c, rest)
+      let modes = map(
+          \(x) -> if set_member(x, loans.borrowed) then Loan else Transfer,
+          f.params,
+        )
+      let effects =
+        if decision(proof, f.name) == Allowed then
+          NoSuspend
+        else
+          UnknownEffects
+      let facts =
+        Convention { passing = modes, suspension = effects, captures = None }
+      { first | convention = facts } :: directs(c, rest, proof, loans)
 
 fn lifteds(c : Context, fs : List(Lifted)) : List(Function) ! {Refusal} =
   match fs of
@@ -543,7 +554,15 @@ fn lifteds(c : Context, fs : List(Lifted)) : List(Function) ! {Refusal} =
           append(f.captures, f.params),
           f.body,
         )
-      first :: lifteds(c, rest)
+      let n = length(f.captures)
+      let modes =
+        append(replicate(n, Loan), replicate(length(f.params), Transfer))
+      let facts = Convention {
+        passing = modes,
+        suspension = UnknownEffects,
+        captures = Some(n)
+      }
+      { first | convention = facts } :: lifteds(c, rest)
 
 fn dispatch_arms(c : Context, fs : List(Lifted)) : Unit ! {Code} =
   match fs of
@@ -567,6 +586,15 @@ fn dispatcher(
 ) : Function ! {Refusal} =
   let fs = map_lookup_default(n, [], groups)
   let cases = map(\(f) -> dispatch_case(c, f), fs)
+  let dispatch = dispatch_body(c, fs, n, cases)
+  let facts = Convention {
+    passing = Loan :: replicate(n, Transfer),
+    suspension = UnknownEffects,
+    captures = None
+  }
+  { dispatch | convention = facts }
+
+fn dispatch_body(c, fs, n, cases) =
   function(apply_symbol(n), n + 1) fn
     close(Switch(cell_tag(c, param(0)), "invalid", cases))
     dispatch_arms(c, fs)
@@ -613,10 +641,10 @@ fn externs(c : Context, fs : List(Function)) : List(Extern) =
       set_to_list(set_difference(wanted, defined)),
     )
 
-fn generate(p : Program) : Module ! {Refusal} =
+fn generate(p : Program, facts : (Proof, Loans)) : Module ! {Refusal} =
   let groups = group_by(\(f : Lifted) -> length(f.params), p.lambdas)
   let c = context(p, groups)
-  let entries = directs(c, p.entries)
+  let entries = directs(c, p.entries, fst(facts), snd(facts))
   let lambdas = lifteds(c, p.lambdas)
   let applies =
     dispatchers(c, groups, set_to_list(set_from_list(p.applications)))
@@ -628,5 +656,5 @@ fn generate(p : Program) : Module ! {Refusal} =
   }
 
 -- | Lower a complete program, refusing unsupported operations.
-pub fn lower_program(p : Program) : Result(Module, String) =
-  attempt(\() -> generate(p))
+pub fn lower_program(p : Program, facts : (Proof, Loans)) : Result(Module, String) =
+  attempt(\() -> generate(p, facts))

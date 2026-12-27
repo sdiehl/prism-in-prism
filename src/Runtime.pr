@@ -140,6 +140,7 @@ pub fn effect_calls() : List((String, String)) =
       ("prim_store_get", "StoreGet"),
       ("prim_store_has", "StoreHas"),
       ("prim_store_put", "StorePut"),
+      ("prim_terminal_read", "TerminalRead"),
       ("prim_wall_now", "WallNow"),
       ("prim_write_bytes", "WriteBytesFile"),
       ("probe_enabled", "ProbeEnabled"),

@@ -62,6 +62,10 @@ def check(image, work, rebuild):
         return result.stdout
 
     assert b"build" in cli("--help")
+    assert b"create-native" in cli("patch", "--help")
+    assert b"REPLACEMENT" in cli("patch", "create-native", "--help")
+    assert b"KIND" in cli("store", "query", "--help")
+    cli("patch", "create-native", "Missing.pr", "f", success=False)
     assert cli("--version").startswith(b"prism ")
     (src / "Main.pr").write_text("import M (answer)\nfn main() = print(answer())\n")
     member = src / "M.pr"
@@ -140,6 +144,21 @@ test fn survivor() = ()
     assert failed.returncode == 1 and b"survivor" in failed.stdout
     assert b"DeadlineExceeded" in failed.stderr and b"3 failures across 5 tests" in failed.stderr
     assert not list(project.glob(".prism-tests.*"))
+    # A case whose result would be discarded must be refused, not reported ok.
+    malformed = project / "Malformed.pr"
+    for case, reason in (
+        ('bad(x : Int) = expect(1 > 2, "x")', b"test function `bad` must take no parameters"),
+        ("main() = ()", b"test function `main` may not be named `main`"),
+        ("bad() = expect(1 > 2)", b"E1022"),
+        ("bad() = 1 > 2", b"E1022"),
+        ("bad() : Int = 3", b"E1022"),
+    ):
+        malformed.write_text(f"import Test (expect)\ntest fn {case}\n")
+        refused = subprocess.run(["prism", "test", malformed.name], cwd=project, env=env,
+                                 capture_output=True, timeout=120)
+        assert refused.returncode == 1 and reason in refused.stderr, (case, refused.stderr)
+        assert b"ok " not in refused.stdout and b"0 tests" in refused.stderr
+    malformed.unlink()
     fixture = Path("tests/lowering/cases/BoxedChoice.pr")
     (project / fixture).parent.mkdir(parents=True)
     shutil.copy2(ROOT / fixture, project / fixture)

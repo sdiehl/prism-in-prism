@@ -1,38 +1,83 @@
 -- | Installed compiler. Only explicit dumps expose intermediate artifacts.
 import Cli (
-  Command, Group, SubCmd, Parsed, ShowHelp, BadUsage, run_argv, arg_str,
+  Command, Tree, Plain, Parsed, ShowHelp, BadUsage, run_argv, arg_str, pure_p,
   arg_str_default, opt_str, opt_int, switch, build2, build3, build4, ap_p, map_p
+)
+import Tool.StableLock (wire_goldens, stable_lock)
+import Tool.CodeIndex (code_index, source_diff)
+import Tool.Qualification (attest, compare_seed)
+import Tool.Config (configure)
+import Tool.Vendor (add_package, vendor, export_source)
+import Tool.Packages (init_package, why_package)
+import Tool.ShowLineage (
+  lineage_diff, check_certificate, show_lineage, verify_lineage, why_lineage
 )
 import Tool.Evidence (evidence, packet, field)
 import Tool.Explain (allocation, effect_report, slower)
 import Json (JStr)
-import Reports (problem, render_problem)
+import Reports (problem)
+import Reports.Render (render_problem)
+import Store.Collect (collect_store)
 import Store.Index (open_index, lookup_entry, describe, instance_address)
 import Tool.Diagnostics (diagnostic_page)
-import Tool.Format (format_file)
+import Tool.Format (format_files)
+import Tool.Lint (lint_files)
+import Tool.Report (pipeline_report)
+import Tool.Docs (document)
+import Tool.Execution (launch, scratch)
+import Tool.Host (remove_tree)
+import Tool.Package (Packages, build_directory, lint_levels)
+import Store.Native (produce, native_store, read_native)
 import Tool.Semantic (store_action, author)
-import Tool.Patch (run_patch)
+import Tool.Patch (run_patch, fetch_native)
 import Tool.Check (check_cache, check_cached, explain_check)
 import Tool.Host (setting, c_compiler)
 import Tool.Tests (run_tests)
 import Tool.Bootstrap (bootstrap, bootstrap_tools)
 import Backend.Capture (save_machine)
 import Worker (artifact_within, artifact_at, effect_artifact)
-import Policy (Policy, policy, Standard)
-import Tool.Package (on_disk, with_manifests, target)
+import Policy (Policy, policy, Standard, Raw)
+import Tool.Package (Target, on_disk, with_manifests, target)
 import Backend.Pipeline (link_ir)
-import Machine.Pipeline (machine_text, link_machine)
+import Machine.Pipeline (machine_text, link_machine, write_wasm, Options)
 import Data.String (ends_with, starts_with, trim, split, str_join)
 import Data.List (partition, map)
 import Stage0 (compiler_version)
 
+let retention_days = 30
+
 type Request
   = Build(String, String, Result(Policy, String), (Bool, Bool, String))
   | TestFiles(String, Int, Result(Policy, String))
-  | Bootstrap(Bool, Result(Policy, String))
+  | Bootstrap(Bool, Result(Policy, String), String)
   | Check(String, Bool, Bool, Bool, Bool)
+  | Configure(String, String, Int, Bool)
+  | CollectStore(Int, Bool)
+  | LockStore(String, Bool)
+  | VendorPackage(String, String)
+  | ExportPackage(String, String)
+  | InitPackage
+  | WhyPackage(String)
+  | Lineage(String, Bool)
+  | VerifyLineage(String, String)
+  | CheckCertificate(String, String)
+  | SourceIndex(String, String, Bool, Bool)
+  | DiffSource(String, String, Bool)
+  | AttestStore(String)
+  | CheckBootstrap(String, String, Bool)
+  | WireStore(String, Bool)
+  | AddPackage(String)
+  | WhyLineage(String, String, Bool)
   | ExplainCode(String)
-  | FormatFile(String, Bool, Bool)
+  | FormatFile(List(String), Bool, Bool)
+  | LintFiles(List(String), Bool, Bool)
+  | Docs(String, String, Bool)
+  | PipelineReport(String)
+  | Interactive
+  | CleanBuild(String)
+  | RunProgram(String, Result(Policy, String), Playback, List(String))
+  | Semantic(String, String, String, String)
+  | CreateNative(String, String, String)
   | StoreRead(String, String, String, Bool)
   | PatchRun(String, String, String, (String, String))
   | WhyEffect(String, String, String, Bool)
@@ -47,9 +92,134 @@ let newline_byte = 10
 
 fn store_request(r) = \(n) -> \(c) -> \(j) -> StoreRead(r, n, c, j)
 
-fn patch_request(v) = \(r) -> \(f) -> patch_args(v, r, f)
+fn leaf(key, about, parser) =
+  Command { name = key, about = about, body = Plain(parser) }
 
-fn patch_args(v, r, f) = \(a) -> \(x) -> PatchRun(v, r, f, (a, x))
+fn patch_subject(verb, root) =
+  \(file) -> \(arg) -> PatchRun(verb, root, file, (arg, ""))
+
+fn patch_source(verb, root, file) =
+  \(arg) -> \(extra) -> PatchRun(verb, root, file, (arg, extra))
+
+fn patch_commands() =
+  let root = arg_str("ROOT", "Store directory")
+  let file = arg_str("FILE", "Source file")
+  let name = arg_str("NAME", "Definition name")
+  let replacement = arg_str("REPLACEMENT", "New definition source")
+  let simple = \(verb) -> build2(\(r) -> \(f) -> PatchRun(verb, r, f, ("", "")), root, file)
+  let single =
+    \(verb, arg) -> build3(\(r) -> patch_subject(verb, r), root, file, arg)
+  let create = \(verb, arg) -> build4(\(r) -> \(f) -> patch_source(verb, r, f), root, file, arg, replacement)
+  Command {
+    name = "patch",
+    about = "Stage, commit or discard one definition patch in a store",
+    body = Tree([
+        leaf("fetch", "Fetch a definition", single("fetch", name)),
+        leaf("impact", "List affected definitions", single("impact", name)),
+        leaf("create", "Propose a replacement", create("create", name)),
+        leaf(
+            "create-from",
+            "Use a fetched definition",
+            create("create-from", arg_str("FETCH", "Fetch JSON")),
+          ),
+        leaf(
+            "create-native",
+            "Propose directly from source",
+            build3(
+                \(f) -> \(n) -> \(x) -> CreateNative(f, n, x),
+                file,
+                name,
+                replacement,
+              ),
+          ),
+        leaf(
+            "apply",
+            "Judge and stage a proposal",
+            single("apply", arg_str("PATCH", "Proposal JSON")),
+          ),
+        leaf("commit", "Publish the staged patch", simple("commit")),
+        leaf("discard", "Drop the staged patch", simple("discard")),
+      ])
+  }
+
+fn store_commands() =
+  let file = arg_str("FILE", "Source file")
+  let root = arg_str("ROOT", "Store directory")
+  let name = arg_str("NAME", "Definition or instance type")
+  Command {
+    name = "store",
+    about = "Maintain and query the semantic store",
+    body = Tree([
+        leaf(
+            "attest",
+            "Execute with LLVM and native and compare both streams",
+            map_p(AttestStore, file),
+          ),
+        leaf(
+            "wire",
+            "Reseat frozen rung shapes",
+            build2(
+                \(f) -> \(a) -> WireStore(f, a),
+                file,
+                switch("accept", "", "Rewrite frozen badges"),
+              ),
+          ),
+        leaf(
+            "gc",
+            "Collect unreferenced store entries",
+            build2(
+                \(d) -> \(dry) -> CollectStore(d, dry),
+                opt_int("days", "", "DAYS", "Minimum age", retention_days),
+                switch("dry-run", "", "Only report"),
+              ),
+          ),
+        leaf(
+            "lock",
+            "Verify stable migration behavior",
+            build2(
+                \(f) -> \(a) -> LockStore(f, a),
+                file,
+                switch("accept", "", "Write migration lock"),
+              ),
+          ),
+        leaf(
+            "read",
+            "Read a stored definition",
+            build4(
+                store_request,
+                root,
+                name,
+                opt_str("class", "", "CLASS", "Query a canonical instance", ""),
+                switch("json", "", "Emit JSON"),
+              ),
+          ),
+        leaf(
+            "query",
+            "Query the checked source",
+            build3(
+                \(k) -> \(n) -> \(f) -> Semantic("query", k, n, f),
+                arg_str("KIND", "Query kind"),
+                name,
+                file,
+              ),
+          ),
+        leaf(
+            "produce",
+            "Publish a verified typed Core generation",
+            build2(\(r) -> \(f) -> Semantic("produce", r, "", f), root, file),
+          ),
+        leaf(
+            "refresh",
+            "Publish a namespace",
+            build2(\(r) -> \(f) -> Semantic("refresh", r, "", f), root, file),
+          ),
+        leaf(
+            "namespace",
+            "Show the namespace root",
+            map_p(\(f) -> Semantic("namespace", "", "", f), file),
+          ),
+      ])
+  }
 
 fn check_request(s) = \(cold) -> \(stats) -> check_output(s, cold, stats)
 
@@ -75,34 +245,294 @@ fn alloc_request(n) = \(f) -> \(o) -> \(args) -> WhyAlloc(n, f, o, args)
 fn slow_request(n) = \(fs) -> \(roots) -> \(j) -> WhySlower(n, fs, roots, j)
 
 fn explain_command() =
-  SubCmd {
-    key = "explain",
-    about = "Explain a diagnostic code with an example and a fix",
-    sub = map_p(
-        \(code) -> ExplainCode(code),
-        arg_str("CODE", "Diagnostic code such as E1001 or 1001"),
-      )
+  leaf(
+      "explain",
+      "Explain a diagnostic code with an example and a fix",
+      map_p(
+          \(code) -> ExplainCode(code),
+          arg_str("CODE", "Diagnostic code such as E1001 or 1001"),
+        ),
+    )
+
+fn format_command(paths) =
+  leaf(
+      "fmt",
+      "Format files, directories or stdin",
+      build3(
+          \(name) -> \(check) -> \(stdout) -> FormatFile(name, check, stdout),
+          pure_p(paths),
+          switch("check", "", "Check formatting without writing"),
+          switch("stdout", "", "Print the formatted file without writing"),
+        ),
+    )
+
+fn generator() =
+  opt_str(
+      "backend",
+      "",
+      "NAME",
+      "Code generator (llvm, native or native-scan for linear scan, native-stack for stack slots, wasm for a 64-bit WebAssembly module, partial)",
+      "llvm",
+    )
+
+fn build_options(file, out, level, general) =
+  let save =
+    switch("save-temps", "", "Retain LLVM intermediates or the native object")
+  build4(
+      build_request,
+      file,
+      out,
+      settings(level, general, "2"),
+      build3(
+          \(s) -> \(j) -> \(b) -> (s, j, b),
+          save,
+          switch("json", "", "Emit build diagnostics as JSON"),
+          generator(),
+        ),
+    )
+
+let config_budget = 1000000
+
+fn evaluation(s) =
+  \(f) -> \(n) -> \(j) -> Configure(s, if f == "check" then "" else f, n, j)
+
+fn config_commands(json) =
+  let selector = arg_str("FILE[:DEF]", "Configuration entry (default config)")
+  let check =
+    build2(\(s) -> \(j) -> Configure(s, "check", 0, j), selector, json)
+  let evaluate = build4(
+      evaluation,
+      selector,
+      opt_str("format", "", "FORMAT", "wire or json", "wire"),
+      opt_int("max-steps", "", "N", "Evaluation budget", config_budget),
+      json,
+    )
+  Command {
+    name = "config",
+    about = "Check or evaluate pure configurations",
+    body = Tree([
+        leaf("check", "Validate without evaluating", check),
+        leaf("eval", "Write the encoded value to stdout", evaluate),
+      ])
   }
 
-fn format_command() =
-  SubCmd {
-    key = "fmt",
-    about = "Format a source file in place",
-    sub = build3(
-        \(name) -> \(check) -> \(stdout) -> FormatFile(name, check, stdout),
-        arg_str("FILE", "Source file"),
-        switch("check", "", "Check formatting without writing"),
-        switch("stdout", "", "Print the formatted file without writing"),
-      )
+fn package_commands() =
+  Command {
+    name = "pkg",
+    about = "Manage packages",
+    body = Tree([
+        leaf(
+            "add",
+            "Add a content pin",
+            map_p(AddPackage, arg_str("TARGET", "Content digest")),
+          ),
+        leaf(
+            "vendor",
+            "Pin a local package or restore its bundles",
+            build2(
+                \(n) -> \(d) -> VendorPackage(n, d),
+                arg_str("NAME", "Package name"),
+                arg_str_default("DIR", "Local package", ""),
+              ),
+          ),
+        leaf(
+            "export",
+            "Export a checked namespace",
+            build2(
+                \(f) -> \(d) -> ExportPackage(f, d),
+                arg_str("FILE", "Source file"),
+                opt_str("out", "o", "DIR", "Destination", "target/export"),
+              ),
+          ),
+        leaf("init", "Create a package interactively", pure_p(InitPackage)),
+        leaf(
+            "why",
+            "Explain a locked dependency",
+            map_p(WhyPackage, arg_str("TARGET", "Name or digest")),
+          ),
+      ])
   }
 
-fn options() =
+fn why_command(json, output) =
+  build3(
+      \(f) -> \(o) -> \(j) -> WhyLineage(f, o, j),
+      arg_str("FILE", "Artifact or lineage sidecar"),
+      output,
+      json,
+    )
+
+fn lineage_commands(json) =
+  let show_graph = build2(
+      \(f) -> \(j) -> Lineage(f, j),
+      arg_str("FILE", "Artifact or lineage sidecar"),
+      json,
+    )
+  Command {
+    name = "lineage",
+    about = "Inspect recorded inputs and outputs",
+    body = Tree([
+        leaf("show", "Render a lineage graph", show_graph),
+        leaf(
+            "verify",
+            "Rehash recorded files",
+            build2(
+                \(f) -> \(c) -> VerifyLineage(f, c),
+                arg_str("FILE", "Lineage graph"),
+                opt_str("certify", "", "CERT", "Write rehash evidence", ""),
+              ),
+          ),
+        leaf(
+            "check-cert",
+            "Check a certificate binding",
+            build2(
+                \(c) -> \(f) -> CheckCertificate(c, f),
+                arg_str("CERT", "Certificate"),
+                arg_str("FILE", "Lineage graph"),
+              ),
+          ),
+        leaf(
+            "why",
+            "Explain an output",
+            why_command(json, arg_str("OUTPUT", "Recorded path or stdout")),
+          ),
+      ])
+  }
+
+fn either_flag(name, alternate, help) =
+  build2(
+      \(x) -> \(y) -> x || y,
+      switch(name, "", help),
+      switch(alternate, "", help),
+    )
+
+fn output_command(json) =
+  leaf(
+      "why-output",
+      "Explain an output",
+      why_command(
+          json,
+          arg_str_default("OUTPUT", "Recorded path or stdout", ""),
+        ),
+    )
+
+fn lint_command(extra, json) =
+  leaf(
+      "lint",
+      "Check source files or directories",
+      build2(
+          \(j) -> \(a) -> LintFiles(extra, j, a),
+          json,
+          switch("advisory", "", "Report without failing"),
+        ),
+    )
+
+fn index_request(f) = \(o) -> \(h) -> \(c) -> SourceIndex(f, o, h, c)
+
+fn diff_command(json) =
+  leaf(
+      "diff",
+      "Compare source identities or lineage receipts",
+      build3(
+          \(a) -> \(b) -> \(j) -> DiffSource(a, b, j),
+          arg_str("OLD", "Prior source or receipt"),
+          arg_str("NEW", "New source or receipt"),
+          json,
+        ),
+    )
+
+fn index_command() =
+  leaf(
+      "index",
+      "Index semantic definitions",
+      build4(
+          index_request,
+          arg_str("FILE", "Source file"),
+          opt_str("out", "o", "FILE", "Destination", "target/index.json"),
+          switch("no-source", "", "Omit source text"),
+          switch("check", "", "Check a committed index"),
+        ),
+    )
+
+fn bootstrap_command(smoke, level, general, json) =
+  Command {
+    name = "bootstrap",
+    about = "Check or rebuild the installed compiler",
+    body = Tree([
+        leaf(
+            "check",
+            "Verify Core and optionally compare another installed frontend",
+            build3(
+                \(f) -> \(p) -> \(j) -> CheckBootstrap(f, p, j),
+                arg_str("FILE", "Source file"),
+                opt_str("against", "", "DIR", "Previous installation", ""),
+                json,
+              ),
+          ),
+        leaf(
+            "build",
+            "Rebuild both tools and check the fixed point",
+            build3(
+                \(s) -> \(o) -> \(b) -> Bootstrap(s, o, b),
+                smoke,
+                settings(level, general, "0"),
+                generator(),
+              ),
+          ),
+      ])
+  }
+
+type Playback
+  = PlainRun(String)
+  | RecordRun(String, String)
+  | ReplayRun(String, String)
+
+fn recording(backend, trace) =
+  if trace == "" then
+    PlainRun(backend)
+  else
+    RecordRun(backend, trace)
+
+fn run_command(file, selection, extra) =
+  let trace =
+    opt_str("record", "", "TRACE", "Create a private execution trace", "")
+  let mode = build2(\(b) -> \(t) -> recording(b, t), generator(), trace)
+  leaf(
+      "run",
+      "Build and run a native program",
+      build3(
+          \(s) -> \(o) -> \(m) -> RunProgram(s, o, m, extra),
+          file,
+          selection,
+          mode,
+        ),
+    )
+
+fn exec_command(file, selection) =
+  let trace = arg_str("TRACE", "Recorded execution")
+  let mode = build2(\(b) -> \(t) -> ReplayRun(b, t), generator(), trace)
+  let replay = build3(
+      \(s) -> \(o) -> \(m) -> RunProgram(s, o, m, []),
+      file,
+      selection,
+      mode,
+    )
+  Command {
+    name = "exec",
+    about = "Inspect recorded executions",
+    body = Tree([leaf("replay", "Replay without repeating external effects", replay)])
+  }
+
+fn options(extra) =
   let file = arg_str_default(
       "FILE",
       "Prism entry file or package directory (default the package here, else src/Main.pr)",
       "",
     )
-  let out = opt_str("output", "o", "PATH", "Executable path", "a.out")
+  let out = build2(
+      \(long) -> \(short) -> if long == "" then short else long,
+      opt_str("out", "", "PATH", "Executable path", ""),
+      opt_str("output", "o", "PATH", "Executable path", "a.out"),
+    )
   let level = opt_str(
       "opt",
       "O",
@@ -115,25 +545,7 @@ fn options() =
   let phase = arg_str("PHASE", "core, lowered, machine or llvm")
   let general = switch("general", "", "Use the general effect convention")
   let selection = build2(\(l) -> \(g) -> policy(l, g, "0"), level, general)
-  let save = switch("save-temps", "", "Retain Core, lowered and LLVM artifacts")
-  let build = build4(
-      build_request,
-      file,
-      out,
-      settings(level, general, "2"),
-      build3(
-          \(s) -> \(j) -> \(b) -> (s, j, b),
-          save,
-          switch("json", "", "Emit build diagnostics as JSON"),
-          opt_str(
-              "backend",
-              "",
-              "NAME",
-              "Code generator (llvm or native)",
-              "llvm",
-            ),
-        ),
-    )
+  let build = build_options(file, out, level, general)
   let root = arg_str_default(
       "PATH",
       "Test file or directory (default src and tests)",
@@ -153,155 +565,118 @@ fn options() =
   Command {
     name = "prism",
     about = "Compile Prism programs",
-    body = Group([
+    body = Tree([
+        config_commands(json),
+        package_commands(),
+        lineage_commands(json),
+        output_command(json),
         explain_command(),
-        format_command(),
-        SubCmd { key = "test", about = "Run native tests", sub = tests },
-        SubCmd {
-          key = "bootstrap",
-          about = "Rebuild both tools and check the fixed point",
-          sub = build2(
-              \(s) -> \(o) -> Bootstrap(s, o),
-              smoke,
-              settings(level, general, "0"),
-            )
-        },
-        SubCmd {
-          key = "build",
-          about = "Build a native executable",
-          sub = build
-        },
-        SubCmd {
-          key = "store",
-          about = "Read ROOT NAME, query KIND NAME FILE, namespace FILE or refresh DIR FILE",
-          sub = build4(
-              store_request,
-              arg_str("ROOT", "Store directory"),
-              arg_str("NAME", "Definition or instance type"),
-              opt_str("class", "", "CLASS", "Query a canonical instance", ""),
-              switch("json", "", "Emit JSON"),
-            )
-        },
-        SubCmd {
-          key = "why-effect",
-          about = "Trace a checked effect through calls and handlers",
-          sub = build4(
-              effect_request,
-              function,
-              arg_str("EFFECT", "Effect label"),
-              file,
-              json,
-            )
-        },
-        SubCmd {
-          key = "why-alloc",
-          about = "Explain reuse in verified ownership output",
-          sub = build4(
-              alloc_request,
-              function,
-              file,
-              selection,
-              build2(
-                  \(p) -> \(j) -> (p, j),
-                  opt_str(
-                      "profile",
-                      "",
-                      "FILE",
-                      "Optional site measurements",
-                      "",
-                    ),
-                  json,
-                ),
-            )
-        },
-        SubCmd {
-          key = "why-slower",
-          about = "Compare profiles with matching runtime and output",
-          sub = build4(
-              slow_request,
-              function,
-              build2(
-                  \(b) -> \(a) -> (a, b),
-                  arg_str("PROFILE", "Current profile"),
-                  opt_str("against", "", "FILE", "Baseline profile", ""),
-                ),
-              build2(
-                  \(a) -> \(b) -> (a, b),
-                  opt_str(
-                      "baseline-store",
-                      "",
-                      "ROOT",
-                      "Frozen baseline store",
-                      "",
-                    ),
-                  opt_str(
-                      "current-store",
-                      "",
-                      "ROOT",
-                      "Frozen current store",
-                      "",
-                    ),
-                ),
-              json,
-            )
-        },
-        SubCmd {
-          key = "patch",
-          about = "Stage, commit or discard one definition patch in a store",
-          sub = ap_p(
-              build4(
-                  patch_request,
-                  arg_str(
-                      "VERB",
-                      "fetch, impact, create, create-from, create-native FILE NAME REPLACEMENT, apply, commit or discard",
-                    ),
-                  arg_str("ROOT", "Store root"),
-                  arg_str("FILE", "Source file"),
-                  arg_str_default(
-                      "ARG",
-                      "Definition name, fetch for create-from, or patch to apply",
-                      "",
-                    ),
-                ),
-              arg_str_default(
-                  "REPLACEMENT",
-                  "Source of the new definition",
-                  "",
-                ),
-            )
-        },
-        SubCmd {
-          key = "why-rebuild",
-          about = "Compare current sources with the last successful check",
-          sub = build2(
-              \(s) -> \(j) -> WhyRebuild(s, j),
-              file,
-              switch("json", "", "Emit JSON"),
-            )
-        },
-        SubCmd {
-          key = "check",
-          about = "Check a module and its imports",
-          sub = ap_p(
-              build4(
-                  check_request,
-                  file,
-                  switch("no-cache", "", "Ignore saved checks"),
-                  switch("stats", "", "Report check reuse"),
-                  switch("json", "", "Emit diagnostics from a clean check"),
-                ),
-              switch(
-                  "no-warn-shadowing",
-                  "",
-                  "Suppress global shadowing warnings",
-                ),
-            )
-        },
-        SubCmd {
-          key = "dump",
-          about = "Print a compiler artifact",
-          sub = dump
-        },
+        format_command(extra),
+        lint_command(extra, json),
+        leaf(
+            "docs",
+            "Write Markdown API documentation",
+            build3(
+                \(s) -> \(d) -> \(c) -> Docs(s, d, c),
+                file,
+                opt_str("out", "o", "PATH", "Documentation directory", "docs"),
+                switch("check", "", "Check generated pages"),
+              ),
+          ),
+        leaf(
+            "report",
+            "Inspect compiler stages and run the program",
+            map_p(PipelineReport, file),
+          ),
+        leaf("repl", "Evaluate interactive entries", pure_p(Interactive)),
+        leaf(
+            "clean",
+            "Remove the package build directory",
+            map_p(CleanBuild, arg_str_default("DIR", "Package directory", ".")),
+          ),
+        run_command(file, settings(level, general, "0"), extra),
+        exec_command(file, settings(level, general, "0")),
+        leaf("test", "Run native tests", tests),
+        bootstrap_command(smoke, level, general, json),
+        index_command(),
+        diff_command(json),
+        leaf("build", "Build a native executable", build),
+        store_commands(),
+        leaf(
+            "why-effect",
+            "Trace a checked effect through calls and handlers",
+            build4(
+                effect_request,
+                function,
+                arg_str("EFFECT", "Effect label"),
+                file,
+                json,
+              ),
+          ),
+        leaf(
+            "why-alloc",
+            "Explain reuse in verified ownership output",
+            build4(
+                alloc_request,
+                function,
+                file,
+                selection,
+                build2(
+                    \(p) -> \(j) -> (p, j),
+                    opt_str(
+                        "profile",
+                        "",
+                        "FILE",
+                        "Optional site measurements",
+                        "",
+                      ),
+                    json,
+                  ),
+              ),
+          ),
+        leaf(
+            "why-slower",
+            "Compare profiles with matching runtime and output",
+            build4(
+                slow_request,
+                function,
+                build2(
+                    \(b) -> \(a) -> (a, b),
+                    arg_str("PROFILE", "Current profile"),
+                    opt_str("against", "", "FILE", "Baseline profile", ""),
+                  ),
+                build2(
+                    \(a) -> \(b) -> (a, b),
+                    opt_str(
+                        "baseline-store",
+                        "",
+                        "ROOT",
+                        "Frozen baseline store",
+                        "",
+                      ),
+                    opt_str(
+                        "current-store",
+                        "",
+                        "ROOT",
+                        "Frozen current store",
+                        "",
+                      ),
+                  ),
+                json,
+              ),
+          ),
+        patch_commands(),
+        leaf(
+            "why-rebuild",
+            "Compare current sources with the last successful check",
+            build2(
+                \(s) -> \(j) -> WhyRebuild(s, j),
+                file,
+                switch("json", "", "Emit JSON"),
+              ),
+          ),
+        check_command(file),
+        leaf("dump", "Print a compiler artifact", dump),
       ])
   }
 
@@ -330,7 +705,12 @@ fn request_artifact(worker, lib, source, mode, opts : Policy) =
     Err("{aim.entry}: file not found")
   elif mode == "check-cached" then
     check_cached(cache, worker, aim.entry, lib, aim.roots)
-  elif (mode == "check" || mode == "check-json" || mode == "semantic-bundle") then
+  elif (mode == "check"
+      || mode == "check-json"
+      || mode == "infer"
+      || mode == "observe"
+      || mode == "semantic-objects"
+      || mode == "semantic-bundle") then
     artifact_within(worker, mode, aim.entry, lib, aim.roots)
   else
     artifact_at(worker, mode, aim.entry, (lib, aim.roots), opts.level)
@@ -346,10 +726,10 @@ fn dump(phase, source, opts : Policy) =
     machine_text(lowered)
   elif phase == "llvm" then
     frontend(source, if general then "machine-general" else "machine", opts)
+  elif phase == "core" then
+    Err("--general applies after Core")
   else
-    Err(
-        "expected core, lowered, machine or llvm (--general applies after Core)",
-      )
+    Err("Codegen Error[E7403]: dump: unknown phase {phase}\n")
 
 fn save_native(report, runtime, out, cc, level : String) =
   save_machine(report, out)?
@@ -393,24 +773,43 @@ fn link_result(result, json) =
       Err(diagnostic)
 
 fn build(source, out, opts : Policy, flags) =
-  let (save, json, backend) = flags
+  build_at(source, out, opts, flags, runtime_path())
+
+fn runtime_path() =
   let home = getenv("PRISM_HOME")
-  let runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+  setting("PRISM_RUNTIME", "{home}/runtime")
+
+fn build_at(source, out, opts : Policy, flags, runtime : String) =
+  let (save, json, backend) = flags
   if (out == "" || out == source || ends_with(".pr", out) || starts_with("-", out)) then
     Err("invalid executable path {out}")
+  elif backend == "wasm" then
+    let phase =
+      if opts.general then
+        "lowered-general"
+      else
+        "lowered-bounded"
+    let lowered = frontend(source, phase, opts)?
+    link_result(write_wasm(lowered, out), json)
   elif (not(
         file_exists("{runtime}/libprism_rt.a")
           && file_exists("{runtime}/libprism_libm.a"),
       )) then
     Err("missing runtime archives in {runtime}")
-  elif backend == "native" then
+  elif (backend == "native" || backend == "native-scan" || backend == "native-stack") then
     let lowered = dump("lowered", source, opts)?
+    let native_options =
+      Options { keep = save, scan = backend /= "native-stack" }
     link_result(
-        linked(\(cc) -> link_machine(runtime, out, cc, save, lowered)),
+        linked(
+            \(cc) -> link_machine(runtime, out, cc, native_options, lowered),
+          ),
         json,
       )
   elif backend /= "llvm" then
-    Err("expected the llvm or native backend, not {backend}")
+    Err(
+        "expected llvm, native, native-scan, native-stack or wasm, not {backend}",
+      )
   else
     build_llvm(source, out, opts, runtime, (save, json))
 
@@ -443,12 +842,18 @@ fn finish_json(result, json) =
       Ok(_) => println("[]")
   result
 
-fn diagnose(source, query) =
+fn with_target(
+  source : String,
+  query : (String, String, String, List(String)) -> Result(a, String) ! {Env, FileSystem, IO}
+) : Result(a, String) ! {Env, FileSystem, IO} =
   let home = getenv("PRISM_HOME")
   let lib = setting("PRISM_LIB", "{home}/lib")
   let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
   let aim = on_disk(worker, lib, \() -> target(source))?
-  let answer = query(worker, lib, aim.entry, aim.roots)?
+  query(worker, lib, aim.entry, aim.roots)
+
+fn diagnose(source, query) =
+  let answer = with_target(source, query)?
   println(trim(answer))
   Ok(())
 
@@ -463,49 +868,266 @@ fn explain_code(code) =
         )
       exit(1)
 
+fn read_store(root, name, cls, json) =
+  let index = open_index(root)?
+  if cls == "" then
+    let entry = lookup_entry(index, name)?
+    println(describe(entry, json))
+    Ok(())
+  else
+    let Some(h) = instance_address(index, cls, name)
+    else
+      Err("unknown canonical instance")
+    let output =
+      if json then
+        "\"{h}\""
+      else
+        h
+    println(output)
+    Ok(())
+
+fn package_action(action : () -> a ! {Env, FileSystem, IO, Packages}) : a ! {Env, FileSystem, IO} =
+  let home = getenv("PRISM_HOME")
+  on_disk(
+      setting("PRISM_FRONTEND", "{home}/bin/frontend"),
+      setting("PRISM_LIB", "{home}/lib"),
+      action,
+    )
+
+-- Pin verified Core before optimization. Neither route nor register
+-- allocation participates in the identity of a recorded program.
+fn trace_identity(source) =
+  let lib = setting("PRISM_LIB", "{getenv("PRISM_HOME")}/lib")
+  let lock = "{lib}/compiler.lock"
+  if not(file_exists(lock)) then
+    Err("E7501: missing library pin")
+  else
+    let core = frontend(
+        source,
+        "core",
+        Policy { level = Raw, general = false, backend = "0" },
+      )?
+    Ok(
+        blake3(
+            "prism.trace.program/1\n{blake3(core)}\n{blake3(read_file(lock))}",
+          ),
+      )
+
+fn traced_program(source, opts, binary, request, argv) =
+  let (backend, mode, trace) = request
+  if (backend /= "llvm"
+      && backend /= "native"
+      && backend /= "native-stack"
+      && backend /= "native-scan") then
+    Err("E7501: unsupported replay backend")
+  else
+    let identity = trace_identity(source)?
+    let runtime = "{runtime_path()}/replay"
+    let result =
+      build_at(source, binary, opts, (false, false, backend), runtime)
+    match result of
+      Err(msg) =>
+        Err("E7501: unsupported operation or missing trace runtime\n{msg}")
+      Ok(_) => launch(binary, mode :: trace :: identity :: argv)
+
+fn native_program(source, opts, mode, argv, dir : String) =
+  let binary = "{dir}/program"
+  match mode of
+    PlainRun(backend) =>
+      build(source, binary, opts, (false, false, backend))?
+      launch(binary, argv)
+    RecordRun(backend, trace) =>
+      traced_program(source, opts, binary, (backend, "record", trace), argv)
+    ReplayRun(backend, trace) =>
+      traced_program(source, opts, binary, (backend, "replay", trace), [])
+
+fn write_docs(source, dir, check) =
+  let aim = package_action(\() -> target(source))?
+  let types = frontend(
+      aim.entry,
+      "infer",
+      Policy { level = Standard, general = false, backend = "0" },
+    )?
+  document(aim.entry, dir, check, types)
+
+fn report_source(source) =
+  let aim = package_action(\() -> target(source))?
+  let opts = Policy { level = Standard, general = false, backend = "0" }
+  let types = frontend(aim.entry, "infer", opts)
+  pipeline_report(aim.entry, types, \() -> frontend(aim.entry, "machine-save", opts)) fn
+    frontend(aim.entry, "observe", opts)
+
+fn clean_build(start) =
+  let dest = package_action(\() -> build_directory(start))?
+  if file_exists(dest) then
+    remove_tree(dest)?
+    println("removed {dest}")
+    Ok(())
+  else
+    println("nothing to clean ({dest} absent)")
+    Ok(())
+
+fn check_style(names, json, advisory) =
+  let start =
+    match names of
+      file :: _ => file
+      [] => "."
+  let levels = package_action(\() -> lint_levels(start))?
+  lint_files(names, levels, json, advisory)
+
+fn run_native(source, selection, mode, argv) =
+  let opts = selection?
+  let status = scratch(\(dir) -> native_program(source, opts, mode, argv, dir))?
+  if status /= 0 then
+    exit(status)
+  Ok(())
+
+fn why_alloc(name, source, selection : Result(Policy, String), args) =
+  let opts = selection?
+  diagnose(source) fn(worker, lib, entry, roots)
+    let mode =
+      if opts.general then
+        "sites-general"
+      else
+        "sites"
+    let report = artifact_at(worker, mode, entry, (lib, roots), opts.level)?
+    allocation(name, entry, report, opts, args)
+
+fn patch_command(verb, root, file, values) =
+  let (name, _) = values
+  let answer =
+    if verb == "fetch" && native_store(root) then
+      if not(file_exists(file)) then
+        Err("missing patch source")
+      else
+        let source = read_file(file)
+        let live = bundle_for(file, "semantic-objects")?
+        if source /= read_file(file) then
+          Err("patch source changed during fetch")
+        else
+          fetch_native(root, name, source, live)
+    else
+      run_patch(verb, root, file, values)
+  let output = answer?
+  println(output)
+  Ok(())
+
+fn store_lookup(root, name, cls, json) =
+  if not(native_store(root)) then
+    read_store(root, name, cls, json)
+  elif cls /= "" then
+    Err("typed Core has no canonical instance index")
+  else
+    let answer = read_native(root, name, json)?
+    println(answer)
+    Ok(())
+
+fn semantic_command(verb, operand, name, file) =
+  if verb == "produce" then
+    let objects = bundle_for(file, "semantic-objects")?
+    let dir = produce(operand, objects)?
+    println(dir)
+    Ok(())
+  else
+    let text = bundle(file)?
+    let answer = store_action(text, verb, operand, name)?
+    print(answer)
+    Ok(())
+
+fn lock_source(file, accept) =
+  let aim = package_action(\() -> target(file))?
+  stable_lock(aim.entry, aim.roots, accept)
+
+fn export_file(file, dir) =
+  let semantic = bundle(file)?
+  export_source(file, dir, semantic)
+
+fn style_file(name, check, stdout) =
+  if check && stdout then
+    cli_failure("--check and --stdout conflict", usage_error)
+  else
+    format_files(name, check, stdout)
+
+fn attest_program(file) =
+  let text = bundle(file)?
+  let root = store_action(text, "namespace", "", "")?
+  let opts = Policy { level = Standard, general = false, backend = "0" }
+  scratch() fn(dir)
+    attest(dir, trim(root)) fn(out, backend)
+      build(file, out, opts, (false, false, backend))
+
 fn execute(request) =
   match request of
+    SourceIndex(file, output, hide, check) =>
+      let aim = package_action(\() -> target(file))?
+      let text = bundle(file)?
+      code_index(aim.entry, text, output, hide, check)
+    DiffSource(before, after, json) if ends_with(".prl", before) || ends_with(".plineage", before) =>
+      lineage_diff(before, after, json)
+    DiffSource(_, _, true) => Err("--json requires two lineage receipts")
+    DiffSource(before, after, _) =>
+      let left = bundle(before)?
+      let right = bundle(after)?
+      source_diff(left, right)
+    AttestStore(file) => attest_program(file)
+    CheckBootstrap(file, previous, json) =>
+      with_target(file) fn(worker, lib, entry, roots)
+        let _ = artifact_within(worker, "core", entry, lib, roots)?
+        compare_seed(
+            Target { entry = entry, roots = roots },
+            lib,
+            worker,
+            previous,
+            json,
+          )
+    VerifyLineage(file, cert) => verify_lineage(file, cert)
+    CheckCertificate(cert, file) => check_certificate(cert, file)
+    WireStore(file, accept) => wire_goldens(file, accept)
+    AddPackage(spec) => package_action(\() -> add_package(spec))
+    WhyLineage(file, out, json) => why_lineage(file, out, json)
+    Lineage(file, json) => show_lineage(file, json)
+    _ => execute_command(request)
+
+fn execute_command(request) =
+  match request of
+    Configure(selector, format, budget, machine) =>
+      configure(selector, format, budget, machine)
+    CollectStore(days, dry) => collect_store(days, dry)
+    LockStore(file, accept) => lock_source(file, accept)
+    VendorPackage(name, dir) => package_action(\() -> vendor(name, dir))
+    ExportPackage(file, dir) => export_file(file, dir)
+    InitPackage => init_package()
+    WhyPackage(target) => why_package(target)
     ExplainCode(code) => explain_code(code)
-    FormatFile(name, check, stdout) =>
-      if check && stdout then
-        cli_failure("--check and --stdout conflict", usage_error)
-      else
-        format_file(name, check, stdout)
+    FormatFile(name, check, stdout) => style_file(name, check, stdout)
+    RunProgram(source, selection, mode, argv) =>
+      run_native(source, selection, mode, argv)
+    Interactive => interactive()
+    Docs(source, dir, check) => write_docs(source, dir, check)
+    PipelineReport(source) => report_source(source)
+    CleanBuild(start) => clean_build(start)
+    LintFiles(names, json, advisory) => check_style(names, json, advisory)
     WhyEffect(name, label, source, json) =>
       diagnose(source) fn(worker, lib, entry, roots)
         let text = effect_artifact(worker, (name, label), entry, lib, roots)?
         effect_report(entry, text, json)
     WhyAlloc(name, source, selection, args) =>
-      let opts = selection?
-      diagnose(source) fn(worker, lib, entry, roots)
-        let mode =
-          if opts.general then
-            "sites-general"
-          else
-            "sites"
-        let report = artifact_at(worker, mode, entry, (lib, roots), opts.level)?
-        allocation(name, entry, report, opts, args)
+      why_alloc(name, source, selection, args)
     WhySlower(name, files, roots, json) =>
       let answer = slower(name, files, roots, json)?
       println(answer)
       Ok(())
-    StoreRead(root, name, cls, json) =>
-      let index = open_index(root)?
-      if cls == "" then
-        let entry = lookup_entry(index, name)?
-        println(describe(entry, json))
-        Ok(())
+    Semantic(verb, operand, name, file) =>
+      semantic_command(verb, operand, name, file)
+    CreateNative(file, name, replacement) =>
+      if not(file_exists(replacement)) then
+        Err("missing replacement")
       else
-        let Some(h) = instance_address(index, cls, name)
-        else
-          Err("unknown canonical instance")
-        let output =
-          if json then
-            "\"{h}\""
-          else
-            h
+        let text = bundle(file)?
+        let output = author(text, name, read_file(replacement))?
         println(output)
         Ok(())
+    StoreRead(root, name, cls, json) => store_lookup(root, name, cls, json)
     WhyRebuild(source, json) =>
       let mode =
         if json then
@@ -522,11 +1144,8 @@ fn execute(request) =
             ])
         else
           Ok(answer)
-    PatchRun(verb, root, file, (subject, extra)) =>
-      let check = \(source) -> frontend(source, "check", Policy { level = Standard, general = false, backend = "0" })
-      let answer = run_patch(verb, root, file, (subject, extra), check)?
-      println(answer)
-      Ok(())
+    PatchRun(verb, root, file, values) =>
+      patch_command(verb, root, file, values)
     Check(source, _, _, true, _) =>
       let result = frontend(
           source,
@@ -578,15 +1197,21 @@ fn execute(request) =
     TestFiles(path, limit, opts) =>
       let chosen = opts?
       run_tests(path, limit, chosen)
-    Bootstrap(smoke, opts) =>
+    Bootstrap(smoke, opts, backend) =>
       let chosen = opts?
-      bootstrap(smoke, chosen)
+      bootstrap(smoke, chosen, backend)
+    _ => Err("invalid compiler request")
 
 let usage_error = 2
 
 fn cli_failure(message, code) =
   eprintln(message)
   exit(code)
+
+fn bare_level(rest) =
+  match rest of
+    [] => true
+    next :: _ => starts_with("-", next) || ends_with(".pr", next)
 
 -- Stop option expansion at the positional delimiter.
 fn expand_levels(argv : List(String)) : List(String) =
@@ -595,6 +1220,8 @@ fn expand_levels(argv : List(String)) : List(String) =
     flag :: rest =>
       if flag == "--" then
         argv
+      elif flag == "-O" && bare_level(rest) then
+        Cons("-O", Cons("2", expand_levels(rest)))
       elif flag == "-O0" || flag == "-O1" || flag == "-O2" then
         let value =
           if flag == "-O0" then
@@ -607,39 +1234,48 @@ fn expand_levels(argv : List(String)) : List(String) =
       else
         Cons(flag, expand_levels(rest))
 
-fn bundle(source : String) =
+fn bundle(source : String) = bundle_for(source, "semantic-bundle")
+
+fn bundle_for(source : String, mode : String) =
   frontend(
       source,
-      "semantic-bundle",
+      mode,
       Policy { level = Standard, general = false, backend = "0" },
     )
 
-fn semantic_command(verb, operand, name, file) =
-  match bundle(file) of
-    Err(msg) => cli_failure(msg, 1)
-    Ok(text) =>
-      match store_action(text, verb, operand, name) of
-        Ok(output) => print(output)
-        Err(msg) => cli_failure(msg, 1)
+-- Retain the original positional store lookup.
+fn normalized(argv) =
+  match argv of
+    cmd :: verb :: _ if cmd == "bootstrap" && (verb == "check" || verb == "build" || verb == "--help") =>
+      argv
+    cmd :: rest if cmd == "bootstrap" => Cons(cmd, Cons("build", rest))
+    cmd :: verb :: rest if cmd == "store" && verb /= "attest" && verb /= "wire" && verb /= "lock" && verb /= "gc" && verb /= "query" && verb /= "namespace" && verb /= "refresh" && verb /= "produce" && verb /= "read" && not(starts_with("-", verb)) =>
+      Cons(cmd, Cons("read", Cons(verb, rest)))
+    _ => argv
+
+-- Cli has fixed-arity arguments. Keep program arguments after -- opaque.
+fn operands(words : List(String), files : Bool) : (List(String), List(String)) =
+  match words of
+    [] => ([], [])
+    word :: rest if word == "--" => ([], rest)
+    word :: rest =>
+      let (flags, paths) = operands(rest, files)
+      if files && (word == "-" || not(starts_with("-", word))) then
+        (flags, Cons(word, paths))
+      else
+        (Cons(word, flags), paths)
+
+fn separated(argv) =
+  match argv of
+    cmd :: rest if cmd == "fmt" || cmd == "lint" || cmd == "run" =>
+      let (flags, paths) = operands(rest, cmd /= "run")
+      (Cons(cmd, flags), paths)
+    _ => (argv, [])
 
 fn main() =
   match args() of
-    [cmd, verb, kind, name, file] if cmd == "store" && verb == "query" =>
-      semantic_command(verb, kind, name, file)
-    [cmd, verb, dir, file] if cmd == "store" && verb == "refresh" =>
-      semantic_command(verb, dir, "", file)
-    [cmd, verb, file] if cmd == "store" && verb == "namespace" =>
-      semantic_command(verb, "", "", file)
-    [cmd, verb, file, name, replacement] if cmd == "patch" && verb == "create-native" =>
-      if not(file_exists(replacement)) then
-        cli_failure("missing replacement", 1)
-      match bundle(file) of
-        Err(msg) => cli_failure(msg, 1)
-        Ok(text) =>
-          match author(text, name, read_file(replacement)) of
-            Ok(output) => println(output)
-            Err(msg) => cli_failure(msg, 1)
-    [flag] if flag == "--version" => println("prism {compiler_version}")
+    [flag] if flag == "--version" || flag == "-V" =>
+      println("prism {compiler_version}")
     flag :: rest if flag == bootstrap_tools =>
       let choice =
         match rest of
@@ -651,10 +1287,45 @@ fn main() =
         Ok(_) => ()
         Err(msg) => cli_failure(msg, 1)
     argv =>
-      match run_argv(options(), expand_levels(argv)) of
+      let (flags, paths) = separated(argv)
+      match run_argv(options(paths), expand_levels(normalized(flags))) of
         ShowHelp(help) => println(help)
         BadUsage(msg) => cli_failure(msg, usage_error)
         Parsed(request) =>
           match execute(request) of
             Ok(_) => ()
-            Err(msg) => cli_failure(msg, 1)
+            Err(msg) =>
+              if (starts_with("Codegen Error[", msg)
+                  || starts_with("Module Error[", msg)) then
+                eprint(msg)
+                exit(1)
+              else
+                cli_failure(msg, 1)
+
+fn interactive() =
+  let home = getenv("PRISM_HOME")
+  let status = launch("{home}/bin/repl", [])?
+  if status == 0 then
+    Ok(())
+  else
+    Err("terminal exited {status}")
+
+fn check_command(file) =
+  leaf(
+      "check",
+      "Check a module and its imports",
+      ap_p(
+          build4(
+              check_request,
+              file,
+              either_flag(
+                  "no-cache",
+                  "no-compiler-cache",
+                  "Ignore saved checks",
+                ),
+              either_flag("stats", "compiler-stats", "Report check reuse"),
+              switch("json", "", "Emit diagnostics from a clean check"),
+            ),
+          switch("no-warn-shadowing", "", "Suppress global shadowing warnings"),
+        ),
+    )

@@ -138,7 +138,7 @@ fn free_in(token : String, e : Sp(Expr)) : Bool =
     ELam(params, _) =>
       not(any(\(p : Param) -> p.name == token, params))
         && any(\(c) -> free_in(token, c), expr_children(e))
-    ELet(name, value, body) =>
+    ELet(name, value, body) | EVarDecl(name, value, body) =>
       free_in(token, value) || not(name == token) && free_in(token, body)
     EMatch(scrutinee, arms) =>
       free_in(token, scrutinee) || any(\(arm) -> free_in_arm(token, arm), arms)
@@ -414,6 +414,14 @@ fn flow(world : World, frame : Frame, e : Sp(Expr)) : Reach ! {Writer(Note)} =
         ReachInside
       else
         ReachNone
+    EVarDecl(name, value, body) =>
+      if reach_live(flow(world, frame, value)) then
+        tell(Kept)
+      flow(world, frame_bind(frame, name, ReachNone), body)
+    EAssign(_, value) =>
+      if reach_live(flow(world, frame, value)) then
+        tell(Kept)
+      ReachNone
     ELet(name, value, body) =>
       let result = flow(world, frame, value)
       flow(world, let_frame(world, frame, name, value, result), body)
@@ -578,7 +586,7 @@ fn audit_token(
         let msg = "scoped `{p.name}` can outlive the callback that receives it"
         match escape_site(body) of
           Some(at) => tell(located("E6061", msg, "", at))
-          None => tell(problem("check", msg))
+          None => tell(located("E6061", msg, "", body.span))
 
 fn audit_callback(
   world : World,

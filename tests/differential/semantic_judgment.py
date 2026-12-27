@@ -30,6 +30,7 @@ def exercise(root, rust, prism):
     file.write_text(SOURCE)
     dep.write_text(MODULE)
     (store / "index").mkdir(parents=True)
+    (store / "index/lock").touch()  # Permanent advisory lock inode, shared with Rust.
     (store / "VERSION").write_text("prism-core-hash-v2\nprism-store-v1\n")
 
     def native(verb, *args, **kw):
@@ -58,9 +59,16 @@ def exercise(root, rust, prism):
 
     # Exercise a complete native cycle before the oracle has populated any objects.
     original = file.read_bytes()
+    make('fn leaf(x : Int) = "wrong"')
+    refused("apply", "patch.json")
     make("fn leaf(x : Int) = step(x) + 4")
     delta = json.loads(native("apply", "patch.json"))
     require(file.read_bytes() == original, "apply replaced live source")
+    saved_stage = stage().read_bytes()
+    legacy = dict(json.loads(saved_stage), format="prism-patch-store-stage-v1")
+    stage().write_text(json.dumps(legacy))
+    refused("commit")
+    stage().write_bytes(saved_stage)
     file.write_bytes(original + b"\n")
     refused("commit")
     file.write_bytes(original)

@@ -98,6 +98,21 @@ pub fn split_ctor(ty : VTy) : (List(VTy), VTy) ! {Solve(Sol), TcFail} =
       (params, result)
     value => ([], value)
 
+-- Instantiate a visible constructor at the matched type.
+fn opened_ctor(
+  name : String,
+  wanted : String,
+  expected : VTy,
+  scope : InferScope
+) : (CtorInfo, List(VTy)) ! {Solve(Sol), TcFail} =
+  match visible_ctor(name, scope.constructors) of
+    None => tc_fail(Mismatch(wanted, name))
+    Some(info) =>
+      let instantiated = instantiate(info.scheme)
+      let (params, result) = split_ctor(instantiated)
+      unify_v(expected, result)
+      (info, params)
+
 -- The inference context is three parallel environments the rules read but
 -- never rebind wholesale. Bundling them would hide which one a rule uses.
 fn infer_ctor_pat(
@@ -106,13 +121,8 @@ fn infer_ctor_pat(
   expected : VTy,
   scope : InferScope
 ) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
-  match visible_ctor(name, scope.constructors) of
-    None => tc_fail(Mismatch(want_constructor, name))
-    Some(info) =>
-      let instantiated = instantiate(info.scheme)
-      let (params, result) = split_ctor(instantiated)
-      unify_v(expected, result)
-      infer_pats(args, params, scope)
+  let (_, params) = opened_ctor(name, want_constructor, expected, scope)
+  infer_pats(args, params, scope)
 
 -- The inference context is three parallel environments the rules read but
 -- never rebind wholesale. Bundling them would hide which one a rule uses.
@@ -122,13 +132,9 @@ fn infer_record_pat(
   expected : VTy,
   scope : InferScope
 ) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
-  match visible_ctor(name, scope.constructors) of
-    None => tc_fail(Mismatch(want_record_constructor, name))
-    Some(info) =>
-      let instantiated = instantiate(info.scheme)
-      let (params, result) = split_ctor(instantiated)
-      unify_v(expected, result)
-      infer_record_pat_fields(info.fields, params, fields, scope)
+  let (info, params) =
+    opened_ctor(name, want_record_constructor, expected, scope)
+  infer_record_pat_fields(info.fields, params, fields, scope)
 
 fn pat_field_get(
   name : String,

@@ -1,6 +1,7 @@
 -- | Translate written signatures, aliases and constructor fields into solver types.
 
 import Desugar (lower_helpers)
+import Distinct (distinct)
 import Control.Fresh (Fresh)
 import Control.Solve (Solve)
 import Data.Char (is_upper)
@@ -28,32 +29,6 @@ pub type AnnotationNames = AnnotationNames {
 -- One handler owns one argument vector per parameterized effect. Frames are
 -- lexical evidence rather than source bindings, so they live in the same
 -- immutable environment without occupying a source name.
-
--- | Look up an annotation’s type variable by source name.
-pub fn tyname_get(
-  name : String,
-  names : List((String, VTy))
-) : Option(VTy) @ bounded_stack =
-  match names of
-    [] => None
-    (key, value) :: rest =>
-      if key == name then
-        Some(value)
-      else
-        tyname_get(name, rest)
-
--- | Look up an annotation’s row variable by source name.
-pub fn rowname_get(
-  name : String,
-  names : List((String, Tail))
-) : Option(Tail) @ bounded_stack =
-  match names of
-    [] => None
-    (key, value) :: rest =>
-      if key == name then
-        Some(value)
-      else
-        rowname_get(name, rest)
 
 -- A variable in a Row slot denotes a row tail. Resolve it before
 -- collecting signature binders so it can never become a value variable.
@@ -134,13 +109,7 @@ fn expand_labels(
     [] => labels
     aliases =>
       let expanded = concat_map(\(l) -> expand_label(l, aliases), labels)
-      reverse(
-          foldl(
-              \(seen, l) -> if elem(l, seen) then seen else Cons(l, seen),
-              [],
-              expanded,
-            ),
-        )
+      distinct(expanded)
 
 fn kinded_type(t : Ty, data : AnnotationScope) : Ty =
   let visit = \(a) -> kinded_type(a, data)
@@ -265,7 +234,7 @@ fn names_of_params_go(
 
 -- | Resolve a nominal type name in the current scope.
 pub fn nominal_name(name : String, names : List((String, VTy))) : String =
-  match tyname_get(name, names) of
+  match assoc_get(names, name) of
     Some(VCon(qualified, [])) => qualified
     _ => name
 
@@ -281,7 +250,7 @@ pub fn ty_of(ty : Ty, names : List((String, VTy))) : VTy ! {Fresh} =
     TyChar => char_vty
     TyStr => VString
     TyVar(name) =>
-      match tyname_get(name, names) of
+      match assoc_get(names, name) of
         Some(found) => found
         None => VCon(name, [])
     TyApp(name, args) =>
@@ -320,7 +289,7 @@ fn row_of(
     )
   match row.tail of
     Some(n) =>
-      match tyname_get(n, names) of
+      match assoc_get(names, n) of
         Some(VRow(r)) => row_open(labels, r.tail)
         _ => row_closed(labels)
     None => row_closed(labels)
@@ -343,7 +312,7 @@ pub fn annot_ty_of(
     TyChar => char_vty
     TyStr => VString
     TyVar(name) =>
-      match tyname_get(name, names) of
+      match assoc_get(names, name) of
         Some(found) => found
         None => VCon(name, [])
     TyApp(name, args) =>
@@ -408,7 +377,7 @@ fn annot_row_of(
       if name == "_" then
         row_open(labels, fresh_row_meta())
       else
-        match rowname_get(name, rows) of
+        match assoc_get(rows, name) of
           Some(tail) => row_open(labels, tail)
           None => tc_fail(Mismatch(want_annotation_row, name))
 
@@ -687,7 +656,7 @@ fn op_entry(
   if ((op.grade == None || op.grade == Some("never") || op.grade == Some("once"))
       && decl_tys_refusal(tys) == None) then
     let vars = unique_strings(concat_map(tyvars_of, tys))
-    let extra = filter(\(v) -> tyname_get(v, names) == None, vars)
+    let extra = filter(\(v) -> assoc_get(names, v) == None, vars)
     let (locals, more) = names_of_params(extra)
     match (run_tc(\() -> operation_scheme(op, performed, append(locals, names)))) of
       Err(_) => []
@@ -961,14 +930,7 @@ fn rowvars_free_row(row : Syntax.Ast.Row, bound : List(String)) : List(String) =
     )
 
 -- | Remove duplicate names.
-pub fn unique_strings(xs : List(String)) : List(String) =
-  reverse(
-      foldl(
-          \(out, x) -> if string_member(x, out) then out else Cons(x, out),
-          [],
-          xs,
-        ),
-    )
+pub fn unique_strings(xs : List(String)) : List(String) = distinct(xs)
 
 -- | A written variable is quantified only if it survives in the inferred type.
 -- In particular, a declared effect row is an upper bound: a variable that
@@ -979,45 +941,6 @@ pub fn used_binders(
   ty : VTy
 ) : List(Binder(TyVarSpace)) =
   filter(\(binder) -> v_has_name(ty, name_id(bound_name(binder))), binders)
-
--- | Check whether a solved type mentions a given binder.
-pub fn v_has_name(ty : VTy, wanted : Int) : Bool =
-  match ty of
-    VApp(h, args) => any_v_has_name(Cons(h, args), wanted)
-    VCon(_name, args) => any_v_has_name(args, wanted)
-    VUsage(body, _) => v_has_name(body, wanted)
-    VTuple(items) => any_v_has_name(items, wanted)
-    VRowForall(b, body) =>
-      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
-    VForall(b, body) =>
-      name_id(bound_name(b)) /= wanted && v_has_name(body, wanted)
-    VRow(r) => row_has_name(r, wanted)
-    VThunk(c) => c_has_name(c, wanted)
-    VVar(name) => name_id(name) == wanted
-    _ => false
-
-fn any_v_has_name(tys : List(VTy), wanted : Int) : Bool =
-  match tys of
-    [] => false
-    ty :: rest => v_has_name(ty, wanted) || any_v_has_name(rest, wanted)
-
-fn c_has_name(ty : CTy, wanted : Int) : Bool =
-  match ty of
-    CRet(value, row) => v_has_name(value, wanted) || row_has_name(row, wanted)
-    CFun(params, body) =>
-      any_v_has_name(params, wanted) || c_has_name(body, wanted)
-
--- | Check the arguments of effect labels for a given binder.
-pub fn row_has_name(row : Solve.Row, wanted : Int) : Bool =
-  match row.tail of
-    TailVar(n) if name_id(n) == wanted => true
-    _ => any_label_has_name(row.labels, wanted)
-
-fn any_label_has_name(labels : List(Label), wanted : Int) : Bool =
-  match labels of
-    [] => false
-    label :: rest =>
-      any_v_has_name(label.args, wanted) || any_label_has_name(rest, wanted)
 
 -- | A written seed can solve to labels over a newer residual. Preserve that
 -- terminal residual, not the obsolete seed ID, and deduplicate converged names

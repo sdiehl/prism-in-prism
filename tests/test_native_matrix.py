@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from llvm_audit import compare, module
-from native_matrix import case, ir_directory, checked_pair, digest, classify, files, prepare, RUN
+from native_matrix import case, ir_directory, checked_pair, digest, classify, files, prepare
 
 
 class Comparison(unittest.TestCase):
@@ -92,8 +92,14 @@ define void @helper(i64 %x) {
     def test_filesystem(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            prepare(RUN / "fs.pr", root)
-            self.assertNotIn("/tmp/", (root / "Input.pr").read_text())
+            source = root / "fs.pr"
+            source.write_text('fn main() = println(file_exists("/tmp/prism_fs_case.txt"))\n')
+            prepare(source, root)
+            self.assertEqual((root / "Input.pr").read_text(),
+                             'fn main() = println(file_exists("prism_fs_case.txt"))\n')
+            source.write_text('fn main() = println(file_exists("/tmp/other"))\n')
+            with self.assertRaisesRegex(ValueError, "fixture paths"):
+                prepare(source, root)
             before = files(root)
             (root / "result").write_bytes(b"\0\xff")
             self.assertNotEqual(before, files(root))

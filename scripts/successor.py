@@ -1,5 +1,8 @@
 """Build an installed toolchain from a trusted predecessor and pinned offline inputs."""
 import argparse
+import json
+import tarfile
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,28 +10,36 @@ from tempfile import TemporaryDirectory
 
 from build import ROOT
 from native_bootstrap import link_tools, environment
-from runtime import CC, libraries
+from runtime import CC, libraries, install_tools
 import seed
+import inputs
+import semantic_prelude
+from rebuild import tree_digest
+
+
+def version_file(name):
+    version = (ROOT / name).read_text().strip()
+    if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?", version):
+        raise ValueError(f"invalid {name}")
+    return version
 
 
 def source_version():
     # The lock pins library identity, not the version printed by the compiler.
-    version = (ROOT / "prism-version").read_text().strip()
-    if version != seed.SEED_VERSION:
-        raise ValueError(f"expected offline seed {seed.SEED_VERSION}, got {version}")
-    seed.packages()
-    seed.checked(ROOT / "vendor/seed.tar.gz", seed.SEED)
+    version_file("prism-version")
+    version = version_file("compiler-version")
+    seed.validate()
     return version
 
 
-def stamp(path):
-    version = source_version()
-    path.write_text("-- | Version of the compiler used to build this frontend.\n"
+def stamp(path, *, independent=False):
+    version = version_file("compiler-version") if independent else source_version()
+    path.write_text("-- | Version of this compiler, independent of its builder.\n"
                     f'pub let compiler_version : String = "{version}"\n')
     return version
 
 
-def assemble(previous, prefix):
+def assemble(previous, prefix, *, source=None):
     if prefix.exists():
         raise ValueError(f"choose a new installation directory: {prefix}")
     for tool in ("prism", "compiler", "frontend"):
@@ -42,37 +53,59 @@ def assemble(previous, prefix):
         work = Path(tmp)
         project = work / "project"
         shutil.copytree(ROOT / "src", project / "src")
-        for name in ("prism.pr", "prism.lock"):
-            shutil.copyfile(ROOT / name, project / name)
-        shutil.copytree(ROOT / "vendor", project / "vendor")
-        version = stamp(project / "src/Stage0.pr")
         image = work / "image"
         tools = image / "bin"
         tools.mkdir(parents=True)
         shutil.copy2(ROOT / "scripts/prism", tools / "prism")
-        seed.sources("lib", image / "lib")
-        seed.packages(image / "lib/packages")
-        shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
-        libraries(image / "runtime")
+        version = stamp(project / "src/Stage0.pr", independent=source is not None)
         # Never inherit a development worker, library, or runtime override.
         env = environment(work, link_tools(work))
         env.pop("PRISM_FRONTEND")
         env["PRISM_CC"] = str(Path(cc).absolute())
-        expected = f"prism {version}\n".encode()
+        predecessor = "0.38.0"  # Frozen self-hosted builder, independent of the library seed.
 
-        def check_version(driver):
+        def check_version(driver, version):
+            expected = f"prism {version}\n".encode()
             if subprocess.check_output([driver, "--version"], cwd=project, env=env) != expected:
                 raise ValueError(f"expected prism {version} from {driver}")
 
         driver = previous / "bin/prism"
-        check_version(driver)
+        check_version(driver, predecessor)
+        if source is None:
+            for name in ("prism.pr", "prism.lock"):
+                shutil.copyfile(ROOT / name, project / name)
+            shutil.copytree(ROOT / "vendor", project / "vendor")
+            seed.sources("lib", image / "lib")
+            seed.packages(image / "lib/packages")
+            shim = libraries(image / "runtime")
+            provenance = dict(library=seed.SEED_VERSION, seed=seed.SEED, lock=seed.LOCK,
+                              packages=seed.BUNDLES, abi=seed.STANDARD,
+                              int_float=shim)
+            semantic_prelude.require_library(image / "lib")
+        else:
+            generated = work / "generated"
+            inputs.regenerate(driver, source, generated, independent=True)
+            frozen = work / "frozen"
+            with tarfile.open(generated / "seed.tar.gz") as archive:
+                archive.extractall(frozen, filter="data")
+            (frozen / "lib").rename(image / "lib")
+            provenance = inputs.stage_native(generated, project, image)
+            provenance["int_float"] = libraries(image / "runtime", source=frozen / "runtime")
+        semantic_prelude.compatibility(project / "src/Semantic/Prelude.pr")
+        provenance["legacy_rows"] = semantic_prelude.ROWS
+        shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
         for unit, name in (("Main", "frontend"), ("Compiler", "compiler")):
             subprocess.run([driver, "build", f"src/{unit}.pr", "--opt", "2",
                             "--backend-opt", "0", "-o", tools / name],
                            cwd=project, env=env, check=True)
-        check_version(tools / "prism")
+        install_tools(image, project / "src", env)
+        check_version(tools / "prism", version)
         subprocess.run([tools / "prism", "check", "--no-cache", "src/Stage0.pr"],
                        cwd=project, env=env, check=True)
+        receipt = dict(predecessor=predecessor, compiler=version, **provenance,
+                       source=tree_digest(project / "src"), previous=tree_digest(previous),
+                       tools=tree_digest(tools), core_opt=2, backend_opt=0)
+        (image / "build.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         image.rename(prefix)
 
 
@@ -84,8 +117,11 @@ if __name__ == "__main__":
     build = sub.add_parser("build")
     build.add_argument("previous", type=Path)
     build.add_argument("prefix", type=Path)
+    build.add_argument("--source", type=Path,
+                       help="derive a new native library root from an offline source distribution")
     options = parser.parse_args()
     if options.action == "stamp":
         stamp(options.path)
     else:
-        assemble(options.previous.resolve(strict=True), options.prefix.resolve())
+        assemble(options.previous.resolve(strict=True), options.prefix.resolve(),
+                 source=options.source.resolve(strict=True) if options.source else None)

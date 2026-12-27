@@ -111,7 +111,8 @@ fn cause(c : Comp, label) =
         Some(("handled", label))
       else
         None
-    Mask(names, _) if elem(label, names) => Some(("mask", label))
+    Mask(ops, _) if elem(label, map(\(op : Operation) -> op.name, ops)) =>
+      Some(("mask", label))
     BuiltinCall(op, _) if matches(label, effects_of(c)) =>
       Some(("builtin", op.name))
     PrintInt(_) | PrintText(_) | Newline | Trap(_) if matches(label, effects_of(c)) =>

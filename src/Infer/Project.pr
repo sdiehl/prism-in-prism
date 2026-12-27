@@ -9,8 +9,9 @@ import Elaborate (elaborate_module)
 import Core (Operation)
 import HIR (ModuleInput)
 import Infer.Validation (validate_body)
-import Refusal (Refusal, reject, attempt, refuse, capture_problem)
-import Reports (Problem, Site, located, problem, render_problem)
+import Refusal (Refusal, reject, refuse, capture_problem)
+import Reports (Problem, Site, owner_of, located, problem)
+import Reports.Render (render_problem)
 import Syntax.Source (Span)
 import Desugar (desugar_decl)
 import Deriving (derive_unknown)
@@ -27,13 +28,12 @@ import Data.Set (set_from_list, set_size, set_member, set_insert, set_to_list)
 import Data.Graph (graph_from_edges, graph_reachable, graph_successors)
 import Data.Foldable (length, all, any, elem)
 import Data.List (..)
-import Data.Result (map_result)
 import Data.String (str_join, split, contains)
 import Syntax.Ast (..)
 import Primitives (primitive_names)
 import Solve (..)
 import Infer.Environment (
-  CtorInfo, Constructors, index_ctors, EnvEntry, BPublished, BScope,
+  CtorInfo, Constructors, index_ctors, EnvEntry, BPublished, scoped,
   lookup_scheme, scope_items, string_member, global_pair, indexed_globals,
   loop_break_op, loop_continue_op
 )
@@ -92,7 +92,7 @@ pub fn infer_program(
     concat_map(\(m) -> module_instances(m, deps.library), deps.library)
   let builtin = concat_map(\(i) -> instance_items([], i), item_data(prelude))
   let initial_scope = Cons(
-      BScope(append(standard, append(builtin, prelude))),
+      scoped(append(standard, append(builtin, prelude))),
       class_methods(prelude, ctor_env(wired, op_env(prelude, initial))),
     )
   -- The prelude and its implicit imports depend on one another. Seed
@@ -174,7 +174,11 @@ pub fn infer_program(
         match project_problem(support, plans, methods) of
           Some(fault) => report_fault(fault, deps, mode)
           None if elaborates(mode) =>
-            emit_report(project, mode, (plans, run), prelude, prelude_scope)
+            match (capture_problem(
+                  \() -> emit_project(project, mode, (plans, run), prelude, prelude_scope),
+                )) of
+              Err(fault) => report_fault(fault, deps, mode)
+              Ok(text) => Ok(Report { text = text, complete = true })
           None => Ok(render_lines(mode, support, run))
 
 fn project_problem(support, plans, methods) =
@@ -236,17 +240,6 @@ fn report_fault(original : Problem, deps : Sources, mode) =
     Ok(Report { complete = false, text = render_problem(fault, files, true) })
   else
     Err(render_problem(fault, files, false))
-
-fn emit_report(
-  project : Project,
-  mode : ReportMode,
-  solved : (List(FilePlan), Run),
-  prelude : List(Item),
-  scope : MethodScope
-) : Result(Report, String) ! {Fresh} =
-  let output =
-    attempt(\() -> emit_project(project, mode, solved, prelude, scope))
-  map_result(\(text) -> Report { text = text, complete = true }, output)
 
 fn render_lines(mode : ReportMode, support : List(Audit), run : Run) =
   let lines = reverse(run.lines)
@@ -919,14 +912,18 @@ fn instance_calls(
 fn body_edges(d : SourceDecl) =
   map(\(key) -> (d.decl.name, key), variable_names(d.decl.body))
 
+-- One edge from each declaration to every name its body mentions.
+fn declaration_edges(decls : List((Decl, Bool))) =
+  concat_map(
+      \(p) -> map(\(n) -> (fst(p).name, n), variable_names(fst(p).body)),
+      decls,
+    )
+
 -- Include implicit imports called by prelude helpers. In particular the
 -- hash map implementation calls list functions through the prelude.
 fn prelude_edges(items : List(Item), modules : List(Export)) =
   let imports = map_from_list(map(canonical_import, imports_of(items, modules)))
-  let edges = concat_map(
-      \(p) -> map(\(n) -> (fst(p).name, n), variable_names(fst(p).body)),
-      item_decls(items),
-    )
+  let edges = declaration_edges(item_decls(items))
   map(\(p) -> (fst(p), unwrap_or(snd(p), map_lookup(snd(p), imports))), edges)
 
 -- Every module the entry file reaches through its imports, the prelude's
@@ -1032,10 +1029,7 @@ fn prelude_inputs(
       \(d) -> map(\(name) -> (root, name), variable_names(d.decl.body)),
       roots,
     )
-  let edges = concat_map(
-      \(p) -> map(\(n) -> (fst(p).name, n), variable_names(fst(p).body)),
-      declarations,
-    )
+  let edges = declaration_edges(declarations)
   let keys =
     set_from_list(graph_reachable(graph_from_edges(append(start, edges)), root))
   let index = index_ctors(ctors)
@@ -1178,12 +1172,6 @@ fn plan_file(
           { fault | message = "{m.path}: {fault.message}", primary = primary },
         )
     _ => plan
-
-fn owner_of(d : Decl) =
-  let parts = split(dot_byte, d.name)
-  str_join(".", reverse(drop(1, reverse(parts))))
-
-let dot_byte = 46
 
 fn related(
   e : Sp(Expr),

@@ -4,7 +4,7 @@
 import Data.Maybe (option_to_list)
 import Lower.Terms (
   WordValue, WUnit, WLocal, WStack, WInt, WBool, WText, WLong, WUnsigned,
-  WTuple, WConstructor, WLambda, Instruction, Complete, RequestStep,
+  WTuple, WConstructor, WMobile, WLambda, Instruction, Complete, RequestStep,
   TailTransfer, WithConsumer, WithNext, RunArrow, SavedFrame, HandlerFrame,
   NextFrame, SuffixFrame, StopFrame, IgnoreWord, BindWord, SplitWords,
   MatchWords, Term, Give, Issue, SequenceTerm, NamedCall, ForceWord, ApplyTerm,
@@ -24,6 +24,7 @@ import Refusal (Refusal, reject)
 
 type Shape
   = Unknown
+  | Answer
   | Scalar
   | Count
   | Payload
@@ -57,10 +58,12 @@ fn key(row : (String, Int, Int)) =
 fn bind_local(env : Env, name, kind) =
   { env | scope = map_insert(name, kind, env.scope) }
 
-fn parameters(env : Env, names : List(String)) =
+fn parameters(env : Env, names : List(String)) = bind_all(env, names, Unknown)
+
+fn bind_all(env : Env, names : List(String), shape : Shape) =
   match index_by(\(x) -> x, names) of
     Err(_) => reject("duplicate machine binder")
-    Ok(_) => foldl(\(s, x) -> bind_local(s, x, Unknown), env, names)
+    Ok(_) => foldl(\(s, x) -> bind_local(s, x, shape), env, names)
 
 fn expect_step(s : Shape) =
   match s of
@@ -75,25 +78,23 @@ fn expect_answer(s : Shape) =
 
 fn callable(s : Shape, arity : Int) =
   match s of
-    Unknown | Bottom => ()
+    Unknown | Answer | Bottom => ()
     Function(n) if n == arity => ()
     _ => reject("expected a callback of arity {arity}")
 
+-- Opaque machine parameters can carry commands. A source answer cannot.
+-- Preserve the evidence from the known arm through subsequent binds.
 fn join(a : Shape, b : Shape) =
-  if a == Bottom then
-    b
-  elif b == Bottom || a == b then
-    a
-  elif a == Unknown then
-    b
-  elif b == Unknown then
-    a
-  elif a == Command || b == Command || a == Stack || b == Stack then
-    reject("incompatible machine branches")
-  elif a == Empty && b == Queue || a == Queue && b == Empty then
-    Queue
-  else
-    Scalar
+  match (a, b) of
+    (Bottom, _) | (Unknown, _) => b
+    (_, Bottom) | (_, Unknown) => a
+    _ if a == b => a
+    (Command, _) | (_, Command) | (Stack, _) | (_, Stack) =>
+      reject("incompatible machine branches")
+    (Answer, _) => b
+    (_, Answer) => a
+    (Empty, Queue) | (Queue, Empty) => Queue
+    _ => Scalar
 
 fn layout(env : Env, name : String, n : Int) : Int ! {Refusal} =
   match map_lookup(name, env.blocks) of
@@ -108,8 +109,11 @@ fn word(env : Env, w : WordValue) : Shape ! {Refusal} =
       match map_lookup(x, env.scope) of
         None => reject("unbound machine local {x}")
         Some(s) => s
+    WMobile(_, body) =>
+      expect_step(check(env, body))
+      Function(0)
     WLambda(xs, body) =>
-      expect_step(check(parameters(env, xs), body))
+      expect_step(check(bind_all(env, xs, Answer), body))
       Function(length(xs))
     WStack(frame) =>
       check_frame(env, frame)
@@ -202,10 +206,13 @@ fn instruction(env : Env, cmd : Instruction) : Unit ! {Refusal} =
     TailTransfer(a) => expect_step(check(env, a))
     WithConsumer(a, f) =>
       expect_step(check(env, a))
-      callable(word(env, f), 1)
+      match f of
+        WLambda([x], body) =>
+          expect_step(check(bind_local(env, x, Unknown), body))
+        _ => callable(word(env, f), 1)
     WithNext(a, x, b) =>
       expect_step(check(env, a))
-      expect_step(check(bind_local(env, x, Unknown), b))
+      expect_step(check(bind_local(env, x, Answer), b))
     RunArrow(f, answer, rest) =>
       callable(word(env, f), 1)
       expect_answer(word(env, answer))
@@ -235,7 +242,7 @@ fn check(env : Env, t : Term) : Shape ! {Refusal} =
           if result == Command then
             Command
           else
-            Unknown
+            Answer
         _ => reject("invalid machine call to {name}")
     ApplyTerm(f, xs) =>
       callable(check(env, f), length(xs))
@@ -293,7 +300,15 @@ fn signature(words, d) =
 
 fn check_definition(env : Env, d : Definition) =
   let Definition(name, xs, body) = d
-  let result = check(parameters(env, xs), body)
+  let local = parameters(env, xs)
+  let scope =
+    match (helper(name), xs) of
+      (_, [step, stack]) if is_driver(name) =>
+        bind_local(bind_local(local, step, Command), stack, Stack)
+      (Some(ResumeQueue), [_, queue]) => bind_local(local, queue, Queue)
+      (Some(_), step :: _) => bind_local(local, step, Command)
+      _ => local
+  let result = check(scope, body)
   match map_lookup(name, env.calls) of
     Some((_, _, Command)) => expect_step(result)
     _ => expect_answer(result)

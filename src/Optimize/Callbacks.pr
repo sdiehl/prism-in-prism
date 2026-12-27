@@ -3,9 +3,9 @@
 import Core (..)
 import Control.Fresh (Fresh, fresh)
 import Control.State (State, get, put, run_state)
-import Data.Foldable (all, any, length, elem)
+import Data.Foldable (all, any, length)
 import Data.List (..)
-import Data.Map (map_empty, map_member, map_lookup, map_insert)
+import Data.Map (map_empty, map_member, map_lookup, map_insert, map_delete)
 import Data.Name (bound_name)
 import Lower.Analysis (Analysis, from_facts, direct, non_suspending)
 import Optimize (describe, definition_index)
@@ -38,7 +38,7 @@ type Ordering = Ordering { name: String, key_slot: Int, omit_next: Bool }
 
 type Copies = Copies {
   orders: Map(String, List((Comparator, Option(Ordering)))),
-  private_workers: List(String),
+  private_workers: Map(String, (CoreFn, CoreFn)),
   budget: Int,
   order_budget: Int,
   added: List((CoreFn, Span)),
@@ -194,7 +194,7 @@ fn attempt(
           put(
               Copies {
                 private_workers = if candidate.single
-                  then name :: copies.private_workers
+                  then map_insert(name, (w, cb), copies.private_workers)
                   else copies.private_workers,
                 orders = copies.orders,
                 order_budget = copies.order_budget,
@@ -500,32 +500,40 @@ fn profitable(d : Definition, key, count, rest : Comp) =
         count == 1 && d.facts.cost <= body_limit && edge(key, rest) /= None
       _ => false
 
--- The outer callback is lifted first. Only adjacent private worker pairs
--- can be combined without changing any other call site.
+-- A single-use worker owns its callback, regardless of emission order.
+-- Consume both proofs when replacing the sink with a fused worker.
 fn combine(p : Plan, c : Comp) : Comp ! {State(Copies)} =
   let Bind(a, _, b) = c.node else c
   let Direct(first, _, _, _, _) = a.node else c
   let Direct(second, _, _, _, _) = b.node else c
+  if first == second then
+    c
+  else
+    combine_pair(p, c, first, second)
+
+fn combine_pair(
+  p : Plan,
+  c : Comp,
+  first : String,
+  second : String
+) : Comp ! {State(Copies)} =
   let copies = get()
-  let (source, _) :: mapper :: (sink, span) :: step :: rest = copies.added
+  let Some((source, mapper)) = map_lookup(first, copies.private_workers) else c
+  let Some((sink, step)) = map_lookup(second, copies.private_workers) else c
+  let Some((worker, out)) = fuse_lists(p.index, source, sink, (mapper, step), c)
   else
     c
-  if (first /= source.name
-      || second /= sink.name
-      || not(
-          elem(first, copies.private_workers)
-            && elem(second, copies.private_workers),
-        )) then
-    c
-  else
-    let Some((worker, out)) =
-      fuse_lists(p.index, source, sink, (fst(mapper), fst(step)), c)
-    else
-      c
-    put(
-        { copies | added = mapper :: (worker, span) :: step :: rest, stepped = filter(\(n) -> n /= first, copies.stepped) },
-      )
-    out
+  replace_workers(copies, first, second, worker)
+  out
+
+fn replace_workers(copies : Copies, first, second, worker : CoreFn) =
+  let kept = filter_map(
+      \((f, span)) -> if f.name == first then None elif f.name == second then Some((worker, span)) else Some((f, span)),
+      copies.added,
+    )
+  put(
+      { copies | added = kept, private_workers = map_delete(second, map_delete(first, copies.private_workers)), stepped = filter(\(n) -> n /= first, copies.stepped) },
+    )
 
 fn next_operand(p, visible, binding : (Local, Comp, Int), b : Comp, span) =
   let (x, _, _) = binding
@@ -606,7 +614,7 @@ pub fn callbacks(entries : List((CoreFn, Span))) : (List((CoreFn, Span)), List(S
       }
       let start =
         Copies {
-          private_workers = [],
+          private_workers = map_empty,
           orders = map_empty,
           added = [],
           stepped = [],

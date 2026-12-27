@@ -3,7 +3,7 @@
 -- several paths, so a merge needs no special instruction. Doubles travel
 -- as bit patterns in ordinary registers.
 
-import Data.List (append, concat_map)
+import Data.List (append, concat_map, replicate)
 
 -- | An instruction input.
 pub type Value = Reg(Int) | Imm(Int) | Symbol(String) deriving (Eq, Show)
@@ -56,6 +56,48 @@ pub type Test
   | FloatGreaterEqual
   deriving (Eq, Show)
 
+-- | A caller lends a word for the dynamic extent of the call or transfers
+-- one ownership credit. Lifted functions borrow their captured prefix.
+pub type Passing = Loan | Transfer deriving (Eq, Show)
+
+-- | Only a closed proof from the ownership graph warrants NoSuspend.
+pub type Suspension = UnknownEffects | NoSuspend deriving (Eq, Show)
+
+-- | Captures are present only on lifted bodies, including zero-capture ones.
+pub type Convention = Convention {
+  passing: List(Passing),
+  suspension: Suspension,
+  captures: Option(Int)
+} deriving (Eq, Show)
+
+-- | The conservative convention for generated functions.
+pub fn ordinary(arity : Int) : Convention =
+  Convention {
+    passing = replicate(arity, Transfer),
+    suspension = UnknownEffects,
+    captures = None
+  }
+
+-- | A known closure is applied immediately, so its environment never escapes.
+-- A saved closure keeps its lifted target even when passed to the driver as
+-- a continuation. Reuse operations are independent of symbol spelling.
+pub type Callee
+  = Internal(String)
+  | External(String)
+  | KnownClosure(String, Int)
+  | AllocateClosure(String)
+  | TakeStorage
+  | ReuseStorage
+  deriving (Eq, Show)
+
+-- | Resolve a typed target only at an ABI boundary.
+pub fn callee_name(c : Callee) : String =
+  match c of
+    Internal(n) | External(n) | KnownClosure(n, _) => n
+    AllocateClosure(_) => "prism_alloc_closure"
+    TakeStorage => "prism_reuse_token"
+    ReuseStorage => "prism_reuse_alloc"
+
 -- | Straight line code. A load or store addresses a base plus a constant
 -- byte offset. A comparison produces one or zero. A guard calls a runtime
 -- counter on a word only when that word is a heap cell, which a set low
@@ -67,7 +109,7 @@ pub type Inst
   | Compare(Int, Test, Value, Value)
   | Load(Int, Value, Int)
   | Store(Value, Value, Int)
-  | Call(Option(Int), String, List((Class, Value)), Class)
+  | Call(Option(Int), Callee, List((Class, Value)), Class)
   | Guard(String, Value)
 
 -- | How firmly a tail call is promised. A guaranteed call reuses the
@@ -83,6 +125,7 @@ pub type Term
   | Branch(Value, String, String)
   | Switch(Value, String, List((Int, String)))
   | TailCall(Tail, String, List(Value))
+  | Recur(List(Value))
   | Unreachable
 
 -- | A labelled run of instructions with one exit.
@@ -93,6 +136,7 @@ pub type Block = Block { label: String, body: List(Inst), term: Term }
 pub type Function = Function {
   name: String,
   params: List(Int),
+  convention: Convention,
   blocks: List(Block)
 }
 
@@ -137,7 +181,7 @@ fn values(xs : List((Class, Value))) : List(Value) =
 pub fn term_inputs(t : Term) : List(Value) =
   match t of
     Return(a) | Branch(a, _, _) | Switch(a, _, _) => [a]
-    TailCall(_, _, xs) => xs
+    TailCall(_, _, xs) | Recur(xs) => xs
     Jump(_) | Unreachable => []
 
 fn case_labels(cases : List((Int, String))) : List(String) =
@@ -145,13 +189,14 @@ fn case_labels(cases : List((Int, String))) : List(String) =
     [] => []
     (_, l) :: rest => l :: case_labels(rest)
 
--- | The labels a terminator can reach.
+-- | The labels a terminator can reach. Recur transfers to a fresh parameter
+-- binding, not a block that can read any previous iteration's registers.
 pub fn successors(t : Term) : List(String) =
   match t of
     Jump(l) => [l]
     Branch(_, yes, no) => [yes, no]
     Switch(_, other, cases) => other :: case_labels(cases)
-    Return(_) | TailCall(_, _, _) | Unreachable => []
+    Return(_) | TailCall(_, _, _) | Recur(_) | Unreachable => []
 
 fn symbols(vs : List(Value)) : List(String) =
   match vs of
@@ -161,7 +206,8 @@ fn symbols(vs : List(Value)) : List(String) =
 
 fn inst_names(i : Inst) : List(String) =
   match i of
-    Call(_, name, _, _) | Guard(name, _) => name :: symbols(inputs(i))
+    Call(_, target, _, _) => callee_name(target) :: symbols(inputs(i))
+    Guard(name, _) => name :: symbols(inputs(i))
     _ => symbols(inputs(i))
 
 fn term_names(t : Term) : List(String) =
@@ -174,3 +220,9 @@ fn block_names(b : Block) : List(String) =
 
 -- | Every symbol a function calls or takes the address of.
 pub fn mentions(f : Function) : List(String) = concat_map(block_names, f.blocks)
+
+-- | Can these sorted switch arms use a dense table starting at the given key?
+pub fn consecutive(cases : List((Int, String)), expected : Int) : Bool =
+  match cases of
+    [] => true
+    (key, _) :: rest => key == expected && consecutive(rest, expected + 1)

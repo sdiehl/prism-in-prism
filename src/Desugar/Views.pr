@@ -2,10 +2,11 @@
 -- and matches.
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import Syntax.Walk (expr_children, expr_rebuild)
+import Control.Rewrite (rw_everywhere)
+import Syntax.Walk (expr_layer)
 import Desugar.Place (
   minted, minted_pat, minted_var, minted_call, minted_param, minted_stride,
-  settled, settled_pat, redeclared
+  settled, settled_pat, redeclared, rebodied
 )
 import Data.List (map, append, concat_map)
 import Data.Foldable (any, find)
@@ -101,36 +102,35 @@ fn view_arms(views : List(Viewed), arms : List(Arm)) : List(Arm) =
         _ => arms
 
 fn view_free(e : Sp(Expr), views : List(Viewed)) : Sp(Expr) =
-  let tree =
-    expr_rebuild(e, map(\(child) -> view_free(child, views), expr_children(e)))
+  rw_everywhere(expr_layer(), \(tree) -> view_rule(tree, views), e)
+
+fn view_rule(tree : Sp(Expr), views : List(Viewed)) : Option(Sp(Expr)) =
   match tree.node of
     EMatch(scrutinee, arms) =>
       if any(\(arm) -> view_arm(views, arm), arms) then
-        Sp {
-          node = EMatch(scrutinee, view_arms(views, arms)),
-          span = tree.span,
-          synth = tree.synth
-        }
+        Some(
+            Sp {
+              node = EMatch(scrutinee, view_arms(views, arms)),
+              span = tree.span,
+              synth = tree.synth
+            },
+          )
       else
-        tree
+        None
     ECall(Sp { node = EVar(name), span = at, synth = synth }, args) =>
       if is_built(views, name) then
         let made =
           Sp { node = EVar(make_function(name)), span = at, synth = synth }
-        Sp { node = ECall(made, args), span = tree.span, synth = tree.synth }
+        Some(
+            Sp {
+              node = ECall(made, args),
+              span = tree.span,
+              synth = tree.synth
+            },
+          )
       else
-        tree
-    _ => tree
-
-fn view_free_decl(d : Decl, views : List(Viewed)) : Decl =
-  Decl {
-    ..d,
-    body = view_free(d.body, views),
-    wheres = map(
-        \(w : NamedExpr) -> NamedExpr { ..w, value = view_free(w.value, views) },
-        d.wheres,
-      )
-  }
+        None
+    _ => None
 
 fn lifted_clause(
   name : String,
@@ -273,4 +273,5 @@ pub fn clear_views(items : List(Item)) : List(Item) =
     [] => items
     _ =>
       let lifted = concat_map(\(item) -> view_items(item, items), items)
-      map(\(item) -> redeclared(\(d) -> view_free_decl(d, views), item), lifted)
+      let rewrite = \(d) -> rebodied(\(e) -> view_free(e, views), d)
+      map(\(item) -> redeclared(rewrite, item), lifted)

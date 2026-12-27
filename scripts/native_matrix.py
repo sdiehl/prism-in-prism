@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import shutil
@@ -112,6 +113,8 @@ def trial(args, path, level, route, imports=()):
             cmd = [args.reference]
         else:
             cmd = [args.host, "build"]
+            if route in ("native", "scan"):
+                cmd.extend(["--backend", "native-stack" if route == "native" else "native"])
             if route == "general":
                 cmd.append("--general")
             if collect:
@@ -242,7 +245,7 @@ def alpha_campaign(args):
         original = baseline("shadow")
         if original != baseline("fresh") or original["stdout"] == baseline("capture")["stdout"]:
             raise SystemExit(f"{mode}: alpha law or capture control failed")
-    print("2 alpha pairs and 2 capture controls agreed on all 12 configurations")
+    print(f"2 alpha pairs and 2 capture controls agreed on all {len(args.routes) * len(args.levels)} configurations")
 
 
 def main():
@@ -261,6 +264,9 @@ def main():
         setattr(args, key, getattr(args, key).absolute())
     args.levels = (1,) if args.pairs_only else (1, 0, 2)
     args.routes = ("rust", "prism") if args.pairs_only else ROUTES
+    if not args.pairs_only and (platform.system(), platform.machine()) in (
+            ("Darwin", "arm64"), ("Linux", "aarch64"), ("Linux", "arm64"), ("Linux", "x86_64")):
+        args.routes += ("native", "scan")
     args.output.mkdir(parents=True)
     args.observer = args.output / "observe"
     subprocess.run([args.reference, PACKAGE / "tools/Observe.pr", "-o", args.observer], check=True)

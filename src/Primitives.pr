@@ -214,6 +214,10 @@ fn runtime() : List((String, String)) =
       ("prim_store_has", "(String, String) -> Bool ! \{IO\}"),
       ("prim_store_put", "(String, String, String) -> Unit ! \{IO\}"),
       ("prim_str_slice", "(String, Int, Int) -> String"),
+      (
+          "prim_terminal_read",
+          "(String, String) -> Result(String, Int) ! \{IO\}",
+        ),
       ("prim_wall_now", "() -> Int ! \{IO\}"),
       ("prim_write_bytes", "(String, Buf) -> Result(Unit, String) ! \{IO\}"),
     ]

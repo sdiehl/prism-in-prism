@@ -2,13 +2,17 @@
 -- lint: allow(L0106)
 import Machine.IR (..)
 import Control.Validate (Validate, dispute, exec_validate)
-import Data.Dataflow (backward)
-import Data.List (map, foldl, foldr, flatten)
+import Data.Graph (graph_reverse, graph_successors)
+import Data.Worklist (Worklist, work_empty, work_extend, work_pop)
+import Data.List (map, foldl, foldr, flatten, take, replicate)
 import Data.Foldable (length, elem)
-import Data.Map (map_from_list, map_lookup, map_member, map_lookup_default)
+import Data.Map (
+  map_empty, map_from_list, map_insert, map_keys, map_lookup, map_member,
+  map_lookup_default
+)
 import Data.Set (
   set_empty, set_insert, set_delete, set_member, set_from_list, set_to_list,
-  set_size
+  set_size, set_unions
 )
 
 -- A bound on how often a loop can grow the live set of one block.
@@ -118,6 +122,54 @@ fn check_symbols(
       check_symbols(t, f, rest)
     _ :: rest => check_symbols(t, f, rest)
 
+fn check_internal(
+  t : Table,
+  f : Function,
+  name : String,
+  captures : Option(Int)
+) : Unit ! {Validate(String)} =
+  match map_lookup(name, t.conventions) of
+    None => dispute("{f.name}: {name} has no internal convention")
+    Some(c) =>
+      if captures /= None && captures /= c.captures then
+        dispute("{f.name}: wrong capture count for {name}")
+      if (f.convention.suspension == NoSuspend && c.suspension /= NoSuspend) then
+        dispute("{f.name}: unproved non-suspending call to {name}")
+
+let reuse_arity = 2
+
+fn check_callee(
+  t : Table,
+  f : Function,
+  callee : Callee,
+  xs : List((Class, Value)),
+  result : Class
+) : Unit ! {Validate(String)} =
+  let name = callee_name(callee)
+  match callee of
+    Internal(_) => check_internal(t, f, name, None)
+    KnownClosure(_, n) => check_internal(t, f, name, Some(n))
+    AllocateClosure(body) =>
+      -- The body runs later. Allocating it does not execute its effects.
+      match (map_lookup(body, t.conventions), xs) of
+        (Some(c), [(Word, Imm(n))]) if c.captures == Some(n) => ()
+        _ => dispute("{f.name}: invalid saved closure target {body}")
+    External(_) =>
+      if map_member(name, t.sizes) then
+        dispute("{f.name}: internal target {name} marked external")
+    TakeStorage | ReuseStorage =>
+      let arity =
+        if callee == TakeStorage then
+          1
+        else
+          reuse_arity
+      if (not(
+            map_member(name, t.externs)
+              && result == Word
+              && classes(xs) == replicate(arity, Word),
+          )) then
+        dispute("{f.name}: invalid storage convention for {name}")
+
 fn check_insts(
   t : Table,
   f : Function,
@@ -128,7 +180,9 @@ fn check_insts(
     i :: rest =>
       check_symbols(t, f, inputs(i))
       match i of
-        Call(d, name, xs, result) =>
+        Call(d, callee, xs, result) =>
+          let name = callee_name(callee)
+          check_callee(t, f, callee, xs, result)
           check_call(t, f, name, classes(xs), result)
           match (d, result) of
             (Some(_), Void) =>
@@ -148,13 +202,18 @@ fn check_blocks(
   match bs of
     [] => ()
     b :: rest =>
+      if b.label == "" then
+        dispute("{f.name}: empty block label reserved for parameter binding")
       if set_member(b.label, seen) then
         dispute("{f.name}: the label {b.label} names two blocks")
       check_targets(f, labels, b, successors(b.term))
       check_insts(t, f, b.body)
       check_symbols(t, f, term_inputs(b.term))
       match b.term of
-        TailCall(mode, name, xs) => check_tail(t, f, mode, name, length(xs))
+        Recur(xs) => check_arity(f, f.name, length(f.params), length(xs))
+        TailCall(mode, name, xs) =>
+          check_internal(t, f, name, None)
+          check_tail(t, f, mode, name, length(xs))
         _ => ()
       check_blocks(t, labels, f, rest, set_insert(b.label, seen))
 
@@ -180,16 +239,45 @@ fn live_in(
     Some(b) => foldr(step, read(live_out, term_inputs(b.term)), body_of(b))
     None => live_out
 
-fn solve(budget, graph, seed, table) =
-  handle (Some(
-        backward(
-            budget,
-            graph,
-            seed,
-            \(l, live_out) -> live_in(table, l, live_out),
-          ),
-      )) with
-    never fail() => None
+-- The pending FIFO deduplicates predecessors without copying the queue.
+-- A block can schedule itself again after it is popped. Starting at the
+-- empty set, the transfer only grows as successor sets grow, so size
+-- detects every change even across back edges.
+-- lint: allow(L0103)
+fn solve(
+  budget : Int,
+  graph : Map(String, List(String)),
+  preds : Map(String, List(String)),
+  table : Map(String, Block),
+  pending : Worklist(String),
+  live : Map(String, Map(Int, Unit))
+) : Option(Map(String, Map(Int, Unit))) =
+  match work_pop(pending) of
+    None => Some(live)
+    Some((label, rest)) =>
+      if budget <= 0 then
+        None
+      else
+        let outgoing = set_unions(
+            map(
+                \(dest) -> map_lookup_default(dest, set_empty, live),
+                graph_successors(graph, label),
+              ),
+          )
+        let next = live_in(table, label, outgoing)
+        let old = map_lookup_default(label, set_empty, live)
+        if set_size(next) == set_size(old) then
+          solve(budget - 1, graph, preds, table, rest, live)
+        else
+          let more = work_extend(rest, graph_successors(preds, label))
+          solve(
+              budget - 1,
+              graph,
+              preds,
+              table,
+              more,
+              map_insert(label, next, live),
+            )
 
 fn check_unassigned(f : Function, rs : List(Int)) : Unit ! {Validate(String)} =
   match rs of
@@ -200,12 +288,11 @@ fn check_unassigned(f : Function, rs : List(Int)) : Unit ! {Validate(String)} =
 
 -- A register that is live on entry is read on some path before any
 -- assignment reaches it. Only the parameters may be.
-fn check_flow(f : Function, entry : Block) : Unit ! {Validate(String)} =
+fn check_flow(f : Function, entry : Block, table) : Unit ! {Validate(String)} =
   let graph = map_from_list(map(edges, f.blocks))
-  let table = map_from_list(map(block_entry, f.blocks))
-  let seed = map_from_list(map(\(b : Block) -> (b.label, set_empty), f.blocks))
+  let pending = work_extend(work_empty(), map_keys(table))
   let budget = visits_per_block * (length(f.blocks) + 1)
-  match solve(budget, graph, seed, table) of
+  match (solve(budget, graph, graph_reverse(graph), table, pending, map_empty)) of
     None => dispute("{f.name}: the register analysis did not converge")
     Some(live) =>
       let entering = map_lookup_default(entry.label, set_empty, live)
@@ -213,6 +300,14 @@ fn check_flow(f : Function, entry : Block) : Unit ! {Validate(String)} =
       check_unassigned(f, set_to_list(free))
 
 fn check_function(t : Table, f : Function) : Unit ! {Validate(String)} =
+  let modes = f.convention.passing
+  if length(modes) /= length(f.params) then
+    dispute("{f.name}: one ownership mode required per parameter")
+  match f.convention.captures of
+    Some(n) =>
+      if (n < 0 || n > length(modes) || take(n, modes) /= replicate(n, Loan)) then
+        dispute("{f.name}: captured parameters must be borrowed")
+    None => ()
   if not(set_size(set_from_list(f.params)) == length(f.params)) then
     dispute("{f.name}: a parameter register repeats")
   match f.blocks of
@@ -220,7 +315,7 @@ fn check_function(t : Table, f : Function) : Unit ! {Validate(String)} =
     entry :: _ =>
       let labels = map_from_list(map(block_entry, f.blocks))
       check_blocks(t, labels, f, f.blocks, set_empty)
-      check_flow(f, entry)
+      check_flow(f, entry, labels)
 
 fn check_functions(t : Table, fs : List(Function)) : Unit ! {Validate(String)} =
   match fs of
@@ -251,6 +346,7 @@ fn check_externs(es : List(Extern)) : Unit ! {Validate(String)} =
 -- What each kind of symbol promises to its users.
 type Table = Table {
   sizes: Map(String, Int),
+  conventions: Map(String, Convention),
   externs: Map(String, Extern),
   constants: Map(String, Unit)
 }
@@ -264,6 +360,7 @@ fn data_name(d : Data) = d.name
 fn check_module(m : Module) : Unit ! {Validate(String)} =
   let t = Table {
     sizes = map_from_list(map(size, m.functions)),
+    conventions = map_from_list(map(\(f : Function) -> (f.name, f.convention), m.functions)),
     externs = map_from_list(map(declared, m.externs)),
     constants = set_from_list(map(data_name, m.constants))
   }

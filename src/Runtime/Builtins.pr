@@ -336,6 +336,13 @@ fn builtins7() : List((String, Builtin)) =
           false,
         ),
       call("System", "prism_system", [PassWord], true, false),
+      call(
+          "TerminalRead",
+          "prism_terminal_read",
+          [PassWord, PassWord],
+          false,
+          false,
+        ),
       call("TaqConcat", "prism_taq_concat", [PassWord, PassWord], false, false),
       call("TaqSnoc", "prism_taq_snoc", [PassWord, PassWord], false, false),
       call("TaqUncons", "prism_taq_uncons", [PassWord], false, false),

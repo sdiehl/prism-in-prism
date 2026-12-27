@@ -1,0 +1,99 @@
+-- | The documentation graph identifies source bytes, compiler, generator
+-- and each emitted page. A file digest is distinct from a namespace root.
+import Data.Blake3 (digest_hex, hash_text)
+import Data.Sha256 (sha256_text)
+import Data.List (map, append)
+import Json (encode, Json, JObj, JStr, JArr, JInt, JNull)
+import Stage0 (compiler_version)
+import Semantic.Pin (library_pin)
+
+fn minted(text) = "sha256:{sha256_text(text)}"
+
+fn node(id, kind, payload) =
+  JObj([("id", JStr(id)), ("kind", JStr(kind)), ("payload", JObj(payload))])
+
+fn root(role : String, kind, digest : String) =
+  let id = "sha256:{digest}"
+  (
+      id,
+      "input",
+      node(id, "{role}-root", [
+          ("role", JStr(role)),
+          ("name", JNull),
+          ("origin", JNull),
+          ("artifact_kind", JStr(kind)),
+          ("scheme", JStr("sha256")),
+          ("root", JStr(digest)),
+        ]),
+    )
+
+fn page_node(page : (String, String)) =
+  let (name, text) = page
+  let hash = digest_hex(hash_text(text))
+  let id = "blake3:{hash}"
+  (
+      id,
+      "produced",
+      node(id, "artifact", [
+          ("kind", JStr("docs-page")),
+          ("path", JStr(name)),
+          ("digest_scheme", JStr("blake3")),
+          ("digest", JStr(hash)),
+          ("bytes", JInt(byte_len(text))),
+        ]),
+    )
+
+fn edge(request, row : (String, String, Json)) =
+  let (target, kind, _) = row
+  JObj([("from", JStr(request)), ("to", JStr(target)), ("kind", JStr(kind))])
+
+-- | One request with content identities for inputs and outputs.
+pub fn docs_graph(file : String, raw, pages) =
+  let request = minted("docs\n{file}\n{file}")
+  let head = node(request, "request", [
+      ("kind", JStr("docs")),
+      ("path", JStr(file)),
+      ("entry", JStr(file)),
+    ])
+  let source = sha256_text(raw)
+  let format = "prism-docs-markdown-v1"
+  let generator = minted(format)
+  let info = [
+      ("compiler", compiler_version),
+      ("backend", "docs"),
+      ("source-root", "sha256:{source}"),
+      ("stdlib-root", "sha256:{library_pin}"),
+    ]
+  let fingerprint = concat_all(map(\(p) -> "{fst(p)}={snd(p)};", info))
+  let compiler = minted(fingerprint)
+  let rows =
+    map(\(p) -> JObj([("key", JStr(fst(p))), ("value", JStr(snd(p)))]), info)
+  let bindings = append(
+      [
+          root("source", "source-file", source),
+          root("stdlib", "embedded-stdlib", library_pin),
+          (
+              compiler,
+              "identified-by",
+              node(compiler, "compiler-identity", [
+                  ("fingerprint", JStr(fingerprint)),
+                  ("rows", JArr(rows)),
+                ]),
+            ),
+          (
+              generator,
+              "identified-by",
+              node(generator, "docs-generator", [("format", JStr(format))]),
+            ),
+        ],
+      map(page_node, pages),
+    )
+  let nodes =
+    Cons(head, map(\(row) -> let (_, _, value) = row in value, bindings))
+  let edges = map(\(row) -> edge(request, row), bindings)
+  encode(JObj([
+      ("format", JStr("prism-lineage-graph-v1")),
+      ("variant", JStr("docs")),
+      ("nodes", JArr(nodes)),
+      ("edges", JArr(edges)),
+    ]))

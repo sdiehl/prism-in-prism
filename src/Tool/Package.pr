@@ -30,6 +30,7 @@ import Project.Vendor (
   Bundle, Lock, bundle_of_text, is_digest, lock_of_text, locked_pin, module_file
 )
 import Refusal (Refusal, attempt, or_reject, reject)
+import Store.Index (object_path)
 import Tool.Host (run, ensure_dir, holdings)
 import Tool.Check (config_document)
 
@@ -62,6 +63,7 @@ pub type Member = Member {
 -- its bundle, the digest it is pinned to and what the bundle decodes to.
 pub type Vendored = Vendored {
   shelf: String,
+  file: String,
   digest: String,
   bundle: Bundle
 } deriving (Eq, Show)
@@ -186,13 +188,17 @@ fn agreed(lock : Lock, need : Need) : Lock ! {Refusal} =
 -- The bundle a pin names, from the first of `shelves` that holds a file for
 -- it. A file that does not hash to the pin is refused where it sits.
 fn fetched(
-  shelves : List(String),
+  shelves : List((String, Bool)),
   want : Need
 ) : Option(Vendored) ! {Packages, Refusal} =
   match shelves of
     [] => None
-    shelf :: rest =>
-      let file = "{shelf}/vendor/{want.pin}.bundle"
+    (shelf, cache) :: rest =>
+      let file =
+        if cache then
+          object_path(shelf, want.pin)
+        else
+          "{shelf}/vendor/{want.pin}.bundle"
       match written(file) of
         None => fetched(rest, want)
         Some(text) =>
@@ -201,6 +207,7 @@ fn fetched(
             Some(
                 Vendored {
                   shelf = shelf,
+                  file = file,
                   digest = want.pin,
                   bundle = told("{file}: ", bundle_of_text(text))
                 },
@@ -213,7 +220,7 @@ fn fetched(
 -- Every bundle reached from `wants`, each digest read once, the pins of a
 -- bundle followed after the ones already waiting.
 fn gathered(
-  shelves : List(String),
+  shelves : List((String, Bool)),
   wants : List(Need),
   held : List(Vendored)
 ) : List(Vendored) ! {Packages, Refusal} =
@@ -274,14 +281,24 @@ fn apart(paths : List(Member), wants : List(Need)) : Unit ! {Refusal} =
 -- The standard library root a bundle must have been made against is the one
 -- the lock pins. Without one it is the root of the first bundle read, so
 -- bundles are only held to agree with each other.
-fn judged(found : List(Member)) : List(Vendored) ! {Packages, Refusal} =
+fn judged_on(
+  found : List(Member),
+  extra : List(String)
+) : List(Vendored) ! {Packages, Refusal} =
   let local = \(runtime) -> map(\(m : Member) -> Package(m.dir, "", runtime, append(map(\(d) -> Need(d, ""), m.needs), m.pins)), found)
   let accept = \(world) -> match resolve(world) of { Ok(_) => (), Err(refusal) => reject(explained(refusal)) }
   match (found, concat_map(\(m : Member) -> m.pins, found)) of
     (root :: paths, first :: more) =>
       let lock = locked(root)
       let asked = Cons(first, more)
-      let held = gathered(map(\(m : Member) -> m.dir, found), asked, [])
+      let held = gathered(
+          append(
+              map(\(m : Member) -> (m.dir, false), found),
+              map(\(dir) -> (dir, true), extra),
+            ),
+          asked,
+          [],
+        )
       let dated = filter(described_itself, held)
       let runtime =
         match dated of
@@ -315,7 +332,7 @@ fn judged(found : List(Member)) : List(Vendored) ! {Packages, Refusal} =
 -- Every package of a build, the local ones and then the pinned ones.
 fn reached(dir : String) : (List(Member), List(Vendored)) ! {Packages, Refusal} =
   let found = visit(dir, "", [])
-  (found, judged(found))
+  (found, judged_on(found, []))
 
 -- | Every local package a build of the package in `dir` reaches. The package
 -- itself comes first, then its path dependencies in name order, each before
@@ -596,3 +613,55 @@ pub fn with_manifests(cache, worker : String, lib : String, action) =
     written(file) resume k => k(text_of(file))
     unpacked(dir, files) resume k => k(laid_down(dir, files))
     return value => value
+
+-- | Only a manifest can establish ownership of a build directory.
+pub fn build_directory(start : String) : Result(String, String) ! {Packages} =
+  let dir = package_root(start)?
+  Ok("{dir}/target")
+
+-- | Locate the owner without evaluating a manifest.
+pub fn package_root(start : String) : Result(String, String) ! {Packages} =
+  let here = settled(".", start)?
+  match owner(here) of
+    None => Err("no package containing {start}")
+    Some(dir) => Ok(dir)
+
+-- | Read lint overrides without unpacking dependencies.
+pub fn lint_levels(start : String) : Result(List(Project.Lint), String) ! {Packages} =
+  match home_of(start) of
+    None => Ok([])
+    Some(home) =>
+      match owner(home) of
+        None => Ok([])
+        Some(dir) =>
+          let Some(file) = manifest_in(dir) else Err("missing package manifest")
+          let config = described(file)?
+          Ok(config.lints)
+
+-- | Validate an offline package closure before copying any bundles.
+pub fn bundle_inputs(dir, extra) =
+  attempt() fn
+    let found = visit(dir, "", [])
+    (found, judged_on(found, extra))
+
+-- | Resolve a dependency against the manifest or an explicit source.
+pub fn vendor_source(home, name, from) =
+  let Some(file) = manifest_in(home) else Err("missing manifest")
+  let project = described(file)?
+  let deps = filter(\(d : Dependency) -> d.name == name, project.dependencies)
+  let source =
+    if from /= "" then
+      settled(".", from)
+    else
+      match deps of
+        [Dependency { source = Local { path = rel }, .. }] => settled(home, rel)
+        [Dependency { source = Pinned { .. }, .. }] => Ok("")
+        _ => Err("name a local directory for {name}")
+  let dir = source?
+  Ok((file, dir))
+
+-- | Return the selected manifest for a project edit.
+pub fn editable_manifest(home) =
+  let Some(file) = manifest_in(home) else Err("missing project manifest")
+  let _ = described(file)?
+  Ok(file)

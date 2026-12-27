@@ -31,7 +31,17 @@ def plan(path):
     return "unclassified", "Assign an owner and add a behavioral witness."
 
 
+SERVICE = """import Wire (..)
+import Json (..)
+type Service = Service { port: Int } deriving (Serialize, Stable, ToJson)
+fn config() = Service { port = 8080 }
+"""
+
 WITNESSES = (
+    ("config check", "profile", ("config", "check", "Main.pr", "--json"), SERVICE),
+    ("config eval", "wire", ("config", "eval", "Main.pr", "--json"), SERVICE),
+    ("config eval", "json", ("config", "eval", "Main.pr", "--json", "--format", "json"), SERVICE),
+    ("config eval", "invalid", ("config", "eval", "Main.pr", "--json"), "fn config() = 42\n"),
     ("explain", "known-code", ("explain", "E9999"), ""),
     ("explain", "invalid", ("explain", "bogus"), ""),
     ("fmt", "formatted", ("fmt", "--stdout", "Main.pr"), "fn main()=println(42)\n"),
@@ -119,6 +129,16 @@ def execute(tool, label, args, source):
         p = run([tool, *args], root)
         out = root / "out"
         record = dict(command=observation(p, root), artifact=out.is_file())
+        if args[0] == "config":
+            try:
+                status = json.loads(p.stderr if p.returncode or label != "profile" else p.stdout)
+                if isinstance(status, dict):
+                    record["config"] = status
+            except (ValueError, UnicodeError):
+                pass
+        if args[0] == "build":
+            # Progress lines are presentation. Preserve the raw digest too.
+            record["build_output"] = digest(re.sub(rb"(?m)^  compiling [^\n]*\n", b"", p.stdout))
         if label == "executable" and p.returncode == 0 and out.is_file():
             record["run"] = observation(run([out], root), root)
         return record
@@ -131,6 +151,20 @@ def meaningful(label, record):
                 and p["stderr"] != digest(b""))
     if p["status"]:
         return False
+    if label in ("wire", "profile", "json"):
+        try:
+            status = record["config"]
+            if status["schema"] != "prism-config-status-v1" or not status["recipe"]:
+                return False
+            if label == "profile":
+                return status["status"] == "checked" and "value" not in status
+            if status["projection"] != label or status["kind"] != "ConfigEval":
+                return False
+            if label == "wire":
+                return status["output_shape"] in p["stdout_preview"]
+            return json.loads(p["stdout_preview"]) == {"port": 8080}
+        except (KeyError, ValueError, TypeError):
+            return False
     if label == "formatted":
         return not record["artifact"] and p["stdout"] == digest(b"fn main() = println(42)\n")
     if label == "known-code":
@@ -142,9 +176,45 @@ def meaningful(label, record):
     return not record["artifact"] and (label != "core" or p["stdout"] != digest(b""))
 
 
+def behavioral_verdict(label, left, right):
+    """Do not infer program equivalence from two nonempty IR dumps."""
+    if not meaningful(label, left):
+        return "blocked"
+    if not meaningful(label, right):
+        return "failed"
+    if label in ("profile", "wire", "json"):
+        a, b = left["config"], right["config"]
+        if any(a.get(k) != b.get(k) for k in ("output_shape", "entry", "value", "status")):
+            return "different"
+        if label == "wire" and left["command"]["stdout"] != right["command"]["stdout"]:
+            return "different"
+        return "passed"
+    if label == "core":
+        return "inspected"
+    if left["command"]["status"] != right["command"]["status"]:
+        return "different"
+    if label == "executable":
+        return "passed" if left["run"] == right["run"] else "different"
+    if label in ("invalid", "unknown-option", "unknown-phase"):
+        if "config" in left:
+            code = left["config"].get("code")
+            if not code or right.get("config", {}).get("code") != code:
+                return "different"
+        # Require the same diagnostic family when the reference supplies one.
+        def codes(record):
+            return set(re.findall(r"\bE[0-9]{4}\b", record["command"]["stderr_preview"]))
+        if codes(left) and not codes(left).intersection(codes(right)):
+            return "different"
+        if "build_output" in left:
+            return "passed" if left["build_output"] == right["build_output"] else "different"
+        return "passed" if left["command"]["stdout"] == right["command"]["stdout"] else "different"
+    return "passed" if left["command"]["stdout"] == right["command"]["stdout"] else "different"
+
+
 def compare(reference, installed):
     with TemporaryDirectory() as tmp:
         left, right = (inventory(tool, Path(tmp)) for tool in (reference, installed))
+    inherited = set(left[""]["options"])
     rows = []
     for path, page in left.items():
         peer = right.get(path)
@@ -160,6 +230,8 @@ def compare(reference, installed):
         rows.append(dict(path=path, owner=owner, acceptance=witness, leaf=page["leaf"],
                          status="partial" if declared or positional else "missing",
                          help=[*path.split(), "--help"], positional=bool(positional),
+                         missing_inherited=sorted((args-actual) & inherited),
+                         missing_local=sorted(args-actual-inherited),
                          missing_options=sorted(args-actual), added_options=sorted(actual-args),
                          shared_options=sorted(args & actual)))
     cases = []
@@ -169,11 +241,15 @@ def compare(reference, installed):
         status = ("blocked" if not meaningful(label, a) else
                   "verified" if a == b and meaningful(label, b) else "different")
         cases.append(dict(path=path, witness=label, argv=argv, source=source, status=status,
+                          behavior=behavioral_verdict(label, a, b),
+                          differences=[k for k in ("status", "stdout", "stderr")
+                                       if a["command"][k] != b["command"][k]],
                           reference=a, installed=b,
                           both_meet_expectation=meaningful(label, a) and meaningful(label, b)))
     for row in rows:
         path = row["path"]
         sample = [case for case in cases if case["path"] == path]
+        row["behavior"] = (dict(Counter(case["behavior"] for case in sample)) or None)
         if (sample and all(case["status"] == "verified" for case in sample)
                 and left[path] == right.get(path)):
             row["status"] = "verified"
@@ -187,6 +263,7 @@ def compare(reference, installed):
                 installed_only=sorted(right.keys()-left.keys()),
                 pages=dict(reference=left, installed=right),
                 leaf_counts=Counter(r["status"] for r in rows if r["leaf"]),
+                behavior_counts=Counter(r["behavior"] for r in cases),
                 witness_counts=Counter(r["status"] for r in cases))
 
 
@@ -195,11 +272,17 @@ if __name__ == "__main__":
     for name in ("reference", "installed", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--strict", action="store_true", help="fail if any gap remains")
+    parser.add_argument("--gate", action="store_true", help="require bounded behavioral agreement")
     opts = parser.parse_args()
     result = compare(opts.reference.resolve(strict=True), opts.installed.resolve(strict=True))
     opts.output.parent.mkdir(parents=True, exist_ok=True)
     opts.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    print(result["leaf_counts"], result["witness_counts"])
+    print(result["leaf_counts"], result["witness_counts"], result["behavior_counts"])
+    if opts.gate:
+        failed = [(c["path"], c["witness"], c["behavior"]) for c in result["witnesses"]
+                  if c["behavior"] not in ("passed", "inspected")]
+        if failed:
+            raise SystemExit(f"CLI behavior regressions: {failed}")
     if opts.strict and (any(r["status"] != "verified" for r in result["commands"] if r["leaf"])
                         or any(r["status"] != "verified" for r in result["witnesses"])):
         raise SystemExit(1)

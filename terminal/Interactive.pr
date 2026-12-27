@@ -1,0 +1,194 @@
+-- | A session keeps accepted source, never values or state from a child.
+import System.Terminal (read_input, Line, EndOfInput, Interrupted, InputError)
+import Syntax.Parse (parse_source, parse_expr_source)
+import Syntax.Ast (IDecl)
+import Data.List (append, filter, filter_map, reverse)
+import Data.String (split, trim, starts_with, str_slice)
+import Data.Foldable (any)
+import Tool.Docs (display_type)
+import Path (path)
+import Filesystem (read_text, run_filesystem)
+import Tool.Execution (scratch, launch)
+import Tool.Host (setting, c_compiler)
+import Tool.Package (on_disk, sources_near, folder)
+import Tool.Check (check_cached, session_cache)
+import Worker (artifact_within)
+import Backend.Pipeline (link_ir)
+
+type Session = Session {
+  declarations: String,
+  choices: List(String),
+  loaded: String,
+  roots: List(String)
+}
+
+type Tools = Tools {
+  worker: String,
+  lib: String,
+  file: String,
+  binary: String,
+  runtime: String
+}
+
+let newline = 10
+
+fn rest_after(prefix, line) =
+  trim(str_slice(line, byte_len(prefix), byte_len(line)))
+
+fn input(t : Tools, s : Session, extra : String) =
+  write_file(t.file, "{s.declarations}\n{extra}\n")
+
+fn infer(t : Tools, s : Session, extra) =
+  input(t, s, extra)?
+  artifact_within(t.worker, "infer", t.file, t.lib, s.roots)
+
+fn command_type(t, s, expr : String) =
+  let text = infer(t, s, "fn session_result() = {expr}")?
+  let prefix = "session_result : () -> "
+  match filter(\(l) -> starts_with(prefix, l), split(newline, text)) of
+    [line] =>
+      println(rest_after(prefix, display_type(line)))
+      Ok(s)
+    _ => Err("no inferred result")
+
+fn evaluate(t : Tools, s : Session, expr : String) =
+  input(t, s, "fn main() = println({expr})")?
+  let ir = artifact_within(t.worker, "machine", t.file, t.lib, s.roots)?
+  let cc = c_compiler()?
+  link_ir(t.runtime, t.binary, cc, "-O0", Some(ir))?
+  let status = launch(t.binary, [])?
+  if status == 0 then
+    Ok(s)
+  else
+    Err("program exited {status}")
+
+let commands = [":help", ":load ", ":quit", ":reload", ":type "]
+
+fn completion(item) =
+  match item of
+    IDecl { decl = d, .. } if d.name /= "main" => Some(d.name)
+    _ => None
+
+fn choices(items, previous) = append(filter_map(completion, items), previous)
+
+fn declares_main(item) =
+  match item of
+    IDecl { decl = d, .. } => d.name == "main"
+    _ => false
+
+fn accept(t : Tools, s : Session, cache) =
+  input(t, s, "")?
+  let _checked = check_cached(cache, t.worker, t.file, t.lib, s.roots)?
+  Ok(s)
+
+fn load_file(t : Tools, name, cache) =
+  if name == "" || not(file_exists(name)) then
+    Err("expected a source file")
+  else
+    let Ok(p) = path(name) else Err("invalid path")
+    let Ok(text) = run_filesystem(\() -> read_text(p))
+    else
+      Err("cannot read {name}")
+    let Ok(items) = parse_source(text) else Err("cannot parse {name}")
+    let roots = on_disk(t.worker, t.lib, \() -> sources_near(name))?
+    let source =
+      match filter(declares_main, items) of
+        [IDecl { decl = d, .. }] =>
+          let before = str_slice(text, 0, d.span.lo)
+          let after = str_slice(text, d.span.hi, byte_len(text))
+          "{before}\n{after}"
+        _ => text
+    accept(
+        t,
+        Session {
+          declarations = source,
+          choices = choices(items, commands),
+          loaded = name,
+          roots = Cons(folder(name), roots)
+        },
+        cache,
+      )
+
+fn submission(t, s : Session, cache, line) =
+  match parse_source(line) of
+    Ok(items) if any(declares_main, items) =>
+      Err("main is reserved for the session")
+    Ok(first :: more) =>
+      let next = { s | declarations = "{s.declarations}\n{line}", choices = choices(Cons(first, more), s.choices) }
+      accept(t, next, cache)?
+      let types = infer(t, next, "")?
+      match reverse(filter(\(l) -> l /= "", split(newline, types))) of
+        last :: _ =>
+          println(display_type(last))
+          Ok(next)
+        [] => Ok(next)
+    _ =>
+      match parse_expr_source(line) of
+        Ok(_) => evaluate(t, s, line)
+        Err(_) => Err("expected an expression or declaration")
+
+fn entry(t, s : Session, cache, line) =
+  if starts_with(":type ", line) then
+    command_type(t, s, rest_after(":type ", line))
+  elif starts_with(":load ", line) then
+    load_file(t, rest_after(":load ", line), cache)
+  elif line == ":reload" then
+    load_file(t, s.loaded, cache)
+  elif line == ":help" then
+    println(
+        "Enter a declaration or expression, :type EXPR, :load FILE, :reload or :quit",
+      )
+    Ok(s)
+  else
+    submission(t, s, cache, line)
+
+fn prompt(t : Tools, s : Session, cache) =
+  match read_input("prism> ", s.choices) of
+    InputError => Err("cannot read REPL input")
+    EndOfInput => Ok(())
+    Interrupted => prompt(t, s, cache)
+    Line(raw) =>
+      let line = trim(raw)
+      if line == ":quit" || line == ":q" then
+        Ok(())
+      elif line == "" then
+        prompt(t, s, cache)
+      else
+        match entry(t, s, cache, line) of
+          Ok(next) => prompt(t, next, cache)
+          Err(reason) =>
+            eprintln(reason)
+            prompt(t, s, cache)
+
+-- | Use a session-local receipt so no scratch paths survive the prompt.
+fn repl() =
+  let home = getenv("PRISM_HOME")
+  let worker = setting("PRISM_FRONTEND", "{home}/bin/frontend")
+  let lib = setting("PRISM_LIB", "{home}/lib")
+  let roots = on_disk(worker, lib, \() -> sources_near("."))?
+  scratch() fn(dir)
+    let tools =
+      Tools {
+        worker = worker,
+        lib = lib,
+        file = "{dir}/Session.pr",
+        binary = "{dir}/program",
+        runtime = setting("PRISM_RUNTIME", "{home}/runtime")
+      }
+    prompt(
+        tools,
+        Session {
+          declarations = "",
+          choices = commands,
+          loaded = "",
+          roots = Cons(".", roots)
+        },
+        session_cache(dir),
+      )
+
+fn main() =
+  match repl() of
+    Ok(_) => ()
+    Err(reason) =>
+      eprintln(reason)
+      exit(1)

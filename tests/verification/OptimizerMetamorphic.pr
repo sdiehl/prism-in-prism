@@ -1,7 +1,7 @@
 -- | Check linked Core and an independent integer oracle at every pass boundary.
 import Control.Fresh (Fresh, run_fresh)
 import Core (..)
-import CoreWire (verify_linked)
+import CoreWire (verify_declarations)
 import Data.List (map, foldl)
 import Data.Foldable (length)
 import Evaluate (MInt, function_table, run_function, stuck_message)
@@ -67,7 +67,7 @@ fn build(style : VariantCase) : List((CoreFn, Span)) ! {Fresh} =
   [definition("entry", [x], [], body), identity, inc]
 
 fn observe(entries, n) =
-  match attempt(\() -> verify_linked(entries)) of
+  match attempt(\() -> verify_declarations([], Some([]), entries)) of
     Err(msg) => Err(msg)
     Ok(_) =>
       let table = function_table(map(fst, entries))

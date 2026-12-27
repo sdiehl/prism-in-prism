@@ -5,7 +5,6 @@ import Data.List (map, filter, zip, range, foldl)
 import Data.Foldable (length, all)
 import Solve (..)
 import Infer.Environment (CtorInfo)
-import Infer.Annotation (v_has_name, row_has_name)
 
 type Sign
   = Absent

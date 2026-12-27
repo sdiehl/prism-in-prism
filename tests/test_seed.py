@@ -38,7 +38,8 @@ class Seed(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "expected Prism"):
                         seed.verify("compiler")
                     probe.reset_mock()
-                    for file in (root / "prism.lock", root / "prism.pr", *(root / "vendor").iterdir()):
+                    inputs = (p for p in (root / "vendor").rglob("*") if p.is_file())
+                    for file in (root / "prism.lock", root / "prism.pr", *inputs):
                         with self.subTest(file=file):
                             before = file.read_bytes()
                             file.write_bytes(b"damaged")

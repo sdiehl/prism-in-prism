@@ -103,3 +103,6 @@ pub fn explain_check(worker, mode, source, lib, roots) =
   match cache_file(check_cache(lib), "check", source, roots) of
     None => Err("check cache unavailable")
     Some(place) => cached_artifact(worker, mode, (source, lib, roots), place)
+
+-- | A private directory dedicated to one compiler process and library.
+pub fn session_cache(dir : String) = Some(Cache(dir, []))

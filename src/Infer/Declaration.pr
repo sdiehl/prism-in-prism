@@ -16,12 +16,12 @@ import Solve (..)
 import Json (Json, JInt, JNull, JArr, JObj, JStr, encode)
 import Infer.Environment (
   CtorInfo, Constructors, index_ctors, Global, EnvEntry, BValue, BGiven,
-  BClosed, env_put, mono, scope_items, Inputs, InferScope, string_member,
+  BClosed, env_put, mono, scope_classes, Inputs, InferScope, string_member,
   int_member, Goal, indexed_globals, type_scope
 )
 import Infer.Annotation (
-  AnnotationNames, param_rowvars, rowname_get, nominal_name, annot_ty_of,
-  declared_row_of, annotation_names, used_binders, written_row_residuals
+  AnnotationNames, param_rowvars, nominal_name, annot_ty_of, declared_row_of,
+  annotation_names, used_binders, written_row_residuals
 )
 import Infer.Mobility (mobility_check)
 import Infer.Eligibility (
@@ -229,10 +229,14 @@ fn obligation(e, ty, scope) =
     run_writer(\() -> in_context(e, Some(ty), row_closed([]), scope))
   ()
 
-fn let_scheme(e : Evidence) : List((String, Scheme)) =
-  match e of
-    LetScheme(n, s) => [(n, s)]
-    _ => []
+-- A scheme follows the final node of its right-hand side. Or-pattern
+-- expansion can repeat both the same spelling and the same source span.
+fn record_scheme(acc : (Int, Map(Int, Scheme)), event : Evidence) =
+  let (count, index) = acc
+  match event of
+    NodeType(_, _) => (count + 1, index)
+    LetScheme(_, scheme) => (count, map_insert(count, scheme, index))
+    _ => acc
 
 fn typed_node(e : Evidence) : List((Sp(Expr), VTy)) =
   match e of
@@ -321,7 +325,9 @@ pub fn finish_body(
           evidence,
         )
       else [],
-    lets = if record then concat_map(let_scheme, evidence) else [],
+    lets = if record
+      then snd(foldl(record_scheme, (0, map_empty), evidence))
+      else map_empty,
     nodes = zip(map(fst, nodes), witnesses),
     qualified = qualified,
     scheme = { inferred | tyvars = vars },
@@ -331,7 +337,7 @@ pub fn finish_body(
     proofs = prove(
         foldr(insert_use, [], concat_map(evidence_use, evidence)),
         assumptions,
-        scope_items(env),
+        scope_classes(env),
         [],
       )
   }
@@ -377,7 +383,7 @@ fn check_declared_row(
       match row.tail of
         Some(name) if name == "_" => ()
         Some(name) if starts_with("_", name) =>
-          match rowname_get(name, rows) of
+          match assoc_get(rows, name) of
             None => ()
             Some(seed) =>
               let residual = foldl(

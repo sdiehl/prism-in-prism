@@ -1,8 +1,9 @@
 import Syntax.Ast (..)
-import Syntax.Walk (expr_children, expr_rebuild)
+import Control.Rewrite (rw_everywhere)
+import Syntax.Walk (expr_children, expr_layer)
 import Desugar.Place (
   minted, minted_pat, minted_var, minted_call, minted_param, minted_stride,
-  settled, redeclared
+  settled, redeclared, rebodied
 )
 import Data.List (map, filter, append, concat_map, zip, foldl, map_accum)
 import Data.Foldable (all, any, length, elem)
@@ -423,40 +424,31 @@ fn holds_paths(e : Sp(Expr)) : Bool =
     _ => any(holds_paths, expr_children(e))
 
 fn path_free(e : Sp(Expr), built : List(Built)) : Sp(Expr) =
-  let tree =
-    expr_rebuild(e, map(\(child) -> path_free(child, built), expr_children(e)))
-  let s = Site { end = e.span.hi, walked = "", built = built }
-  let first = path_origin + e.span.hi * minted_stride
+  rw_everywhere(expr_layer(), \(tree) -> path_rule(tree, built), e)
+
+fn path_rule(tree : Sp(Expr), built : List(Built)) : Option(Sp(Expr)) =
+  let s = Site { end = tree.span.hi, walked = "", built = built }
+  let first = path_origin + tree.span.hi * minted_stride
   match tree.node of
     EPathUpdate(base, ups) =>
       if all(path_direct, ups) then
-        tree
+        None
       elif all(\(u : PathUpdate) -> steps_known(built, u.path), ups) then
-        fst(settled(path_update(s, base, ups), first))
+        Some(fst(settled(path_update(s, base, ups), first)))
       else
-        tree
+        None
     EReadPath(base, steps) =>
       if steps_known(built, steps) then
-        fst(settled(path_foci(s, base, steps), first))
+        Some(fst(settled(path_foci(s, base, steps), first)))
       else
-        tree
-    _ => tree
+        None
+    _ => None
 
 fn path_free_body(e : Sp(Expr), built : List(Built)) : Sp(Expr) =
   if holds_paths(e) then
     path_free(e, built)
   else
     e
-
-fn path_free_decl(d : Decl, built : List(Built)) : Decl =
-  Decl {
-    ..d,
-    body = path_free_body(d.body, built),
-    wheres = map(
-        \(w : NamedExpr) -> NamedExpr { ..w, value = path_free_body(w.value, built) },
-        d.wheres,
-      )
-  }
 
 fn built_of(c : Ctor, siblings : Int) : Built =
   match c.shape of
@@ -486,4 +478,5 @@ fn built_by(item : Item) : List(Built) =
 -- single field assignments they abbreviate.
 pub fn clear_paths(items : List(Item)) : List(Item) =
   let built = append(concat_map(built_by, items), standard_built)
-  map(\(item) -> redeclared(\(d) -> path_free_decl(d, built), item), items)
+  let rewrite = \(d) -> rebodied(\(e) -> path_free_body(e, built), d)
+  map(\(item) -> redeclared(rewrite, item), items)

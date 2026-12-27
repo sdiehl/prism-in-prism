@@ -35,6 +35,10 @@ fn encode_name(s : String, i : Int, out : Buf) : String =
 pub fn native_symbol(s : String) : String =
   encode_name(s, 0, buf_of_string("prismfn_"))
 
+-- | The symbol of a source name with a suffix added.
+pub fn extended(symbol : String, suffix : String) : String =
+  encode_name(suffix, 0, buf_of_string(symbol))
+
 -- | Private entry for a lifted closure.
 pub fn lambda_symbol(id : Int) = "prismlam_{id}"
 

@@ -5,13 +5,13 @@ import Syntax.Ast (..)
 import Syntax.Source (Span)
 import Syntax.Walk (expr_children, expr_rebuild)
 import Data.List (
-  map, filter, append, concat_map, zip, range, reverse, foldl, drop
+  map, filter, append, concat_map, zip, range, reverse, foldl, foldr, drop
 )
 import Data.Foldable (any, all, length)
 import Data.String (to_lower)
 import Desugar.Place (
   minted, minted_pat, minted_var, minted_call, minted_stride, settled,
-  redeclared
+  redeclared, rebodied
 )
 import Desugar.Shape (shape_digest)
 
@@ -163,7 +163,9 @@ fn downgrade_name(family : String, hi : String, lo : String) : String =
   "downgrade_{family}_{hi}_{lo}"
 
 fn stable_loss(names : List(String)) : Sp(Expr) =
-  minted_call("Wire.Loss", [minted(EList(map(\(n) -> minted(EStr(n)), names)))])
+  -- Bind each list cell explicitly, as in the published migration identities.
+  let cons = \(n, tail) -> minted_call("Cons", [minted(EStr(n)), tail])
+  minted_call("Wire.Loss", [foldr(cons, minted_var("Nil"), names)])
 
 fn fresh_value(t : Tread, name : String) : Option(Sp(Expr)) =
   match filter(\(n : NamedExpr) -> n.name == name, t.fresh) of
@@ -556,6 +558,36 @@ type Block = Block {
   testing: Bool
 }
 
+fn rung_data(name, testing, first, treads) =
+  let vers = map(\(t : Tread) -> t.ver, treads)
+  let classes = tread_classes(testing)
+  map(
+      \(p : (Int, Tread)) -> tread_data(tread_type(name, vers, snd(p).ver), snd(p), classes, first + fst(p) * stable_rung_stride),
+      zip(range(0, length(treads)), treads),
+    )
+
+-- | Structural facts shared with the migration manifest writer.
+pub type StepInfo = StepInfo { ver: String, shape: String, loss: List(String) }
+
+-- | Component names and structural rungs come from the same derivation.
+pub fn lock_steps(name, rungs) =
+  let Some(ts) = treads_of(rungs, None) else Err("invalid stable family {name}")
+  let Some(ds) = digests_of(rung_data(name, false, stable_origin, ts))
+  else
+    Err("unknown stable shape")
+  Ok(map(\((t, d)) -> step_info(t, d), zip(ts, ds)))
+
+fn step_info(t : Tread, d) =
+  let loss =
+    match t.retyped of
+      [] => map(\(n : NamedExpr) -> n.name, t.fresh)
+      _ => []
+  StepInfo { ver = t.ver, shape = d, loss = loss }
+
+-- | The generated adjacent converters in both directions.
+pub fn converter_names(name, lo, hi) =
+  (upgrade_name(name, lo, hi), downgrade_name(name, hi, lo))
+
 -- The declarations of one family, or nothing where the block is not one
 -- this rewrite can vouch for.
 fn block_items(b : Block) : Option(List(Item)) =
@@ -564,11 +596,7 @@ fn block_items(b : Block) : Option(List(Item)) =
     Some([]) => None
     Some(treads) =>
       let vers = map(\(t : Tread) -> t.ver, treads)
-      let classes = tread_classes(b.testing)
-      let datas = map(
-          \(p : (Int, Tread)) -> tread_data(tread_type(b.name, vers, snd(p).ver), snd(p), classes, b.first + fst(p) * stable_rung_stride),
-          zip(range(0, length(treads)), treads),
-        )
+      let datas = rung_data(b.name, b.testing, b.first, treads)
       match digests_of(datas) of
         None => None
         Some(digests) =>
@@ -671,16 +699,6 @@ fn routed(e : Sp(Expr), routes : List((String, String))) : Sp(Expr) =
     _ =>
       expr_rebuild(e, map(\(child) -> routed(child, routes), expr_children(e)))
 
-fn routed_decl(d : Decl, routes : List((String, String))) : Decl =
-  Decl {
-    ..d,
-    body = routed(d.body, routes),
-    wheres = map(
-        \(w : NamedExpr) -> NamedExpr { ..w, value = routed(w.value, routes) },
-        d.wheres,
-      )
-  }
-
 -- Whether the file opens the property library, which is what puts its
 -- generator class in reach of a rung.
 fn opens_properties(i : Item) : Bool =
@@ -706,5 +724,6 @@ pub fn clear_stable(items : List(Item)) : List(Item) =
       if length(routes) == 0 then
         items
       else
-        map(\(item) -> redeclared(\(d) -> routed_decl(d, routes), item), items)
+        let rewrite = \(d) -> rebodied(\(e) -> routed(e, routes), d)
+        map(\(item) -> redeclared(rewrite, item), items)
     concat_map(\(item) -> stable_item(testing, item), named)

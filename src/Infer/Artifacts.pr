@@ -21,7 +21,7 @@ import Syntax.TcInput (TcInputDoc)
 import Solve (..)
 import Json (Json, JArr, JObj, JStr, decode)
 import Infer.Environment (
-  want_t1_binding, CtorInfo, EnvEntry, BScope, BCells, BPending, BTypes,
+  want_t1_binding, CtorInfo, EnvEntry, scoped, BCells, BPending, BTypes,
   lookup_scheme, string_member, indexed_globals
 )
 import Infer.Annotation (
@@ -355,7 +355,7 @@ fn build_workbench(
       item_decls(prelude),
       wired,
       Cons(
-          BScope(evidence),
+          scoped(evidence),
           class_methods(prelude, ctor_env(wired, op_env(prelude, initial))),
         ),
     )
@@ -366,7 +366,7 @@ fn build_workbench(
       item_decls(prelude),
     )
   let retry =
-    support_env(missing, wired, Cons(BScope(evidence), append(implicit, base)))
+    support_env(missing, wired, Cons(scoped(evidence), append(implicit, base)))
   let declared = append(prelude_values(retry), prelude_values(base))
   -- Prelude helpers such as sort need an implicit import. Resolve them
   -- before checking modules which use the helper in their own bodies.
@@ -386,7 +386,7 @@ fn build_workbench(
       ctor_env(
           local,
           Cons(
-              BScope(append(items, append(derived, evidence))),
+              scoped(append(items, append(derived, evidence))),
               class_methods(items, Cons(BTypes(imported), outer)),
             ),
         ),

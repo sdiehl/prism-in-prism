@@ -15,6 +15,7 @@ pub type WordValue
   | WTuple(List(WordValue))
   | WConstructor(String, Int, List(WordValue), Option((String, Int, Int)))
   | WLambda(List(String), Term)
+  | WMobile(List((String, String)), Term)
 
 -- | Commands are computations. A completed answer can never contain
 -- another command directly. Bound words are checked by Lower.Verify.

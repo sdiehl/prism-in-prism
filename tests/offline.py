@@ -43,7 +43,7 @@ def trial(work, source, image, full):
             if result.returncode:
                 assert b"unknown_offline_name" in result.stderr and not exe.exists()
             else:
-                expected = b"offline-edit" if value else (project / "prism-version").read_bytes().strip()
+                expected = b"offline-edit" if value else (project / "compiler-version").read_bytes().strip()
                 assert subprocess.check_output([exe, "--version"], env=env).strip() == b"prism " + expected
     run("bootstrap")
     stage, = (project / "target").glob("prism-bootstrap.*/stage3")

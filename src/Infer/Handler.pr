@@ -9,7 +9,7 @@ import Syntax.Ast (..)
 import Solve (..)
 import Infer.Environment (
   want_t1_binding, want_t1_operation, want_unapplied_operation, InstanceInfo,
-  EnvEntry, lookup_scheme, operation_get, frame_get, string_member, type_scope
+  EnvEntry, lookup_scheme, operation_get, string_member, type_scope
 )
 import Infer.Annotation (nominal_name)
 import Infer.Eligibility (qual_value, field_writes)
@@ -42,18 +42,6 @@ fn uses_op(effect_name : String, op : String) : OpUses =
 
 fn uses_all(effect_name : String) : OpUses =
   OpUses { skipped = [], known = [(effect_name, OAll)], open_row = false }
-
-fn opset_get(
-  effect_name : String,
-  known : List((String, OpSet))
-) : Option(OpSet) @ bounded_stack =
-  match known of
-    [] => None
-    (name, ops) :: rest =>
-      if name == effect_name then
-        Some(ops)
-      else
-        opset_get(effect_name, rest)
 
 -- Joining evidence for one effect: anything joined with opaque is opaque,
 -- and two known sets union.
@@ -163,7 +151,7 @@ pub fn body_op_uses(
           uses.skipped,
         )
       let bypass =
-        match opset_get(effect_name, uses.known) of
+        match assoc_get(uses.known, effect_name) of
           Some(ops) => ops
           None => OAll
       OpUses {
@@ -367,7 +355,7 @@ fn covered_discharged(
   match covered of
     [] => []
     (name, ops) :: rest =>
-      match opset_get(name, known) of
+      match assoc_get(known, name) of
         None => Cons(name, covered_discharged(rest, known))
         Some(OKnown(used)) =>
           if ops_subset(used, ops) then
@@ -436,7 +424,7 @@ fn extend_frame(
     None => frame
     Some(op) =>
       let (scheme, label) = op_scheme_label(op, env)
-      match (label.args, frame_get(label.name, frame)) of
+      match (label.args, assoc_get(frame, label.name)) of
         ([], _) | (_, Some(_)) => frame
         -- Private cells already carry the shared monomorphic payload.
         (args, None) if is_nil(scheme.tyvars) => Cons((label.name, args), frame)
@@ -546,7 +534,7 @@ pub fn op_parts_with(
       match label.args of
         [] => op_parts_of(name, instantiate(scheme))
         _ =>
-          match frame_get(label.name, frame) of
+          match assoc_get(frame, label.name) of
             Some(args) if is_nil(scheme.tyvars) && args == label.args =>
               op_parts_of(name, instantiate(scheme))
             Some(args) => op_parts_of(name, instantiate_effect(scheme, args))

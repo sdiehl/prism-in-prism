@@ -83,13 +83,14 @@ fn shape_ordered(l : EffLabel, rest : List(EffLabel)) : List(EffLabel) =
       else
         Cons(first, shape_ordered(l, others))
 
-fn shape_kind(k : Kind) : String =
+-- | Kinds are spelled the same way in shape digests and published source facts.
+pub fn kind_code(k : Kind) : String =
   match k of
     KType => "kt"
     KShape => "ks"
     KRow => "kr"
     KNat => "kn"
-    KFun(a, b) => "kf{shape_kind(a)}{shape_kind(b)}"
+    KFun(a, b) => "kf{kind_code(a)}{kind_code(b)}"
 
 -- The order of fields is part of the format, and so are their names.
 fn shape_ctor(c : Ctor, bound : List(String)) : String =
@@ -122,6 +123,6 @@ pub fn shape_digest(item : Item) : Option(String) =
       let head =
         "{shape_scheme}|data{framed(name)}nt{shape_flag(nt)};K{length(params)};"
       let body = shape_all(map(\(c) -> shape_ctor(c, params), ctors))
-      let written = "{head}{shape_all(map(shape_kind, kinds))}\{{body}\}"
+      let written = "{head}{shape_all(map(kind_code, kinds))}\{{body}\}"
       Some(str_slice(blake3(written), 0, shape_width))
     _ => None

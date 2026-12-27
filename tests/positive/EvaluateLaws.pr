@@ -1,8 +1,8 @@
 import Core (..)
 import Control.Fresh (Fresh, run_fresh)
 import Evaluate (
-  Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, function_table,
-  run_function, run_pinned, TraceMismatch
+  Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, MFloat,
+  function_table, run_function, run_pinned, TraceMismatch
 )
 import Execution.Trace (
   NextInteger, LineInput, IntegerInput, Missing, Unexpected, Written,
@@ -115,7 +115,7 @@ fn twice() : CoreFn ! {Fresh} =
   define("twice", [], handled(action, both))
 
 fn masked() : CoreFn ! {Fresh} =
-  let action = int(Mask(["Ask"], int(Perform(ask(), []))))
+  let action = int(Mask([ask().op], int(Perform(ask(), []))))
   let inner = handled(action, \(k) -> resumed(k, 2))
   define("masked", [], handled(inner, \(k) -> resumed(k, 1)))
 
@@ -252,3 +252,37 @@ test fn ordered_output_survives_a_trap_or_budget_stop() =
   let short = run_pinned(table, "streams", [], 2, [])
   let Err(Exhausted(2, _)) = short.result else fail()
   expect_equal([Written("before")], short.events)
+
+test fn a_mask_cannot_hide_an_escaping_operation() =
+  match verify_function(run_fresh(masked)) of
+    Err(WrongRow(_, _)) => expect_equal(true, true)
+    _ => expect_equal(true, false)
+
+fn forwarded_mask() : CoreFn ! {Fresh} =
+  let x = local("x", TInt)
+  let action = int(Mask([ask().op], int(Perform(ask(), []))))
+  let partial =
+    int(Handle(action, x, int(Return(use_local(x))), None, [], [ask()], []))
+  let inner = handled(partial, \(k) -> resumed(k, 2))
+  define("forwarded", [], handled(inner, \(k) -> resumed(k, 1)))
+
+test fn a_forwarding_handler_preserves_the_mask() =
+  expect_equal(
+      Ok(1),
+      answer([run_fresh(forwarded_mask)], "forwarded", [], 1000),
+    )
+
+fn float_negation() : CoreFn ! {Fresh} =
+  let x = local("x", TFloat)
+  define("neg", [x], Comp { result = TFloat, node = Negate(use_local(x)) })
+
+test fn negation_flips_the_sign_of_zero() =
+  let table = function_table([run_fresh(float_negation)])
+  let Ok((MFloat(z), _)) = run_function(table, "neg", [MFloat(0.0)], 10)
+  else
+    fail()
+  expect_equal(true, 1.0 / z < 0.0)
+  let Ok((MFloat(p), _)) = run_function(table, "neg", [MFloat(z)], 10)
+  else
+    fail()
+  expect_equal(true, 1.0 / p > 0.0)

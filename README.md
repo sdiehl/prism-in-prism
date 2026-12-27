@@ -5,62 +5,39 @@
 <h1 align="center">prism-in-prism</h1>
 
 A [Prism](https://github.com/sdiehl/prism) compiler written in Prism.
-It rebuilds itself to a native fixed point: stages 2 and 3 agree byte
-for byte from Typed Core to the linked executable (macOS arm64, Linux
-x86-64 and arm64, clang `-O0`).
 
-## Run
+## Bootstrap
 
-Needs the published Prism v0.38.0 on PATH (or set `PRISM`), Clang, ar,
-`just` and Python 3.11+. The library, C runtime and LLVM sources are vendored.
+Requires Clang, ar, just and Python 3.11+ on macOS arm64 or Linux arm64/x86-64.
+
+Build from a self-hosted Prism v0.38.0 installation.
 
 ```sh
-just standalone                 # Relocatable toolchain in target/standalone
+just successor /path/to/previous target/standalone
+```
+
+For a first build, put the published Prism v0.39.0 reference CLI on
+`PATH` and run `just standalone` instead.
+
+Use `prism run --record session.trace Main.pr` and `prism exec replay Main.pr session.trace`.
+Keep traces private. They contain arguments, environment values and file data.
+
+Run `target/standalone/bin/prism repl` for session history and Tab completion.
+Programs using `System.Terminal` link [linenoise](vendor/linenoise/UPSTREAM)
+statically. Include [its notice](vendor/linenoise/LICENSE) when distributing them.
+
+## Verify the fixed point
+
+```sh
 export PATH="$PWD/target/standalone/bin:$PATH"
-
-prism build fixtures/core/Factorial.pr -o target/factorial
-target/factorial                             # 720
-prism check --stats                          # Show reuse. --no-cache checks afresh
-prism check --json                           # Diagnostic codes and byte ranges
-prism why-rebuild src/Main.pr                # Compare with the last good check
-prism why-effect main Ask fixtures/core/Ask.pr
-prism why-alloc main fixtures/core/Tree.pr -O0
-prism why-slower main after.json --against before.json
-prism store ./frozen-store main --json       # Inspect a Rust store snapshot
-prism test                                   # Every test fn under src and tests
-prism bootstrap                              # Compare stages 2 and 3
-prism dump llvm fixtures/core/Factorial.pr   # Also dump core, dump lowered
+prism bootstrap
+prism bootstrap --backend native
+prism bootstrap --backend native-stack
 ```
 
-`scripts/release-source.sh ARCHIVE` packages the sources, lockfile and
-pinned inputs for an offline build. `-O0` keeps Core, `-O1` simplifies
-(default), `-O2` adds specialization, inlining and sharing. `--backend-opt`
-controls Clang separately (2 for build, 0 for test and bootstrap).
+The predecessor builds stage 1. Stage 1 builds stage 2, which rebuilds
+the same sources to produce stage 3.
 
-## Stages
-
-- **Stage 0** is the Rust compiler. It builds stage 1.
-- **Stage 1** compiles the compiler sources to Typed Core.
-- **Stage 2** is built from that Core and compiles the same sources again.
-- **Stage 3** is built from the Core of stage 2.
-
-`prism bootstrap` compares stages 2 and 3 at Typed Core, lowered Core,
-LLVM and executable bytes.
-
-## Checks
-
-Differential checks also need the matching Rust checkout at `../prism`.
-
-```sh
-just fmt-check
-just lint
-just test                 # Unit and differential tests
-just build core-backend   # Builds what the next line reuses
-just differential         # Compare with the reference, all or named cases
-just routes               # Reference and both installed effect routes
-just native-check         # Backend passes, ABI drift and the native suite
-```
-
-## License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+The default LLVM route compares stages 2 and 3 byte for byte at Typed Core,
+lowered Core, LLVM IR and the linked executable. The native routes compare object
+files and executables. `native` uses linear scan and `native-stack` uses stack slots.

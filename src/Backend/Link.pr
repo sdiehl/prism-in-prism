@@ -1,6 +1,6 @@
 -- | Native LLVM link policy. Query the selected C driver instead of
 -- assuming that the compiler's own platform determines the object format.
-import Proc (command, run_proc, collect, check, text)
+import Proc (command, run_proc, collect, check, text, Outcome)
 import Data.String (contains, trim)
 
 -- | Unknown triples retain the portable link command.
@@ -35,3 +35,12 @@ pub fn release_flags(cc : String, opt : String) =
         match text(buf) of
           Some(s) => section_flags(link_target(trim(s)))
           None => []
+
+-- | Report a failed link with the exit status and anything the linker printed.
+pub fn link_result(cc : String, output : Outcome) =
+  match check(output) of
+    Ok(_) => Ok(())
+    Err(status) =>
+      match text(output.err) of
+        Some(msg) => Err("{cc} {show(status)} {msg}")
+        None => Err("{cc} {show(status)}")

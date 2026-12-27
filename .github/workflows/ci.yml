@@ -30,7 +30,12 @@ jobs:
     needs: pin
     env:
       PRISM_VERSION: ${{ needs.pin.outputs.version }}
-    name: Test with stable Prism
+    name: Stable Prism / ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep the full reference suite as a scheduled independent oracle.
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["quality","tests","frontend"]' || '["quality","frontend"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -56,7 +61,7 @@ jobs:
           path: prism
           persist-credentials: false
 
-      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
 
       # Building the project for test peaks near 14 GiB; the runner has 16.
       - name: Add swap
@@ -68,38 +73,285 @@ jobs:
           free -h
 
       - name: Check offline input validation and scoreboard arithmetic
+        if: matrix.suite == 'quality'
         working-directory: prism-in-prism
         run: python3 -m unittest discover -s tests -p 'test_*.py'
 
       - name: Check source formatting
+        if: matrix.suite == 'quality'
         working-directory: prism-in-prism
-        run: just fmt-check
+        run: |
+          just fmt-check
+          "$PRISM" fmt --check scripts/Ambient.pr scripts/BootstrapInputs.pr
 
       - name: Lint compiler sources
+        if: matrix.suite == 'quality'
         working-directory: prism-in-prism
-        run: just lint
+        run: |
+          just lint
+          "$PRISM" lint scripts/Ambient.pr scripts/BootstrapInputs.pr
 
       - name: Check cross-module duplicates
+        if: matrix.suite == 'quality'
         working-directory: prism-in-prism
         run: just dupes
 
-      - name: Run Prism and differential tests
+      - name: Check machine IR and native code generation
+        if: matrix.suite == 'quality'
         working-directory: prism-in-prism
-        run: just test
+        run: just machine-test
 
-      - name: Compare structured schemes with the stable compiler library
+      - name: Run Prism tests
+        if: matrix.suite == 'tests'
         working-directory: prism-in-prism
         run: |
+          just stage0
+          for case in Declarations TypedLowering ExecutionOracle OptimizerMetamorphic; do
+            "$PRISM" test "tests/verification/$case.pr"
+          done
+          "$PRISM" test --fail-if-no-tests
+
+      - name: Compare frontend, structured schemes and diagnostics
+        if: matrix.suite == 'frontend'
+        working-directory: prism-in-prism
+        run: |
+          just build
+          python3 tests/differential/compare.py "$PRISM"
           just schemes
           just diagnostic-audit
 
-  native:
-    name: Native bootstrap on ${{ matrix.runner }}
+  image:
+    name: Successor on ${{ matrix.runner }}
     needs: pin
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      PREVIOUS: 019720076cfa943537aab9a1662f7eb2549e6d92
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: prism-in-prism
+          persist-credentials: false
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+
+      - &llvm-macos
+        name: Install LLVM on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # Use the keg directly, even when another LLVM is linked.
+          prefix="$(brew --prefix llvm@22)"
+          if [[ ! -x "$prefix/bin/clang" ]]; then
+            brew install llvm@22
+          fi
+          "$prefix/bin/clang" --version
+          [[ "$("$prefix/bin/llvm-config" --version)" == 22.* ]]
+          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "PRISM_CC=$prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - &llvm-linux
+        name: Install LLVM on Linux
+        if: runner.os == 'Linux'
+        working-directory: prism-in-prism
+        run: |
+          bash scripts/llvm-apt.sh
+          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
+          echo "$LLVM_SYS_221_PREFIX/bin" >> "$GITHUB_PATH"
+
+      # The first self-hosted image predates binary distribution. Only a
+      # cold cache needs the published reference and the frozen source.
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: previous
+        with:
+          path: predecessor.tar
+          key: predecessor-${{ matrix.runner }}-${{ env.PREVIOUS }}-llvm22-v1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.previous.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ env.PREVIOUS }}
+          path: frozen
+          persist-credentials: false
+
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
+        if: steps.previous.outputs.cache-hit != 'true'
+        id: stage0
+        with:
+          version: "0.38.0"  # Match the frozen predecessor checkout.
+
+      - name: Provision the frozen predecessor
+        if: steps.previous.outputs.cache-hit != 'true'
+        working-directory: frozen
+        env:
+          PRISM: ${{ steps.stage0.outputs.path }}
+        run: |
+          PRISM_TIME_COMPILE=1 just standalone "$RUNNER_TEMP/previous"
+          tar -cf "$GITHUB_WORKSPACE/predecessor.tar" -C "$RUNNER_TEMP" previous
+
+      - name: Assemble the successor outside both checkouts
+        working-directory: prism-in-prism
+        run: |
+          if [[ ! -d "$RUNNER_TEMP/previous" ]]; then
+            tar -xf ../predecessor.tar -C "$RUNNER_TEMP"
+          fi
+          scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
+          scripts/offline-build.sh "$RUNNER_TEMP/compiler.tar.gz" "$RUNNER_TEMP/previous" target/standalone
+
+      - name: Upgrade and recover a relocated installation
+        working-directory: prism-in-prism
+        run: python3 tests/host_upgrade.py "$RUNNER_TEMP/previous" target/standalone
+
+      - name: Record and replay compiled programs offline
+        working-directory: prism-in-prism
+        run: python3 tests/native_replay.py target/standalone
+
+      - name: Fetch the published library inputs for migration
+        if: github.event_name == 'schedule' || (runner.os == 'Linux' && !inputs.prism_ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sdiehl/prism
+          ref: v${{ needs.pin.outputs.version }}
+          path: library-inputs
+          persist-credentials: false
+          sparse-checkout: |
+            lib
+            runtime
+            packages
+
+      - name: Reproduce a changed library without historical groups
+        if: github.event_name == 'schedule' || (runner.os == 'Linux' && !inputs.prism_ref)
+        working-directory: prism-in-prism
+        run: python3 tests/independent_seed.py "$RUNNER_TEMP/previous" ../library-inputs
+
+      - name: Preserve executable modes for qualification
+        working-directory: prism-in-prism
+        run: tar -cf image.tar -C target standalone
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: image-${{ matrix.runner }}
+          path: prism-in-prism/image.tar
+          retention-days: 2
+          if-no-files-found: error
+
+  native:
+    name: Native bootstrap on ${{ matrix.runner }}
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: prism-in-prism
+          persist-credentials: false
+
+      - *llvm-macos
+
+      - *llvm-linux
+
+      - &download
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: image-${{ matrix.runner }}
+
+      - &restore
+        name: Restore the successor
+        working-directory: prism-in-prism
+        run: |
+          mkdir -p target
+          tar -xf ../image.tar -C target
+          cp target/standalone/bin/frontend target/prism-in-prism
+          python3 scripts/successor.py stamp src/Stage0.pr
+
+      - name: Relocate and exercise the installed compiler
+        working-directory: prism-in-prism
+        run: |
+          python3 tests/standalone.py target/standalone
+          python3 tests/incremental.py target/standalone
+          python3 tests/diagnostics.py target/standalone
+          python3 tests/faults.py target/standalone
+          python3 tests/commands.py target/standalone
+          python3 tests/daily.py target/standalone
+          python3 tests/maintenance.py target/standalone
+          python3 tests/explanations.py target/standalone
+          python3 tests/store.py target/standalone
+          python3 tests/differential/recovery.py target/standalone
+
+      - name: Test offline edits and two clean fixed points
+        working-directory: prism-in-prism
+        run: |
+          scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
+          python3 tests/offline.py "$RUNNER_TEMP/compiler.tar.gz" target/standalone
+
+      - name: Check all optimization levels
+        working-directory: prism-in-prism
+        run: python3 scripts/qualify_successor.py target/standalone target/qualification
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: fixed-points-${{ matrix.runner }}
+          path: prism-in-prism/target/qualification/qualification.json
+
+  successor-tests:
+    name: Self-hosted tests / ${{ matrix.shard }}
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      PRISM_CC: /usr/lib/llvm-22/bin/clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: prism-in-prism
+          persist-credentials: false
+      - *llvm-linux
+      - *download
+      - *restore
+      - name: Run a multishot program with the installed compiler
+        if: matrix.shard == 1
+        working-directory: prism-in-prism
+        run: |
+          result=$(target/standalone/bin/prism run tests/lowering/cases/BoxedChoice.pr)
+          echo "$result"
+          test "$result" = '[2, 1]'
+      - name: Run native tests and verify case coverage
+        working-directory: prism-in-prism
+        run: python3 scripts/successor_tests.py target/standalone/bin/prism ${{ matrix.shard }} ${{ strategy.job-total }}
+
+  differential:
+    name: ${{ matrix.suite }} on ${{ matrix.runner }}
+    needs: [pin, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        suite: [routes]
+        include:
+          - runner: ubuntu-24.04
+            suite: corpus
+          - runner: ubuntu-24.04
+            suite: differential
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
@@ -119,75 +371,94 @@ jobs:
           path: prism
           persist-credentials: false
 
-      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
 
-      - name: Install LLVM on macOS
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm@22
-          prefix="$(brew --prefix llvm@22)"
-          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "PRISM_CC=$prefix/bin/clang" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - *llvm-macos
 
-      - name: Install LLVM on Linux
-        if: runner.os == 'Linux'
-        working-directory: prism
-        run: |
-          bash .github/actions/setup-llvm/apt.sh
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
-          echo "$LLVM_SYS_221_PREFIX/bin" >> "$GITHUB_PATH"
+      - *llvm-linux
 
       - name: Build the reference compiler
         working-directory: prism
         run: cargo build --release --locked --features native --bin prism --example core-native
 
-      # Keep the installed toolchain pinned even when testing a candidate oracle.
-      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
-        id: stage0
-        with:
-          version: ${{ needs.pin.outputs.version }}
+      - *download
 
-      - name: Assemble the installed compiler outside both checkouts
-        working-directory: prism-in-prism
-        env:
-          PRISM: ${{ steps.stage0.outputs.path }}
+      - *restore
+
+      - name: Exchange semantic patches and reopen both stores
+        if: matrix.suite == 'routes' && runner.os == 'Linux'
+        working-directory: prism
         run: |
-          scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
-          tar -xzf "$RUNNER_TEMP/compiler.tar.gz" -C "$RUNNER_TEMP"
-          just --justfile "$RUNNER_TEMP/prism-in-prism/justfile" standalone "$PWD/target/standalone"
-          cp target/standalone/bin/frontend target/prism-in-prism
+          mkdir -p "$RUNNER_TEMP/reader"
+          cat > "$RUNNER_TEMP/reader/Cargo.toml" <<EOF
+          [package]
+          name = "reopen"
+          edition = "2024"
+          version = "0.0.0"
+          [[bin]]
+          name = "reopen"
+          path = "$GITHUB_WORKSPACE/prism-in-prism/tests/differential/reopen.rs"
+          [dependencies]
+          prism = { path = "$PWD", default-features = false }
+          [workspace]
+          EOF
+          cp Cargo.lock "$RUNNER_TEMP/reader/Cargo.lock"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --offline --manifest-path "$RUNNER_TEMP/reader/Cargo.toml"
+          cd ../prism-in-prism
+          for suite in graph_roundtrip semantic_store; do
+            python3 "tests/differential/$suite.py" "$PRISM" target/standalone/bin/prism --reader "$RUNNER_TEMP/reader/target/debug/reopen"
+          done
+
+      - name: Compare installed daily workflows and the explanation catalog
+        if: matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04'
+        working-directory: prism-in-prism
+        run: |
+          python3 tests/differential/workflows.py "$PRISM" target/standalone/bin/prism target/workflows.json --gate
+          python3 tests/differential/cli_pages.py "$PRISM" target/standalone/bin/prism ../prism
+          python3 tests/differential/retirement.py "$PRISM" target/standalone/bin/prism target/retirement.json --gate
+
+      - name: Qualify optimization, ownership and both code generators
+        if: matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04' && github.event_name == 'schedule'
+        working-directory: prism-in-prism
+        run: |
+          python3 tests/semantic_index.py target/standalone
+          just optimizer-check
+          just backend-check
+          just native-check ownership-check
+
+      - name: Check two-process TCP placement on all compiled routes
+        if: matrix.suite == 'routes'
+        working-directory: prism-in-prism
+        run: just teleport-tcp
+
+      - name: Reproduce native objects and executables
+        if: matrix.suite == 'routes' && github.event_name == 'schedule'
+        working-directory: prism-in-prism
+        run: |
+          just backends
+          target/standalone/bin/prism bootstrap --backend native
 
       - name: Replay repaired cases and run scheduled mutations
-        if: matrix.runner == 'ubuntu-24.04'
+        if: matrix.suite == 'differential'
         working-directory: prism-in-prism
         run: |
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone --mutation-seed "$GITHUB_RUN_ID" mutations
           fi
-          if [[ -d ../prism/packages/compiler-differential ]]; then
-            just replay
-            if [[ -f ../prism/packages/compiler-differential/src/Qualify.pr ]]; then
-              just optimizer-lab target/resumptions --resumptions --budget 4
-            fi
-            just sweep
-            if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-              if [[ -f ../prism/packages/compiler-differential/tools/Observe.pr ]]; then
-                just matrix target/native-matrix
-                just llvm-audit target/native-matrix
-              else
-                just routes
-              fi
-              just campaign "$GITHUB_RUN_ID"
-            fi
-          else
-            # Older reference checkouts predate the replay package.
-            python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone FieldKeys CallbackRow
+          just surface target/standalone
+          just replay
+          just optimizer-lab target/resumptions --resumptions --budget 4
+          just sweep
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            just dogfood
+            just matrix target/native-matrix
+            just llvm-audit target/native-matrix
+            just campaign "$GITHUB_RUN_ID"
           fi
 
       - name: Retain minimized disagreements
-        if: failure() && matrix.runner == 'ubuntu-24.04'
-        uses: actions/upload-artifact@v7
+        if: failure() && matrix.suite == 'differential'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: regression-cases
           path: |
@@ -196,33 +467,36 @@ jobs:
             prism-in-prism/target/resumptions/failures/*.json
           if-no-files-found: ignore
 
+      - name: Reproduce offline inputs from the pinned source distribution
+        if: matrix.suite == 'corpus' && !inputs.prism_ref
+        working-directory: prism-in-prism
+        run: |
+          mkdir "$RUNNER_TEMP/inputs"
+          git -C ../prism archive HEAD LICENSE lib runtime packages | tar -xf - -C "$RUNNER_TEMP/inputs"
+          python3 scripts/inputs.py target/standalone/bin/prism "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/rebuilt" --check
+          python3 scripts/semantic_prelude.py target/standalone --check
+
       - name: Check the pinned reference corpus and rejection boundary
-        if: matrix.runner == 'ubuntu-24.04'
+        if: matrix.suite == 'corpus'
         working-directory: prism-in-prism
         run: |
           python3 tests/differential/rejection.py "$PRISM"
           python3 tests/differential/corpus.py "$PRISM" ../prism/target/release/examples/core-native
 
       - name: Compare the bridge and both native lowering routes
+        if: matrix.suite == 'routes'
         working-directory: prism-in-prism
         run: |
           python3 tests/differential/core.py "$PRISM" ../prism/target/release/examples/core-native --focus --cold --installed target/standalone
 
-      - name: Relocate and exercise the installed compiler
-        working-directory: prism-in-prism
-        run: |
-          python3 tests/standalone.py target/standalone
-          python3 tests/incremental.py target/standalone
-          python3 tests/diagnostics.py target/standalone
-          python3 tests/explanations.py target/standalone
-          python3 tests/store.py target/standalone
-
-      - name: Test offline edits and two clean fixed points
-        working-directory: prism-in-prism
-        run: python3 tests/offline.py "$RUNNER_TEMP/compiler.tar.gz" target/standalone
+      - uses: sdiehl/setup-prism@140f463ae4751a98b639fedfb547668d22c81a14
+        if: github.event_name == 'workflow_dispatch' && matrix.suite == 'routes'
+        id: stage0
+        with:
+          version: ${{ needs.pin.outputs.version }}
 
       - name: Repeat the independent Python comparison on request
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && matrix.suite == 'routes'
         working-directory: prism-in-prism
         env:
           PRISM: ${{ steps.stage0.outputs.path }}

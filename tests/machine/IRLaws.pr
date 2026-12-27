@@ -36,6 +36,7 @@ fn half() : Function =
   Function {
     name = "half",
     params = [0],
+    convention = ordinary(1),
     blocks = [
         Block { label = "entry", body = [], term = Branch(Reg(0), "a", "b") },
         Block { label = "a", body = [Copy(1, Imm(1))], term = Jump("b") },
@@ -52,10 +53,18 @@ fn stray() : Function =
   Function {
     name = "stray",
     params = [0],
+    convention = ordinary(1),
     blocks = [
         Block {
           label = "entry",
-          body = [Call(Some(1), "stray", [(Word, Reg(0)), (Word, Reg(0))], Word)],
+          body = [
+              Call(
+                  Some(1),
+                  Internal("stray"),
+                  [(Word, Reg(0)), (Word, Reg(0))],
+                  Word,
+                ),
+            ],
           term = Jump("nowhere")
         },
       ]

@@ -1,7 +1,8 @@
 -- | Compile a verified LLVM module and link the same C archives as stage zero.
 import LLVM (Module)
 import LLVM.Tools (compile, llvm_tools, write_object, O2, check_tools)
-import Proc (command, collect, check, text, run_proc)
+import Proc (command, collect, run_proc)
+import Backend.Link (link_result)
 import Data.Result (map_err)
 
 -- | Explicit caller-owned paths and the system linker.
@@ -16,12 +17,7 @@ pub type Link = Link {
 fn link(cc, obj, out, rt, libm) =
   let cmd = command(cc, [obj, rt, libm, "-lm", "-pthread", "-o", out])
   let result = collect({ cmd | deadline_ms = Some(llvm_tools.deadline_ms) })
-  match check(result) of
-    Ok(_) => Ok(())
-    Err(status) =>
-      match text(result.err) of
-        Some(msg) => Err("{cc} {show(status)} {msg}")
-        None => Err("{cc} {show(status)}")
+  link_result(cc, result)
 
 fn build_native(m, paths : Link) =
   map_err(\(e) -> show(e), check_tools(llvm_tools))?

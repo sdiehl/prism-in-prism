@@ -1,7 +1,7 @@
 -- | Keep the expected observation independent of all optimization passes.
 import Control.Fresh (Fresh, run_fresh)
 import Core (..)
-import CoreWire (verify_linked)
+import CoreWire (verify_declarations)
 import Evaluate (MUnit, TraceMismatch)
 import Execution.Machine (prepare, execute)
 import Execution.Trace (
@@ -38,7 +38,10 @@ fn read_echo() : List((CoreFn, Span)) ! {Fresh} =
   [(f, Span { lo = 0, hi = 0 })]
 
 fn agrees(entries : List((CoreFn, Span))) =
-  let Ok(module_) = attempt(\() -> verify_linked(entries)) else false
+  let Ok(module_) =
+    attempt(\() -> verify_declarations([], Some(["prim_read_line"]), entries))
+  else
+    false
   let program = prepare(module_)
   let wrong = IntegerInput(42)
   let bad = execute(program, "echo", [wrong], 64)
