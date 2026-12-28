@@ -2,18 +2,18 @@
 -- constructor order, record labels and the distinction between data and newtype.
 import Syntax.Ast (..)
 import Desugar.Shape (kind_code)
-import Resolve (ModuleSource)
+import Frontend.Resolve (ModuleSource)
 import Infer.Module (module_names, imported_names)
 import Infer.Annotation (nominal_name)
 import Solve (VTy)
 import Semantic.Group (group_scheme)
-import Content (framed, digest)
+import Common.Content (framed, digest)
 import Data.String (str_join)
 import Data.Foldable (length)
 import Data.List (map, append, concat_map, sort_by)
 import Data.Map (map_from_list)
 import Data.Maybe (is_some)
-import Refusal (reject, Refusal)
+import Common.Refusal (reject, Refusal)
 
 fn variable(
   params : List(String),

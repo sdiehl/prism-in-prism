@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         # Run expensive reference tests and namespace scans independently overnight.
-        suite: ${{ fromJSON(github.event_name == 'schedule' && '["quality","tests","frontend","duplicates"]' || '["quality","frontend"]') }}
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["quality","tests","duplicates"]' || '["quality"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -110,15 +110,6 @@ jobs:
             "$PRISM" test "tests/verification/$case.pr"
           done
           "$PRISM" test --fail-if-no-tests
-
-      - name: Compare frontend, structured schemes and diagnostics
-        if: matrix.suite == 'frontend'
-        working-directory: prism-in-prism
-        run: |
-          just build
-          python3 tests/differential/compare.py "$PRISM"
-          just schemes
-          just diagnostic-audit
 
   image:
     name: Successor on ${{ matrix.runner }}
@@ -250,18 +241,16 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
-    env:
-      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
-      PRISM_CC: /usr/lib/llvm-22/bin/clang
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: prism-in-prism
           persist-credentials: false
 
-      - *llvm-macos
-
-      - *llvm-linux
+      - name: Use the host Clang for the self-hosted compiler
+        run: |
+          clang --version
+          echo "PRISM_CC=$(command -v clang)" >> "$GITHUB_ENV"
 
       - &download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -283,9 +272,14 @@ jobs:
           python3 tests/standalone.py target/standalone
           python3 tests/incremental.py target/standalone
           python3 tests/diagnostics.py target/standalone
+          python3 tests/console.py target/standalone
+          python3 tests/execution_control.py target/standalone
+          python3 tests/cli_parity.py target/standalone
+          python3 tests/doc_examples.py target/standalone
           python3 tests/commands.py target/standalone
           python3 tests/daily.py target/standalone
           python3 tests/maintenance.py target/standalone
+          python3 tests/handover_cli.py target/standalone
           python3 tests/explanations.py target/standalone
           python3 tests/store.py target/standalone
           python3 tests/differential/recovery.py target/standalone
@@ -296,6 +290,42 @@ jobs:
           scripts/release-source.sh "$RUNNER_TEMP/compiler.tar.gz"
           python3 tests/offline.py "$RUNNER_TEMP/compiler.tar.gz" target/standalone
 
+      - name: Qualify the release link and stripped fixed point
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: prism-in-prism
+        run: |
+          python3 scripts/qualify_successor.py target/standalone target/llvm-o2 --levels 2 --backend-opt 2
+          python3 scripts/release_image.py target/llvm-o2 target/release-image
+          python3 tests/relocation.py target/release-image/image/bin/prism
+          python3 tests/batched.py target/release-image/image/bin/prism
+          python3 tests/incremental.py target/release-image/image
+          python3 tests/diagnostics.py target/release-image/image
+          python3 tests/store.py target/release-image/image
+          python3 tests/differential/recovery.py target/release-image/image target/standalone
+          python3 tests/commands.py target/release-image/image
+
+      - name: Package the qualified executable
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: prism-in-prism
+        run: |
+          python3 scripts/archive.py target/release-image/image target/release-image/dist
+          cp target/release-image/image/build.json target/release-image/dist/
+          python3 scripts/verify_archive.py target/release-image/dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          name: qualified-${{ matrix.runner }}
+          path: prism-in-prism/target/release-image/dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          name: symbols-${{ matrix.runner }}
+          path: prism-in-prism/target/release-image/symbols/prism
+          if-no-files-found: error
+
       - name: Check all optimization levels
         working-directory: prism-in-prism
         run: python3 scripts/qualify_successor.py target/standalone target/qualification
@@ -304,11 +334,14 @@ jobs:
         if: always()
         with:
           name: fixed-points-${{ matrix.runner }}
-          path: prism-in-prism/target/qualification/qualification.json
+          path: |
+            prism-in-prism/target/qualification/qualification.json
+            prism-in-prism/target/llvm-o2/qualification.json
+            prism-in-prism/target/release-image/image/build.json
 
   faults:
     name: Compiler regressions on ${{ matrix.runner }}
-    needs: image
+    needs: [pin, image]
     strategy:
       fail-fast: false
       matrix:
@@ -329,6 +362,40 @@ jobs:
       - name: Check evaluator and native regressions
         working-directory: prism-in-prism
         run: python3 tests/faults.py target/standalone
+
+      # Older releases do not contain the shared corpus. A branch override
+      # exercises it before the next seed update, without building Rust.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: &behavior >-
+          (inputs.prism_ref != '' || needs.pin.outputs.version != '0.39.0') &&
+          (matrix.runner == 'ubuntu-24.04-arm' ||
+           (matrix.runner == 'ubuntu-24.04' &&
+            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')))
+        with:
+          repository: sdiehl/prism
+          ref: ${{ inputs.prism_ref || format('refs/tags/v{0}', needs.pin.outputs.version) }}
+          path: prism
+          persist-credentials: false
+      - name: Check pinned outcomes on four routes
+        if: *behavior
+        working-directory: prism
+        run: |
+          if [ "${{ matrix.runner }}" = ubuntu-24.04-arm ]; then
+            python3 scripts/behavior.py --opt 0
+          fi
+          python3 scripts/behavior.py --group execution --opt 2 --general
+          if [ "${{ github.event_name }}" = schedule ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            python3 scripts/behavior.py --group execution --opt 2 --full
+          fi
+          if [ "${{ github.event_name }}" = schedule ] && [ "${{ matrix.runner }}" = ubuntu-24.04-arm ]; then
+            python3 scripts/behavior.py --full
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure() && matrix.runner == 'ubuntu-24.04-arm'
+        with:
+          name: reduced-disagreements
+          path: prism/target/behavior/
+          if-no-files-found: ignore
 
   successor-tests:
     name: Self-hosted tests / ${{ matrix.shard }}
@@ -355,12 +422,13 @@ jobs:
         if: matrix.shard == 1
         working-directory: prism-in-prism
         run: |
+          python3 tests/batched.py target/standalone/bin/prism
           result=$(target/standalone/bin/prism run tests/lowering/cases/BoxedChoice.pr)
           echo "$result"
           test "$result" = '[2, 1]'
       - name: Run native tests and verify case coverage
         working-directory: prism-in-prism
-        run: python3 scripts/successor_tests.py target/standalone/bin/prism ${{ matrix.shard }} ${{ strategy.job-total }}
+        run: python3 scripts/successor_tests.py target/standalone/bin/prism ${{ matrix.shard }} ${{ strategy.job-total }} --batch-size 12
 
   differential:
     name: ${{ matrix.suite }} on ${{ matrix.runner }}
@@ -375,6 +443,8 @@ jobs:
             suite: corpus
           - runner: ubuntu-24.04
             suite: differential
+          - runner: ubuntu-24.04
+            suite: frontend
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
@@ -408,6 +478,43 @@ jobs:
 
       - *restore
 
+      - name: Compare small callback and shadowing programs
+        if: matrix.suite == 'frontend'
+        working-directory: prism-in-prism
+        run: python3 tests/differential/small.py ../prism/target/release/prism target/standalone
+
+      - name: Replay paired historical faults
+        if: matrix.suite == 'frontend' && (inputs.prism_ref != '' || needs.pin.outputs.version != '0.39.0')
+        working-directory: prism
+        run: |
+          python3 scripts/reference_corpus.py "$PRISM" target/reference-corpus.json
+          python3 scripts/fault_parity.py "$PRISM" ../prism-in-prism/target/standalone/bin/prism target/faults.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && matrix.suite == 'frontend' && (inputs.prism_ref != '' || needs.pin.outputs.version != '0.39.0')
+        with:
+          name: reference-observations-${{ matrix.runner }}
+          path: |
+            prism/target/reference-corpus.json
+            prism/target/faults.json
+
+      - name: Compare frontend with the reference
+        if: matrix.suite == 'frontend'
+        working-directory: prism-in-prism
+        run: python3 -u tests/differential/compare.py "$PRISM"
+
+      - name: Compare structured schemes and store encodings
+        if: matrix.suite == 'frontend'
+        working-directory: prism-in-prism
+        env:
+          PRISM_HOST: ${{ github.workspace }}/prism-in-prism/target/standalone/bin/prism
+        run: just schemes
+
+      - name: Audit diagnostic codes and spans
+        if: matrix.suite == 'frontend'
+        working-directory: prism-in-prism
+        run: just diagnostic-audit
+
       - name: Exchange semantic patches and reopen both stores
         if: matrix.suite == 'routes' && runner.os == 'Linux'
         working-directory: prism
@@ -432,6 +539,13 @@ jobs:
             python3 "tests/differential/$suite.py" "$PRISM" target/standalone/bin/prism --reader "$RUNNER_TEMP/reader/target/debug/reopen"
           done
 
+      - name: Compare contract and termination verdicts with Z3
+        if: matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04'
+        working-directory: prism-in-prism
+        run: |
+          sudo apt-get install -y z3
+          python3 tests/verify.py target/standalone "$PRISM" ../prism/tests/fixtures/programs/unformatted/verify
+
       - name: Compare installed daily workflows and the explanation catalog
         if: matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04'
         working-directory: prism-in-prism
@@ -439,6 +553,18 @@ jobs:
           python3 tests/differential/workflows.py "$PRISM" target/standalone/bin/prism target/workflows.json --gate
           python3 tests/differential/cli_pages.py "$PRISM" target/standalone/bin/prism ../prism
           python3 tests/differential/retirement.py "$PRISM" target/standalone/bin/prism target/retirement.json --gate
+          python3 tests/differential/refusals.py "$PRISM" target/standalone/bin/prism ../prism target/refusals.json
+
+      - name: Preserve installed CLI comparisons
+        if: always() && matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-cli-comparisons
+          path: |
+            prism-in-prism/target/workflows.json
+            prism-in-prism/target/retirement.json
+            prism-in-prism/target/refusals.json
+          if-no-files-found: ignore
 
       - name: Qualify optimization, ownership and both code generators
         if: matrix.suite == 'routes' && matrix.runner == 'ubuntu-24.04' && github.event_name == 'schedule'

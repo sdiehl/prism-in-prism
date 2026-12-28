@@ -3,11 +3,11 @@
 -- names and the entry file's functions live in a single namespace across
 -- every loaded module. The program is indexed once by namespace and name,
 -- and a second declaration is reported together with the place of the first.
-import Reports (Problem, problem)
+import Reports.Problem (Problem, problem)
 import Data.Index (Duplicate, index_by)
 import Data.List (..)
 import Syntax.Ast (..)
-import Resolve (ModuleSource)
+import Frontend.Resolve (ModuleSource)
 import Infer.Annotation (unique_strings)
 
 type Space

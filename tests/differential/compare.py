@@ -8,14 +8,10 @@ import subprocess
 import sys
 import tempfile
 
-from accounting import check_coverage
+from accounting import check_coverage, reference
 from core import check_frontend
 
 binary = Path("target/prism-in-prism").resolve()
-
-
-def reference(phase, path):
-    return json.loads(subprocess.check_output([sys.argv[1], "dump", phase, path]))
 
 
 def run(*args):
@@ -25,9 +21,17 @@ def run(*args):
 
 
 fixtures = Path("tests")
+reference_version = subprocess.check_output([sys.argv[1], "--version"], text=True).strip().split()[1]
+candidate_version = Path("compiler-version").read_text().strip()
 for path in [*sorted((fixtures / "positive").glob("*.pr")), *sorted(Path("src").rglob("*.pr"))]:
     result = run(path.resolve())
-    if result.returncode or json.loads(result.stdout) != reference("surface-syntax", path):
+    if result.returncode:
+        sys.exit(f"{path}: surface syntax failed {result.stderr}")
+    expected = reference("surface-syntax", path)
+    actual = json.loads(result.stdout)
+    if expected.pop("compiler", None) != reference_version or actual.pop("compiler", None) != candidate_version:
+        sys.exit(f"{path}: incorrect compiler version in surface syntax")
+    if actual != expected:
         sys.exit(f"{path}: surface syntax mismatch {result.stderr}")
     print(f"{path}: surface syntax matches")
 
@@ -56,6 +60,8 @@ def compare_primitives(path):
     expected = Counter(["value\t__display\tforall a. (a) -> String",
                         "name\tArray", "name\tArena.Cell"])
     # Native terminal editing is provided by the successor runtime.
+    expected["value\tprim_terminal_begin\t(String, String) -> Int ! {IO}"] += 1
+    expected["value\tprim_terminal_finish\t(Int) -> Result(String, Int) ! {IO}"] += 1
     expected["value\tprim_terminal_read\t(String, String) -> Result(String, Int) ! {IO}"] += 1
     for item in builtins:
         name = item["name"]
@@ -88,7 +94,8 @@ def compare_function(path, *names):
 
 
 def infer(path):
-    return run("infer", "--lib", Path("../prism/lib").resolve(), path.resolve())
+    roots = ("--root", Path("src").resolve()) if path.is_relative_to("src") else ()
+    return run("infer", "--lib", Path("../prism/lib").resolve(), *roots, path.resolve())
 
 
 calls = Path("fixtures/primitive_calls.pr")
@@ -96,7 +103,7 @@ compare_primitives(calls)
 compare_function(calls, *(item["name"] for item in reference("surface-syntax", calls)["items"]))
 compare_function(fixtures / "positive/double.pr", "double")
 compare_function(fixtures / "positive/ask.pr", "read")
-compare_function(Path("src/Lexer.pr"), "tokenize")
+compare_function(Path("src/Frontend/Lexer.pr"), "tokenize")
 modules = Path("fixtures/modules")
 for file, name in [("Entry", "demo"), ("Pipe", "piped"), ("Where", "nested"),
                    ("Handle", "handled"), ("Use", "unwrap"), ("Cycle", "parity"),
@@ -114,7 +121,7 @@ bad = fixtures / "negative/type_error.pr.in"
 oracle = subprocess.run([sys.argv[1], "check", bad], text=True, capture_output=True)
 result = infer(bad)
 if (not oracle.returncode or "E1022" not in oracle.stderr or result.returncode != 1
-        or result.stdout or "wrong: Solve.Mismatch" not in result.stderr):
+        or result.stdout or "wrong: type mismatch: expected Bool, got Int" not in result.stderr):
     sys.exit(f"{bad}: expected a type mismatch, got {result!r}")
 print(f"{bad.name}: type rejection matches")
 
@@ -128,7 +135,7 @@ def reject_project(root, error, **deps):
         result = infer(path)
         oracle = subprocess.run([sys.argv[1], "check", path], text=True, capture_output=True)
         if (not oracle.returncode or result.returncode != 1 or result.stdout
-                or error not in result.stderr):
+                or error not in re.sub(r"error(\[E\d+\]): ", r"\1 ", result.stderr)):
             sys.exit(f"{root}: expected {error!r}, got {result!r}, Rust {oracle!r}")
         print(f"{error}: rejection matches")
 
@@ -162,7 +169,7 @@ reject_project("import A (hidden)\nfn f() = 0", "no public export A.hidden",
                A="fn hidden() = 1")
 reject_project("import A (x)\nimport B (x)\nfn f() = x()", "ambiguous name x",
                A="pub fn x() = 1", B="pub fn x() = 2")
-reject_project("import A (x)\nfn f() = x()", "A.bad: Solve.Mismatch",
+reject_project("import A (x)\nfn f() = x()", "A.bad: type mismatch: expected Bool, got Int",
                A="pub fn x() = 1\nfn bad() : Bool = 0")
 reject_project("fn f(x : Missing) = x", "unknown type or effect Missing")
 reject_project("import A\nfn f(x : A.Secret) = x", "unknown type or effect A.Secret",
@@ -182,8 +189,8 @@ reject_project("import LeftSide as L\nimport RightSide as R\nfn same(x : R.Tag, 
                RightSide="pub type Tag = RTag(Int)")
 reject_project("fn negate(x : U64) = -x", '[E1015] Entry.negate: expected a signed operand, found U64')
 reject_project("type Flag = Flag\ninstance eqFlag : Eq(Flag)\n  fn eq(x, y) = 42",
-               "eqFlag.eq: Solve.Mismatch")
-reject_project("import Dep (Flag)\nfn demo() = 1", "eqFlag.eq: Solve.Mismatch",
+               "eqFlag.eq: type mismatch: expected Bool, got Int")
+reject_project("import Dep (Flag)\nfn demo() = 1", "eqFlag.eq: type mismatch: expected Bool, got Int",
                Dep="pub type Flag = Flag\ninstance eqFlag : Eq(Flag)\n  fn eq(x, y) = 42")
 reject_project("type Flag = Flag\ninstance eqFlag : Eq(Flag)\n"
                "  fn eq(x, y) = prim_args_count() == 0", "[E3006] eqFlag.eq: method effects {IO} exceed {}")
@@ -195,18 +202,18 @@ reject_project("class Measure(a)\n  size : (a) -> Int\n  cost : (a) -> Int\n"
                "missing method measureInt.cost")
 reject_project("type Res(a, b) = Bad(a) | Good(b)\ninstance mapRes : Functor(Res(a))\n"
                "  fn fmap(g, x) =\n    match x of\n      Bad(err) => Bad(g(err))\n"
-               "      Good(v) => Good(g(v))", "mapRes.fmap: Solve.Mismatch")
+               "      Good(v) => Good(g(v))", "[E1022] mapRes.fmap: type mismatch")
 reject_project("import Data.List (map)\nclass Visit(f)\n"
                "  visit : ((a) -> b ! {| e}, f(a)) -> f(b) ! {| e}\n"
                "instance visitList : Visit(List)\n  fn visit(g, xs) =\n"
                "    let n = prim_args_count()\n    map(g, xs)", "[E3006] visitList.visit: method effects {IO} exceed {}")
-reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "Solve.Mismatch")
-reject_project("fn no_io() : Int ! {} = prim_args_count()", "Solve.RowMismatch")
+reject_project("fn mismatch() = array_push(array_new(1, true), 42)", "[E1022]")
+reject_project("fn no_io() : Int ! {} = prim_args_count()", "[E5004] Entry.no_io: incompatible rows {} and {IO}")
 # A local binding takes two types only as a value that mentions no enclosing local.
 reject_project("fn held(base : Int) : Int =\n  let pick = \\(x) -> if base > 0 then x else x\n"
-               "  if pick(true) then pick(1) else 0", "Solve.Mismatch")
+               "  if pick(true) then pick(1) else 0", "[E1022]")
 reject_project("fn same(x) = x\nfn made() : Int =\n  let e = same([])\n  let a = 1 :: e\n"
-               "  let b = true :: e\n  0", "Solve.Mismatch")
+               "  let b = true :: e\n  0", "[E1022]")
 
 check_coverage(run, reference)
 check_frontend()

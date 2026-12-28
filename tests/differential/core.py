@@ -71,8 +71,10 @@ def fixture(name):
 
 def effect_modules(folder):
     # Exercise the actual compiler module without maintaining a fixture copy.
-    copyfile(ROOT / "src/Refusal.pr", folder / "Refusal.pr")
-    copyfile(ROOT / "src/Reports.pr", folder / "Reports.pr")
+    for relative in ("Common/Refusal.pr", "Reports/Problem.pr"):
+        dest = folder / relative
+        dest.parent.mkdir(exist_ok=True)
+        copyfile(ROOT / "src" / relative, dest)
     for name in MODULES:
         path = folder / f"{name}.pr"
         copyfile(ROOT / "fixtures/effects" / path.name, path)
@@ -219,7 +221,7 @@ def check_frontend():
         assert {"$instance.plateTree.children", "$instance.plateTree.rebuild"} <= names
         path.write_text("type Tree = Tip deriving (Unknown)\nfn main() = println(1)\n")
         bad = emit(path, empty)
-        assert bad.returncode and not bad.stdout and b"[E6017] DerivedTree: unknown derived class Unknown" in bad.stderr, bad
+        assert bad.returncode and not bad.stdout and b"error[E6017]: DerivedTree: unknown derived class Unknown" in bad.stderr, bad
         # A linked Foldable function serves every instance, not only List.
         path = empty / "NonList.pr"
         path.write_text("import Data.Foldable (length)\nfn main() = println(length(Some(1)))\n")
@@ -246,10 +248,18 @@ def check_frontend():
             "effect Ask\n  ask() : Int\n"
             "fn ok() : Int = mask<Ask>(1)\nfn bad(x : Int) = match x of { _ => 1, _ => 2 }\n"
         )
-        report = subprocess.check_output(
-            [FRONTEND, "core-coverage", "--lib", RUST / "lib", partial], text=True,
+        # Unreachable arms are rejected before per-body coverage runs.
+        cmd = [FRONTEND, "core-coverage", "--lib", RUST / "lib", partial]
+        invalid = subprocess.run(cmd, text=True, capture_output=True)
+        assert invalid.returncode == 1 and not invalid.stdout and "E4000" in invalid.stderr, invalid
+        # A quantified non-function type reaches the Core boundary.
+        partial.write_text(
+            "effect Ask\n  ask() : Int\n"
+            "fn ok() : Int = mask<Ask>(1)\nfn bad(x : forall a. List(a)) = 1\n"
         )
-        assert "Partial.ok\telaborated" in report and "Partial.bad\trefused\t" in report, report
+        report = subprocess.check_output(cmd, text=True)
+        assert "Partial.ok\telaborated" in report, report
+        assert "Partial.bad\trefused\tunsupported Core type" in report, report
         for source in [
             "type Token = Token(Int)\n"
             "instance left : Eq(Token)\n  fn eq(x, y) = true\n"

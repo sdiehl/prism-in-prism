@@ -132,8 +132,10 @@ def observe(exe):
 
 def compare(compiler, runtime, emitter, source, level, tmp, mode):
     if source.name == "RefusalMain.pr":
-        shutil.copyfile(ROOT / "src/Refusal.pr", tmp / "Refusal.pr")
-        shutil.copyfile(ROOT / "src/Reports.pr", tmp / "Reports.pr")
+        for relative in ("Common/Refusal.pr", "Reports/Problem.pr"):
+            dest = tmp / relative
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / "src" / relative, dest)
         source = Path(shutil.copyfile(source, tmp / source.name))
     path = tmp / "capture.json"
     path.write_bytes(capture(compiler, mode, source, level))

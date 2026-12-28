@@ -6,4 +6,4 @@ stdout:
 stderr:
 error: unknown flag '--nosuch'
 
-Usage: prism check [--no-cache] [--no-compiler-cache] [--stats] [--compiler-stats] [--json] [--no-warn-shadowing] [<FILE>] [--help]
+Usage: prism check [--no-cache] [--no-compiler-cache] [--stats] [--compiler-stats] [--json] [--no-warn-shadowing] [--at-hole] [--fill] [--licenses] [--watch] [<FILE>] [--help]

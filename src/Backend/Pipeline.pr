@@ -1,9 +1,9 @@
 -- | Shared by the standalone compiler and the capture replay driver.
 import Json (JObj, JBool, decode, json_error_message)
-import LoweredWire (lift_program)
+import Lowered.Wire (lift_program)
 import Runtime.Layout (runtime_layout)
-import Refusal (attempt)
-import Ownership (with_conventions)
+import Common.Refusal (attempt)
+import Ownership.Pipeline (with_conventions)
 import LLVM.Print (render)
 import Backend.Emit (emit_module)
 import Proc (command, collect, run_proc, Feed, NoInput)

@@ -1,5 +1,6 @@
 """Exercise installed binaries, including the absence of replayed writes."""
 from itertools import product
+import json
 import os
 from pathlib import Path
 import platform
@@ -43,6 +44,71 @@ def exercise(prism, root):
     def reject(*args):
         code, out, err = run(*args)
         assert code and not out and b"E7501" in err and b"secret_fixture_value" not in err, (code, out, err)
+
+    source.write_text('''fn main() =
+  println(arg(0))
+  println(getenv("TOKEN"))
+  println(read_file("project-input"))
+  println(0.125)
+  append_file("effects", "!")
+''')
+    (root / "project-input").write_text("data")
+    assert run("run", source, "--lineage", "run.prl")[0]
+    assert run("run", source, "--record", "test", "--durable", "log")[0]
+    expected = (0, b"arg\nprivate\ndata\n0.125\n", b"")
+    recorded = run("run", source, "--record", "run.trace", "--lineage", "run.prl", "--", "arg", token="private")
+    assert recorded == expected, recorded
+    sidecar = (root / "run.prl").read_text()
+    graph = json.loads(sidecar)
+    assert graph["variant"] == "run" and "private" not in sidecar
+    assert {"request", "compiler-identity", "source-root", "stdlib-root", "trace", "argv",
+            "stdout", "env-read", "input-file", "file-write"} <= {n["kind"] for n in graph["nodes"]}
+    checked = run("lineage", "verify", "run.prl")
+    assert checked[0] == 0, checked
+    assert run("exec", "replay", source, "run.trace") == expected
+    (root / "project-input").write_text("changed")
+    replay = run("lineage", "verify", "--replay", "run.prl", "--certify", "proof")
+    assert replay[0] == 0, replay
+    assert run("lineage", "check-cert", "proof", "run.prl")[0] == 0
+    assert (root / "effects").read_text() == "!"
+    (root / "project-input").write_text("data")
+    (root / "run.trace").write_bytes(b"changed")
+    assert run("lineage", "verify", "--replay", "run.prl", "--certify", "bad")[0]
+    assert not (root / "bad").exists()
+    assert run("lineage", "verify", "run.prl")[0]
+    journal = root / "journal"
+    durable = ("run", source, "--durable", journal, "--", "arg")
+    assert run(*durable, token="private") == expected
+    content = journal.read_bytes()
+    assert journal.stat().st_mode & 0o077 == 0
+    magic = b"prism.durable/1\n"
+    for cut in (1, len(magic), len(magic) + 1, len(magic) + 63):
+        journal.write_bytes(content[:cut])
+        assert run(*durable, token="private") == expected
+        assert journal.read_bytes() == content
+    for damaged in (b"!", magic + b"!"):
+        journal.write_bytes(damaged)
+        reject(*durable)
+        assert journal.read_bytes() == damaged
+    (root / "project-input").unlink()
+    # A committed prefix through the file read must use the original file,
+    # emit only the remaining output and perform the final append once.
+    offset = len(b"prism.durable/1\n") + 64
+    while content[offset + 16] != 5:
+        offset += 80 + int.from_bytes(content[offset:offset + 8], "little")
+    offset += 80 + int.from_bytes(content[offset:offset + 8], "little")
+    journal.write_bytes(content[:offset])
+    (root / "effects").write_text("!")
+    assert run(*durable) == (0, b"data\n0.125\n", b"")
+    assert journal.read_bytes() == content
+    journal.write_bytes(content[:-5])  # incomplete final RETURN
+    assert run(*durable) == (0, b"", b"")
+    assert journal.read_bytes() == content
+    assert (root / "effects").read_text() == "!!"
+    journal.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+    reject(*durable)
+    assert (root / "effects").read_text() == "!!"
+    source.write_text(PROGRAM)
 
     for options in ([], ["--record", trace]):
         (root / "input").write_text("λ")

@@ -4,8 +4,8 @@ import Data.List (append)
 -- its pins name and every package it reaches through local paths, laid out so
 -- those paths still hold. The builds then resolve the copy and nothing outside
 -- it.
-import Policy (Policy, level_name)
-import Data.String (str_slice)
+import Driver.Policy (Policy, level_name)
+import Data.String (str_slice, str_join)
 import Tool.Host (setting, utility, run, fresh, c_compiler, ensure_dir)
 import Tool.Package (Kept, kept, on_disk, folder)
 import Proc (command, Clean, SetVar)
@@ -61,6 +61,32 @@ fn sources(tree : String, packages : List(Kept)) =
       Ok(())
     _ => freeze(tree, packages)
 
+-- The installed compiler owns its multishot state probe. Bootstrap can
+-- run from a source distribution without the regression suite.
+fn choice_probe() =
+  str_join("\n", [
+      "effect Choose",
+      "  choose() : Bool",
+      "",
+      "type Box = Box(() -> Bool ! \{Choose\})",
+      "",
+      "fn scoped(b : Box) : List(Int) ! \{Choose\} =",
+      "  var x := 1",
+      "  match b of",
+      "    Box(g) =>",
+      "      if g() then",
+      "        x := x + 1",
+      "  [x]",
+      "",
+      "fn inside() : List(Int) =",
+      "  handle scoped(Box(\\() -> choose())) with",
+      "    choose() resume k => append(k(true), k(false))",
+      "    return r => r",
+      "",
+      "fn main() = println(inside())",
+      "",
+    ])
+
 fn prepare(home : String, tree : String, packages : List(Kept)) =
   let base = within(tree, seat(packages))
   let lib = setting("PRISM_LIB", "{home}/lib")
@@ -70,10 +96,7 @@ fn prepare(home : String, tree : String, packages : List(Kept)) =
   sources(tree, packages)?
   let _lib = utility("/bin/cp", ["-R", lib, "{base}/lib"])?
   let _rt = utility("/bin/cp", ["-R", runtime, "{base}/runtime"])?
-  let _probe = utility("/bin/cp", [
-      "tests/lowering/cases/BoxedChoice.pr",
-      "{base}/Choice.pr",
-    ])?
+  write_file("{base}/Choice.pr", choice_probe())?
   Ok(())
 
 fn invoke(dir : String, worker, program, argv) =

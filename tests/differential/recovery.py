@@ -11,20 +11,28 @@ from tempfile import TemporaryDirectory
 from graph_roundtrip import SOURCE, CHANGED, refs, run
 
 
-def exercise(image, root):
-    # Instrument the host boundary in a private installation. Production
-    # binaries have no failure switches. The shell replaces itself on lock.
+def exercise(image, root, resources=None):
+    # Only the interrupted process needs an instrumented store boundary.
+    # All retries use the unmodified installation. For a unified build, use
+    # a private home with the frozen library and aliases to the same file.
     tools = root / "image/bin"
     tools.mkdir(parents=True)
+    unified = not (image / "bin/store-host").exists()
     for name in ("compiler", "frontend", "prism"):
-        (tools / name).symlink_to(image / "bin" / name)
+        (tools / name).symlink_to(image / "bin" / ("prism" if unified else name))
     for name in ("lib", "runtime"):
-        (tools.parent / name).symlink_to(image / name)
-    shutil.copy2(image / "bin/store-host", tools / "host")
+        (tools.parent / name).symlink_to((resources or image) / name)
+    if unified:
+        real = root / "real/bin/store-host"
+        real.parent.mkdir(parents=True)
+        real.symlink_to(image / "bin/prism")
+    else:
+        real = tools / "host"
+        shutil.copy2(image / "bin/store-host", real)
     host = tools / "store-host"
     host.write_text("""#!/bin/sh
 set -eu
-real="${0%/*}/host"
+real="$REAL_STORE_HOST"
 if [ "$1" = lock ]; then exec "$real" "$@"; fi
 "$real" "$@"
 case "$1:${3-}" in
@@ -37,7 +45,7 @@ esac
 if [ "$point" = "${STOP_AT-}" ]; then kill -KILL "$PPID"; fi
 """)
     host.chmod(0o755)
-    driver = tools / "prism"
+    driver = image / "bin/prism"
     file = root / "Graph.pr"
     file.write_text(SOURCE)
     file.chmod(0o640)
@@ -66,8 +74,9 @@ if [ "$point" = "${STOP_AT-}" ]; then kill -KILL "$PPID"; fi
             fcntl.flock(lock, fcntl.LOCK_EX)
             call("commit", fail=True)
             assert file.read_text() == SOURCE and refs(store, "stage") == [stage]
-        env = dict(os.environ, STOP_AT="source" if stop == "rollback" else stop)
-        proc = subprocess.run([driver, "patch", "commit", store, file], cwd=root,
+        env = dict(os.environ, PRISM_HOME=str(tools.parent), REAL_STORE_HOST=str(real),
+                   STOP_AT="source" if stop == "rollback" else stop)
+        proc = subprocess.run([tools / "prism", "patch", "commit", store, file], cwd=root,
                               capture_output=True, env=env, timeout=90)
         assert proc.returncode == -signal.SIGKILL, (stop, proc)
         assert file.read_text() == (SOURCE if stop in ("generation", "journal") else CHANGED)
@@ -99,4 +108,5 @@ if [ "$point" = "${STOP_AT-}" ]; then kill -KILL "$PPID"; fi
 
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
-        exercise(Path(sys.argv[1]).resolve(), Path(tmp).resolve())
+        exercise(Path(sys.argv[1]).resolve(), Path(tmp).resolve(),
+                 Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None)

@@ -1,5 +1,5 @@
 -- | Shared constant semantics for untagged operands at both Core boundaries.
-import IntegerRange (fits_immediate)
+import Infer.IntegerRange (fits_immediate)
 
 -- | Constants produced by a successful integer contraction.
 pub type Literal = Number(Int) | Truth(Bool) deriving (Eq, Show)

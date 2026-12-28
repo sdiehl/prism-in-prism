@@ -1,6 +1,6 @@
 import Core (..)
 import Control.Fresh (Fresh, run_fresh)
-import Evaluate (
+import Core.Evaluate (
   Datum, Exhausted, Illformed, Forbidden, Stuck, Trapped, MInt, MFloat,
   function_table, run_function, run_pinned, TraceMismatch
 )

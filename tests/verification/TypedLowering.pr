@@ -6,7 +6,7 @@ import Lower.Lift (lift_terms)
 import Lowered.Verify (verify)
 import Lower.Verify as Machine
 import Lower.Drive (done, layouts)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Runtime.Layout (runtime_layout)
 import Test (expect_equal)
 

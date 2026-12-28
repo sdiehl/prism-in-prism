@@ -1,13 +1,13 @@
 -- | The verifier instantiates the declared primitive types independently
 -- of the arguments supplied by a call site.
 import Core (..)
-import Primitives (primitive_types, primitive_signatures)
+import Runtime.Primitives (primitive_types, primitive_signatures)
 import Syntax.Ast (..)
 import Data.Foldable (elem)
 import Data.Map (map_empty, map_from_list, map_lookup)
 import Data.List (..)
-import Refusal (reject, Refusal, or_reject)
-import Runtime (
+import Common.Refusal (reject, Refusal, or_reject)
+import Runtime.Calls (
   pure_calls, effect_calls, float_calls, port_calls, generic_calls, mobile_calls
 )
 

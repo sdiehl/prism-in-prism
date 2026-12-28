@@ -20,16 +20,19 @@ import Data.Set (set_from_list, set_to_list)
 import Data.String (ends_with, split, str_join, trim)
 import Path (join, parent, path, path_str)
 import Proc (command)
-import Project (Dependency, Local, Pinned, Project, pin_digest, project_of_json)
+import Project (
+  Dependency, Local, Git, Pinned, Project, pin_digest, project_of_json
+)
 import Project.Resolve (
   Need, Package, PinConflict, PinMissing, PinStale, World, refusal_message,
   resolve
 )
 import Project.Toml (project_of_toml)
 import Project.Vendor (
-  Bundle, Lock, bundle_of_text, is_digest, lock_of_text, locked_pin, module_file
+  Bundle, Lock, Locked, bundle_of_text, is_digest, lock_of_text, locked_pin,
+  module_file
 )
-import Refusal (Refusal, attempt, or_reject, reject)
+import Common.Refusal (Refusal, attempt, or_reject, reject)
 import Store.Index (object_path)
 import Tool.Host (run, ensure_dir, holdings)
 import Tool.Check (config_document)
@@ -118,10 +121,19 @@ fn wanted(
           reject(
               "{trail}dependency `{dep.name}`: {pin} is not a pin to a lowercase digest",
             )
-    _ =>
-      reject(
-          "{trail}dependency `{dep.name}` comes from git, and only local paths and vendored pins are built",
-        )
+    Git { url = url, tag = tag } =>
+      let file = "{dir}/prism.lock"
+      let Some(text) = written(file)
+      else
+        reject("{trail}dependency {dep.name} requires a locked git release")
+      let lock = told("{file}: ", lock_of_text(text))
+      let [row] = filter(\(r : Locked) -> r.name == dep.name, lock.rows)
+      else
+        reject("missing or ambiguous git pin for {dep.name}")
+      if (split(ord(' '), row.source) /= ["git", url, tag]
+          || not(is_digest(row.digest))) then
+        reject("stale git pin for {dep.name}")
+      Far(Need(dep.name, row.digest))
 
 fn near_one(w : Wanted) : List((String, String)) =
   match w of
@@ -172,7 +184,11 @@ fn locked(root : Member) : Lock ! {Packages, Refusal} =
     match written(file) of
       None => Lock("", [])
       Some(text) => told("{file}: ", lock_of_text(text))
-  foldl(\(kept, need) -> agreed(kept, need), lock, root.pins)
+  let direct = filter(
+      \(need : Need) -> not(any(\(d : Dependency) -> match d.source of { Git { .. } => d.name == need.name, _ => false }, root.project.dependencies)),
+      root.pins,
+    )
+  foldl(\(kept, need) -> agreed(kept, need), lock, direct)
 
 fn agreed(lock : Lock, need : Need) : Lock ! {Refusal} =
   match locked_pin(lock, need.name) of
@@ -534,7 +550,8 @@ fn kept_from(dir : String) : List(Kept) ! {Packages, Refusal} =
 pub fn kept(dir : String) : Result(List(Kept), String) ! {Packages} =
   attempt(\() -> kept_from(dir))
 
-fn chosen(dir : String) : Option(String) ! {FileSystem} =
+-- | Select the same on-disk manifest for resolution and build receipts.
+pub fn selected_manifest(dir : String) : Option(String) ! {FileSystem} =
   if file_exists("{dir}/prism.pr") then
     Some("{dir}/prism.pr")
   elif file_exists("{dir}/prism.toml") then
@@ -558,7 +575,8 @@ fn in_file(
     Ok(project) => Ok(project)
     Err(reason) => Err("{file}: {reason}")
 
-fn physical(base : String, rel : String) =
+-- | Resolve a directory relative to the base, following symbolic links.
+pub fn physical(base : String, rel : String) =
   match path(placed(base, rel)) of
     Err(_) => Err("invalid directory {rel}")
     Ok(dir) =>
@@ -607,7 +625,7 @@ pub fn on_disk(worker : String, lib : String, action) =
 -- | An incremental check may reuse a validated manifest projection.
 pub fn with_manifests(cache, worker : String, lib : String, action) =
   handle action() with
-    manifest_in(dir) resume k => k(chosen(dir))
+    manifest_in(dir) resume k => k(selected_manifest(dir))
     described(file) resume k => k(read_manifest(cache, worker, lib, file))
     settled(base, rel) resume k => k(physical(base, rel))
     written(file) resume k => k(text_of(file))
@@ -665,3 +683,18 @@ pub fn editable_manifest(home) =
   let Some(file) = manifest_in(home) else Err("missing project manifest")
   let _ = described(file)?
   Ok(file)
+
+-- | Validate an incoming release and every transitive pin before editing
+-- the project. Bare module tables are named by the signed index.
+pub fn release_inputs(home, cache, top : Need, runtime) =
+  let held = gathered([(home, false), (cache, true)], [top], [])
+  let wants = top :: concat_map(\(v : Vendored) -> v.bundle.needs, held)
+  let named = map(
+      \(v : Vendored) -> Package(v.bundle.name, v.digest, v.bundle.runtime, v.bundle.needs),
+      filter(described_itself, held),
+    )
+  let packages = append(named, aliases(wants, held, runtime))
+  let root = Package(home, "", runtime, [top])
+  match resolve(World(runtime, root :: packages)) of
+    Err(reason) => reject(explained(reason))
+    Ok(_) => held

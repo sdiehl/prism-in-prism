@@ -86,7 +86,7 @@ def generate(previous, lib, work, env):
     path = ROOT / "vendor/prelude.groups"
     seed.checked(path, seed.GROUPS)
     work.mkdir()
-    for name in ("Content", "Reports", "Refusal", "Store/Object", "Store/Tags", "Semantic/Group"):
+    for name in ("Common/Content", "Reports/Problem", "Common/Refusal", "Store/Object", "Store/Tags", "Semantic/Group"):
         local = work / (name + ".pr")
         local.parent.mkdir(exist_ok=True)
         shutil.copyfile(ROOT / "src" / (name + ".pr"), local)

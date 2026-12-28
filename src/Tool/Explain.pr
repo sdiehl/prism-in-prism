@@ -12,16 +12,16 @@ import Optimize.Graph (decision)
 import Optimize.Evidence (reason)
 import Data.Set (set_member)
 import Backend.Capture (unpack_report)
-import AllocationBody (action_body)
+import Lowered.AllocationBody (action_body)
 import Lowered (
   Entry, Action, Yield, Bind, Recycle, representation, UnknownWord
 )
-import Policy (Policy, level_name)
+import Driver.Policy (Policy, level_name)
 import Data.List (map, map_accum, filter)
 import Data.Foldable (find)
 import Data.String (str_join)
 import Json (encode, JStr, JInt, JNull, JArr, JObj, JBool)
-import Content (digest)
+import Common.Content (digest)
 
 fn read_profile(path) =
   if path == "" || not(file_exists(path)) then

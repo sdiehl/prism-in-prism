@@ -2,7 +2,7 @@
 -- A word of unknown provenance carries no callable or nominal type proof.
 import Lowered (..)
 import Ownership.Names (bindings)
-import Refusal (Refusal, reject, attempt)
+import Common.Refusal (Refusal, reject, attempt)
 import Data.Foldable (length, elem)
 import Data.Index (index_by)
 import Data.List (append, foldl, map)

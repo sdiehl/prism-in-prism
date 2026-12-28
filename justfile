@@ -89,6 +89,12 @@ fmt-check: stage0
 lint: stage0
     "{{compiler}}" lint src
 
+# Check all compiler unit tests with the installed self-hosted runner.
+[group('check')]
+[positional-arguments]
+self-test driver=(env("PRISM_HOST", "target/single/prism")) batch="12":
+    python3 scripts/successor_tests.py "$1" 1 1 --profile --batch-size "$2"
+
 # Run the unit tests, then compare the frontend with the reference compiler.
 [group('check')]
 test: build
@@ -228,6 +234,13 @@ wasm-test *browsers:
 wasm-runtime *flags:
     python3 scripts/wasm.py {{flags}}
 
+# On macOS arm64. Pass --keep DIR to bundle the Linux programs with a run.sh.
+# Cross-compile with `prism build --target`, then run x86-64 under Rosetta.
+[group('machine')]
+[positional-arguments]
+cross-check image="target/standalone" *options:
+    python3 tests/cross.py "$@"
+
 # Move a closure over loopback between two copies of the same executable.
 [group('machine')]
 [positional-arguments]
@@ -351,6 +364,12 @@ native-bootstrap: native-tools
 successor previous prefix="target/successor":
     python3 scripts/successor.py build "$1" "$2"
 
+# Accept a split installation or a standalone compiler file as the seed.
+[group('bootstrap')]
+[positional-arguments]
+single-successor previous prefix="target/single-successor":
+    python3 scripts/successor.py build --single "$1" "$2"
+
 # Check one commit in an exported tree and record the verdict.
 [group('bootstrap')]
 candidate *args:
@@ -381,6 +400,29 @@ compiler-scoreboard image output *args:
 [positional-arguments]
 native-profile scoreboard runtime output *args:
     python3 benches/native_profile.py "$@"
+
+# Build one relocatable executable using an existing bootstrap image.
+[group('build')]
+[positional-arguments]
+single-binary image="target/standalone" output="target/single/prism" *flags:
+    python3 scripts/single_binary.py "$@"
+
+# Reproduce the split bootstrap and unified executable, retaining release symbols.
+[group('build')]
+[positional-arguments]
+release-image image="target/standalone" qualification="target/llvm-o2" output="target/release-image":
+    python3 scripts/qualify_successor.py "$1" "$2" --levels 2 --backend-opt 2
+    python3 scripts/release_image.py "$2" "$3"
+    python3 scripts/archive.py "$3/image" "$3/dist"
+
+# Exercise the installed evaluator, diagnostics, documentation and solver (requires Z3).
+handover-test image="target/standalone":
+    python3 tests/diagnostics.py "{{image}}"
+    python3 tests/console.py "{{image}}"
+    python3 tests/execution_control.py "{{image}}"
+    python3 tests/cli_parity.py "{{image}}"
+    python3 tests/doc_examples.py "{{image}}"
+    python3 tests/verify.py "{{image}}"
 
 # Compare installed command snapshots and audit successful executions.
 surface image="target/standalone":

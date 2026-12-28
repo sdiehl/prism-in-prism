@@ -9,7 +9,7 @@ import Machine.Object (
   LoadOffset64, Mark, TableEntry, assemble
 )
 import Machine.ELF (AArch64, object_file)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Data.List (range, take, drop)
 
 let bank = Bank { first = 19, last = 28, temporaries = [] }

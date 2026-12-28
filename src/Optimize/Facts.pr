@@ -54,7 +54,10 @@ fn operand(f : Facts, v : Value) : Facts =
 pub fn immediate_node(n : CompNode) =
   match n of
     Return(_) | IntPrim(_, _, _) | FloatPrim(_, _, _) | Negate(_) => true
-    PrintInt(_) | PrintText(_) | Newline | Trap(_) | BuiltinCall(_, _) => true
+    PrintInt(
+      _
+    ) | PrintText(_) | Newline | DeferredFault(_) | Trap(_) | BuiltinCall(_, _) =>
+      true
     _ => false
 
 -- A thunk contributes uses, specialization sites and cleanup, but its
@@ -103,7 +106,7 @@ fn visit(f : Facts, c : Comp) : Facts =
           None => next
           Some(b) => visit({ next | finalizes = true }, b)
       foldl(\(acc, arm) -> visit(acc, arm.body), after, arms)
-    Newline => s
+    DeferredFault(_) | Newline => s
 
 -- | Recompute after every pass. Cloning can change both multiplicity and cost.
 pub fn inspect(body : Comp) : Facts =

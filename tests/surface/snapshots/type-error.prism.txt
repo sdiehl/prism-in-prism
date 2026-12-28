@@ -4,8 +4,13 @@ balance leaked
 stdout:
 
 stderr:
-frontend Proc.Exited(1) Mismatch.pr: error[E1022]: Mismatch.main: Solve.Mismatch("Bool", "Int") E1022 at bytes 18..22
-  --> Mismatch.pr:1:19
-1 | fn main() : Int = true
-  |                   ^^^^ here
-
+Mismatch.pr: error[E1022]: Mismatch.main: type mismatch: expected Int, got Bool
+  ╭─[ Mismatch.pr:1:19 ]
+1 │ fn main() : Int = true
+  │                   ──┬─
+  │                     ╰─ here
+  │             ─┬─
+  │              ╰─ expected here
+──╯
+note: The return annotation fixes the type of this expression.
+help: Change the expression or update the return type.

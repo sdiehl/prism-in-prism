@@ -1,6 +1,6 @@
 -- | Classify unsupported syntax and distinguish missing coverage from type errors.
 
-import Desugar (is_named)
+import Frontend.Desugar (is_named)
 import Syntax.Walk (expr_children)
 import Data.Foldable (any)
 import Data.List (..)
@@ -20,7 +20,6 @@ import Infer.Annotation (
 -- | Classify expression forms for coverage reporting.
 pub fn kind_of_expr(e : Expr) : String =
   match e of
-    EHole(_) => "hole"
     EPathUpdate(_, updates) =>
       match field_writes(updates) of
         None => "record-update-path"
@@ -54,7 +53,9 @@ fn first_unsupported(sp : Sp(Expr)) : Option((String, Span, String)) =
 
 fn first_unsupported_supported(e : Expr) : Option((String, Span, String)) =
   match e of
-    EBreak | EContinue | EInt(
+    EHole(
+      _
+    ) | EBreak | EContinue | EInt(
       _,
       _
     ) | EFloat(

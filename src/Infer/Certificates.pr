@@ -5,9 +5,9 @@ import Syntax.Walk (expr_children)
 import Infer.Scoped (pattern_binders)
 import Infer.Declaration (components)
 import Data.Foldable (any, elem, length)
-import Resolve (ModuleSource, Names)
+import Frontend.Resolve (ModuleSource, Names)
 import Infer.Environment (CtorInfo)
-import Reports (Problem, located)
+import Reports.Problem (Problem, located)
 import Data.List (..)
 import Data.String (starts_with, str_slice)
 import Data.Map (map_from_list, map_lookup, map_to_list)
@@ -15,7 +15,6 @@ import Data.Maybe (unwrap_or)
 
 type Claims = Claims {
   defs: Map(String, Decl),
-  imported: Map(String, Int),
   immediates: List(String),
   erased: List(String),
   constructors: List(String),
@@ -128,8 +127,7 @@ fn charge(c : Claims, n : String, limit : Int) =
   else
     match global_decl(c, n) of
       Some(d) if certified(d) => allowance(d)
-      Some(_) => limit + 1
-      None => unwrap_or(limit + 1, map_lookup(n, c.imported))
+      _ => limit + 1
 
 fn immediate(e : Sp(Expr)) =
   match e.node of
@@ -316,35 +314,25 @@ fn constructors(i : Item, erased : Bool) =
     IData { nt = nt, ctors = cs, .. } if nt == erased => map(\(x) -> x.name, cs)
     _ => []
 
--- Import only declared costs under unambiguous resolved names. A callee's
--- body belongs to its own lexical environment.
-fn declared_costs(m : ModuleSource) =
-  concat_map(
-      \(i) -> match i of { IDecl { decl = d, .. } if certified(d) => [("{m.path}.{d.name}", allowance(d))], _ => [] },
-      m.items,
+-- Use the same lexical names as the resolver. A qualified reference
+-- and an explicitly opened reference must see the same certificate.
+fn imported_decls(scope : Names, modules : List(ModuleSource)) =
+  let pairs = concat_map(
+      \(m : ModuleSource) -> concat_map(\(i) -> match i of { IDecl { decl = d, .. } => [("{m.path}.{d.name}", d)], _ => [] }, m.items),
+      modules,
     )
+  let table = map_from_list(pairs)
+  let opened =
+    concat_map(\(p) -> opened_decl(table, p), map_to_list(scope.opened))
+  append(pairs, opened)
 
-fn select_cost(
-  scope : Names,
-  costs : Map(String, Int),
-  pair : (String, Option(String))
-) =
-  let (n, symbol) = pair
-  match symbol of
-    Some(key) if map_lookup(n, scope.own) == None =>
-      match map_lookup(key, costs) of
-        Some(cost) => [(n, cost)]
+fn opened_decl(table : Map(String, Decl), p : (String, Option(String))) =
+  match snd(p) of
+    Some(key) =>
+      match map_lookup(key, table) of
+        Some(d) => [(fst(p), d)]
         None => []
-    _ => []
-
-fn import_costs(scope : Names, modules : List(ModuleSource)) =
-  let costs = map_from_list(concat_map(declared_costs, modules))
-  map_from_list(
-      concat_map(
-          \(p) -> select_cost(scope, costs, p),
-          map_to_list(scope.opened),
-        ),
-    )
+    None => []
 
 -- | Check each recursive group with lexical shadowing at every binder.
 pub fn certificate_faults(
@@ -359,8 +347,12 @@ pub fn certificate_faults(
   else
     let world =
       Claims {
-        defs = map_from_list(map(\(p) -> (fst(p).name, fst(p)), ds)),
-        imported = import_costs(scope, modules),
+        defs = map_from_list(
+            append(
+                imported_decls(scope, modules),
+                map(\(p) -> (fst(p).name, fst(p)), ds),
+              ),
+          ),
         immediates = concat_map(
             \(p) -> if snd(p) && immediate(fst(p).body) then [fst(p).name] else [],
             ds,

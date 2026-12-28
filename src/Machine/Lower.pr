@@ -11,7 +11,7 @@ import Backend.Mangle (
 )
 import Ownership.Borrow (Loans)
 import Optimize.Graph (Proof, decision, Allowed)
-import Refusal (Refusal, reject, attempt)
+import Common.Refusal (Refusal, reject, attempt)
 import Runtime.Primitive (
   select_primitive, CallWords, CallSmall, CallDouble, RandomWord, CountWord,
   NegDouble, ToInteger, TowardZero, Downward, Upward, MathFunction, Unsupported

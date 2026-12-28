@@ -72,7 +72,7 @@ def frontend(command, path):
 
 
 def classify(reason):
-    if "Solve.Mismatch" in reason:
+    if "type mismatch:" in reason or "Solve.Mismatch" in reason:
         return "type mismatch"
     if reason.startswith(INVALID):
         return INVALID + reason.split()[4].split("(")[0].removeprefix("Core.")

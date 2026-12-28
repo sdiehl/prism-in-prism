@@ -4,6 +4,7 @@ import Execution.LegacyTrace (
   encode_trace, decode_trace, bound_result
 )
 import Data.List (map, filter)
+import Data.Foldable (length)
 import Data.String (str_join, str_repeat)
 import Test (expect_equal)
 

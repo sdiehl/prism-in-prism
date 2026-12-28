@@ -1,6 +1,8 @@
 """Build just the C libraries, without invoking Cargo or the Rust compiler."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,9 +13,15 @@ import seed
 
 RUNTIME = OUT / "runtime-libs"
 CC = os.environ.get("PRISM_CC", "clang")
+# The targets of `prism build --target`: C driver and platform.
+CROSS = {
+    "x86_64-linux-gnu": (("zig", "cc", "-target", "x86_64-linux-gnu.2.39"), "linux"),
+    "aarch64-linux-gnu": (("zig", "cc", "-target", "aarch64-linux-gnu.2.39"), "linux"),
+    "x86_64-apple-macosx13": ((CC, "--target=x86_64-apple-macosx13"), "darwin"),
+}
 
 
-def libraries(dest=RUNTIME, *, source=None):
+def libraries(dest=RUNTIME, *, source=None, cc=(CC,), system=sys.platform):
     shim = None
     dest.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=dest) as tmp:
@@ -28,7 +36,8 @@ def libraries(dest=RUNTIME, *, source=None):
         def archive(name, units, flags, shared=()):
             def compile_unit(source):
                 obj = work / (source.stem + ".o")
-                subprocess.run([CC, "-O2", "-ffp-contract=off", *flags,
+                sections = ["-ffunction-sections", "-fdata-sections"] if system == "linux" else []
+                subprocess.run([*cc, "-O2", "-ffp-contract=off", *sections, *flags,
                                 "-c", source, "-o", obj], check=True)
                 return obj
 
@@ -65,6 +74,17 @@ def libraries(dest=RUNTIME, *, source=None):
     return shim
 
 
+def cross_libraries(runtime, triple):
+    """Add one target beside the host libraries, where `prism build --target` looks."""
+    cc, system = CROSS[triple]
+    dest = runtime / triple
+    dest.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=runtime) as tmp:
+        libraries(Path(tmp), cc=cc, system=system)
+        for name in ("libprism_rt.a", "libprism_libm.a", "LICENSE.linenoise"):
+            (Path(tmp) / name).replace(dest / name)
+
+
 def install_tools(image, source, env):
     """Install the POSIX store adapter and build the REPL with the new compiler."""
     lock = Path(source).parent / "prism.lock"
@@ -77,6 +97,7 @@ def install_tools(image, source, env):
         project = Path(tmp)
         shutil.copytree(source, project / "src")
         shutil.copyfile(terminal / "Interactive.pr", project / "src/Interactive.pr")
+        shutil.copyfile(terminal / "FirstEdit.pr", project / "src/FirstEdit.pr")
         # Keep the temporary sources out of any enclosing development package.
         shutil.copyfile(terminal / "prism.pr", project / "prism.pr")
         tools = image / "bin"
@@ -88,4 +109,12 @@ def install_tools(image, source, env):
 
 
 if __name__ == "__main__":
-    libraries()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", action="append", choices=CROSS, default=[],
+                        help="add this target to an existing runtime directory (repeatable)")
+    parser.add_argument("runtime", nargs="?", type=Path, default=RUNTIME)
+    args = parser.parse_args()
+    for triple in args.target:
+        cross_libraries(args.runtime, triple)
+    if not args.target:
+        libraries(args.runtime)

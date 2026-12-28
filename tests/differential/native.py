@@ -143,7 +143,7 @@ def fingerprint(compiler):
     digest.update(version)
     digest.update(platform.platform().encode())
     digest.update(json.dumps(sorted(BUILD_ENV.items())).encode())
-    files = [compiler, Path(__file__), ROOT / "src/Refusal.pr", ROOT / "src/Reports.pr", ROOT / "prism.pr"]
+    files = [compiler, Path(__file__), ROOT / "src/Common/Refusal.pr", ROOT / "src/Reports/Problem.pr", ROOT / "prism.pr"]
     for root in (ROOT / "fixtures", RUST / "lib", RUST / "runtime"):
         files.extend(sorted(p for p in root.rglob("*") if p.is_file()))
     for path in files:

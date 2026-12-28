@@ -1,7 +1,7 @@
 -- | Publish checked definition generations for store refresh and patch commit.
 import Semantic.Namespace (Artifact)
 import Store.Transaction (snapshot)
-import Refusal (reject)
+import Common.Refusal (reject)
 import Data.Map (map_from_list, map_to_list, map_lookup)
 import Data.Set (set_from_list, set_to_list)
 import Data.Graph (graph_reverse)

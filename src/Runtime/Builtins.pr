@@ -337,6 +337,14 @@ fn builtins7() : List((String, Builtin)) =
         ),
       call("System", "prism_system", [PassWord], true, false),
       call(
+          "TerminalBegin",
+          "prism_terminal_begin",
+          [PassWord, PassWord],
+          true,
+          false,
+        ),
+      call("TerminalFinish", "prism_terminal_finish", [Untag], false, false),
+      call(
           "TerminalRead",
           "prism_terminal_read",
           [PassWord, PassWord],

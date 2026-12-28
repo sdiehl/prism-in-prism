@@ -2,9 +2,22 @@
 
 from collections import Counter
 from pathlib import Path
-from shutil import copytree
+from shutil import copyfile, copytree
+import json
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+
+
+def reference(phase, path):
+    # Surface parsing depends only on these bytes. Avoid resolving the
+    # compiler package and evaluating its manifest once per source file.
+    if phase == "surface-syntax":
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / path.name
+            source.write_bytes(path.read_bytes())
+            return json.loads(subprocess.check_output([sys.argv[1], "dump", phase, source]))
+    return json.loads(subprocess.check_output([sys.argv[1], "dump", phase, path]))
 
 
 def stage_sources(dest):
@@ -13,8 +26,15 @@ def stage_sources(dest):
     try:
         from build import stage
         stage(dest)
+        copyfile(Path(__file__).with_name("CoreWire.pr"), dest / "CoreWire.pr")
     finally:
         sys.path.pop(0)
+
+
+# The successor generates a pair of walkers per reachable field shape.
+# Pin the two derivations independently of the worker's own inventory.
+PLATE_SHAPES = {("Core", "Comp"): 9, ("Lowered", "Action"): 3}
+DERIVED_ORIGIN = 1 << 30
 
 
 def inventory(entry, lib, reference, schemes=None):
@@ -22,6 +42,7 @@ def inventory(entry, lib, reference, schemes=None):
     modules = set()
     bodies = Counter()
     headers = Counter()
+    generated = Counter()
     while pending:
         owner, path = pending.pop()
         if owner in modules:
@@ -42,10 +63,23 @@ def inventory(entry, lib, reference, schemes=None):
                     schemes[owner + '.' + item['name']] += 1
             else:
                 headers[key] += 1
+            if kind == "data":
+                for derive in item.get("deriving", []):
+                    if derive["name"] != "Plate":
+                        continue
+                    name = item["name"]
+                    instance = "plate" + name
+                    headers[owner, instance, derive["span"][0]] += 1
+                    for method in ("children", "rebuild"):
+                        generated[owner, instance + "." + method] += 1
+                    generated[owner, "plate_take_" + name] += 1
+                    for index in range(PLATE_SHAPES[owner, name]):
+                        for role in ("kids", "fill"):
+                            generated[owner, f"plate_{role}_{name}_{index}"] += 1
             if kind == "instance":
                 for method in item["methods"]:
                     bodies[owner, item["name"] + "." + method["name"], method["span"][0]] += 1
-    return modules, bodies, headers
+    return modules, bodies, headers, generated
 
 
 def check_report(run, reference, entry, lib):
@@ -55,7 +89,7 @@ def check_report(run, reference, entry, lib):
         raise AssertionError(result)
     again = run(*arguments)
     assert (again.returncode, again.stdout, again.stderr) == (result.returncode, result.stdout, result.stderr)
-    modules, expected, expected_headers = inventory(entry, lib, reference)
+    modules, expected, expected_headers, generated = inventory(entry, lib, reference)
     details, _, _, summary = result.stdout.strip().split("\n\n")
     actual, headers = Counter(), Counter()
     counts = {name: Counter() for name in modules}
@@ -67,9 +101,13 @@ def check_report(run, reference, entry, lib):
         assert status in {"checked", "rejected", "skipped", "error"}, line
         if status != "checked":
             assert any(reason), line
-        if status != "error":
+        if status != "error" and int(offset) >= DERIVED_ORIGIN:
+            assert status == "checked", line
+            generated[owner, name] -= 1
+        elif status != "error":
             actual[owner, name, int(offset)] += 1
         counts[owner][status] += 1
+    assert not any(generated.values()), generated
     assert actual == expected, (expected - actual, actual - expected)
     assert headers == expected_headers, (expected_headers - headers, headers - expected_headers)
     totals = sum(counts.values(), Counter())
@@ -84,7 +122,7 @@ def check_report(run, reference, entry, lib):
     assert not counts, counts
     incomplete = totals["rejected"] + totals["skipped"] + totals["error"] > 0
     assert result.returncode == int(incomplete), result.returncode
-    print(f"{entry.name}: accounted for {sum(actual.values())} bodies in {len(modules)} modules")
+    print(f"{entry.name}: accounted for {sum(totals.values())} bodies in {len(modules)} modules")
     return result
 
 
@@ -172,10 +210,10 @@ def check_coverage(run, reference):
             parsed = run("parse", "--lib", lib, entry)
             summaries = report.stdout.strip().split("\n\n")[-1].splitlines()
             assert parsed.returncode == 0 and parsed.stdout == f"{len(summaries)-2} modules\n"
-        with (folder / "src/Lexer.pr").open("a") as lexer:
+        with (folder / "src/Frontend/Lexer.pr").open("a") as lexer:
             lexer.write("\nfn invalid_dependency() : Bool = 42\n")
         broken = run("coverage", "--lib", lib, folder / "src/Main.pr")
         assert broken.returncode == 1 and any(
-            line.startswith("Lexer\tinvalid_dependency\t") and "\trejected\t" in line
+            line.startswith("Frontend.Lexer\tinvalid_dependency\t") and "\trejected\t" in line
             for line in broken.stdout.splitlines()
         ), broken.stderr

@@ -7,9 +7,18 @@ from tempfile import TemporaryDirectory
 
 
 def read_index(image, source):
-    output = subprocess.check_output([
-        image / "bin/frontend", "semantic-index", "--lib", image / "lib", source,
-    ], text=True)
+    worker = image / "bin/frontend"
+    if worker.is_file():
+        output = subprocess.check_output([
+            worker, "semantic-index", "--lib", image / "lib", source,
+        ], text=True)
+    else:
+        # Invoke the same private worker role used by the bootstrap driver.
+        with TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "bin/frontend"
+            worker.parent.mkdir()
+            worker.symlink_to((image / "bin/prism").resolve())
+            output = subprocess.check_output([worker, "semantic-index", source], text=True)
     header, *lines = output.splitlines()
     schema, root = header.split("\t")
     assert schema == "prism.core-index/1" and re.fullmatch("[0-9a-f]{64}", root)

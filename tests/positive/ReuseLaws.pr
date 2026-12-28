@@ -3,7 +3,7 @@ import Ownership.Reuse (reuse)
 import Ownership.Balance (balanced)
 import Ownership.Borrow (Loans)
 import Data.Map (map_empty)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Test (expect_equal)
 
 -- A decision tree can test the same local twice. The inner nullary arm

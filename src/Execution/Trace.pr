@@ -1,22 +1,31 @@
 -- | A trace contains operation results, not raw terminal bytes. No host
 -- service is consulted, even when a requested input is missing.
 import Data.List (reverse)
+import Data.Foldable (any, elem)
 
--- | A single observed result for a line or integer read.
-pub type Input = LineInput(String) | IntegerInput(Int) deriving (Eq, Show)
+-- | A pinned console input or a host reply.
+pub type Input
+  = LineInput(String)
+  | IntegerInput(Int)
+  | HostInput(String)
+  deriving (Eq, Show)
 
--- | The only operations accepted by the pinned console.
+-- | A request to the external observation cursor.
 pub type ConsoleRequest
   = NextLine
   | NextInteger
+  | HostRequest(String, List(String))
   | Stdout(String)
+  | BreakLine
   | Stderr(String)
   deriving (Eq, Show)
 
 -- | Stream events in guest execution order.
 pub type Event
   = Consumed(Input)
+  | Answered(String, List(String), String)
   | Written(String)
+  | PrintedBreak
   | Diagnostic(String)
   deriving (Eq, Show)
 
@@ -44,6 +53,8 @@ pub fn advance_trace(
 ) : Result((Option(Input), Cursor), Mismatch) =
   let Cursor(rest, events) = cursor
   match request of
+    BreakLine => Ok((None, Cursor(rest, Written("\n") :: events)))
+    Stdout(s) if s == "\n" => Ok((None, Cursor(rest, PrintedBreak :: events)))
     Stdout(s) => Ok((None, Cursor(rest, Written(s) :: events)))
     Stderr(s) => Ok((None, Cursor(rest, Diagnostic(s) :: events)))
     _ =>
@@ -51,4 +62,41 @@ pub fn advance_trace(
       match (request, x) of
         (NextLine, LineInput(_)) | (NextInteger, IntegerInput(_)) =>
           Ok((Some(x), Cursor(xs, Consumed(x) :: events)))
+        (HostRequest(op, args), HostInput(value)) =>
+          Ok((Some(x), Cursor(xs, Answered(op, args, value) :: events)))
         _ => Err(Unexpected(request, x))
+
+let labels =
+  [
+      ("ReadFile", "FileSystem.read_file"),
+      ("ReadBytesFile", "FileSystem.read_file_bytes"),
+      ("FileExists", "FileSystem.file_exists"),
+      ("WriteFile", "FileSystem.write_file"),
+      ("WriteBytesFile", "FileSystem.write_bytes"),
+      ("AppendFile", "FileSystem.append_file"),
+      ("RemoveFile", "FileSystem.remove_file"),
+      ("Arg", "Env.arg"),
+      ("ArgsCount", "Env.args_count"),
+      ("Getenv", "Env.getenv"),
+      ("Rand", "Random.rand"),
+      ("Entropy", "Entropy.read"),
+      ("WallNow", "Clock.wall_now"),
+      ("MonoNow", "Clock.mono_now"),
+    ]
+
+-- | Stable observation labels shared by named cuts and the replay cursor.
+pub fn host_label(name) =
+  match assoc_get(labels, name) of
+    Some(s) => s
+    None => ""
+
+-- | Reject an unknown cut before allowing any external interaction.
+pub fn capability_label(label) =
+  elem(label, [
+      "Console.print",
+      "Console.newline",
+      "Console.eprint",
+      "Console.read_line",
+      "Console.read_int",
+    ])
+    || any(\(pair) -> snd(pair) == label, labels)

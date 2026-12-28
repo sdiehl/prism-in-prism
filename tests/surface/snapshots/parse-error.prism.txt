@@ -4,5 +4,9 @@ balance leaked
 stdout:
 
 stderr:
-frontend Proc.Exited(1) Broken.pr: E7100 at bytes 9..10
-
+Broken.pr: error[E7100]: expected one of ident, uid, qual, int, float, char, true, false, -, [, (, ), borrow, found =
+  ╭─[ Broken.pr:1:10 ]
+1 │ fn main( = 1
+  │          ┬
+  │          ╰─ here
+──╯

@@ -39,11 +39,11 @@ run "$work/original" --primitives >"$work/names"
 run prism test
 
 # Exercise a reachable dependency in the rebuilt binary and the test runner.
-module=src/Primitives.pr
+module=src/Runtime/Primitives.pr
 cp "$module" "$work/original.pr"
 sed 's/^      "Arena\.Cell",/      "Arena.Probe",/' "$work/original.pr" >"$module"
 cat >tests/positive/ReleaseProbe.pr <<'PRISM'
-import Primitives (primitive_names)
+import Runtime.Primitives (primitive_names)
 import Test (expect_equal)
 
 test fn edited_primitive_is_visible() =
@@ -71,7 +71,7 @@ fi
 cat "$work/diagnostic"
 test ! -s "$work/out"
 test ! -e a.out
-grep -Fq 'Primitives.primitive_names' "$work/diagnostic"
+grep -Fq 'Runtime.Primitives.primitive_names' "$work/diagnostic"
 grep -Fq "E1022 at bytes $offset..$((offset + 2))" "$work/diagnostic"
 
 mv "$work/original.pr" "$module"

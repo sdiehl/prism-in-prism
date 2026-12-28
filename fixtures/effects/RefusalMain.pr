@@ -1,4 +1,4 @@
-import Refusal (Refusal, attempt, reject)
+import Common.Refusal (Refusal, attempt, reject)
 
 fn failing() : Int ! {Refusal} = reject("bad")
 

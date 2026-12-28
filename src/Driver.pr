@@ -1,5 +1,5 @@
 -- | Compile one linked program using the Prism frontend and LLVM emitter.
-import Worker (load)
+import Driver.Worker (load)
 import Backend.Pipeline (emit_native_ir, link_ir)
 import Backend.Capture (capture, unpack_report)
 

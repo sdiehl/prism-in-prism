@@ -3,7 +3,7 @@
 -- target. The only backward transfer is Recur, to a loop around them all.
 -- lint: allow(L0106)
 import Machine.IR (..)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Data.List (foldl, map, filter, zip, range)
 import Data.Foldable (length)
 import Data.Map (map_from_list, map_lookup)

@@ -6,7 +6,7 @@ import Lower.Terms (
 )
 import Lower.Drive (done, jump, chain, pending, push, layouts)
 import Lower.Verify (verify)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Test (expect_equal)
 
 fn verdict(body, direct_names) =

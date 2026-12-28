@@ -269,6 +269,15 @@ pub fn finish_body(
   ctors : List(CtorInfo)
 ) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   let _defaults = map(default_int, evidence)
+  finish_defaulted(seed, evidence, env, record, ctors)
+
+fn finish_defaulted(
+  seed : Seed,
+  evidence : List(Evidence),
+  env : List(EnvEntry),
+  record : Bool,
+  ctors : List(CtorInfo)
+) : Inferred ! {Solve(Sol), TcFail, Fresh} =
   let decl = seed.decl
   let annotation = seed.annotation
   let ambient = seed.ambient
@@ -397,9 +406,11 @@ fn check_declared_row(
             never tc_abort(err) =>
               match err of
                 RowMismatch(a, b) if promised /= None =>
-                  let names = map(\(l) -> l.name, allowed.labels)
-                  let extra =
-                    filter(\(l) -> not(elem(l.name, names)), actual.labels)
+                  let allowed_names = map(\(l) -> l.name, allowed.labels)
+                  let extra = filter(
+                      \(l) -> not(elem(l.name, allowed_names)),
+                      actual.labels,
+                    )
                   match effect_site(evidence, extra) of
                     Some(at) => tc_fail(RowMismatchAt(at.lo, at.hi, a, b))
                     None => tc_fail(err)
@@ -570,13 +581,15 @@ fn group_decls(
 fn infer_component(
   group : List((Decl, Bool)),
   env : List(EnvEntry),
-  ctors : Constructors
+  ctors : Constructors,
+  record : Bool
 ) : List((String, Inferred)) ! {Solve(Sol), TcFail, Fresh} =
-  infer_group(
+  infer_group_nodes(
       map(
           \(p) -> SourceDecl { decl = fst(p), constant = snd(p), scope = env, ctors = ctors, display = None },
           group,
         ),
+      record,
     )
 
 -- | Infer mutually recursive declarations together.
@@ -595,6 +608,9 @@ pub fn infer_group_nodes(
       \(p) -> check_body(fst(p), append(recursive, Cons(BClosed, snd(p).scope)), snd(p).ctors, record),
       pairs,
     )
+  -- A numeric use in a sibling can still constrain a shared parameter.
+  -- Commit every default before quantifying any member of this component.
+  let _defaults = map(\(events) -> map(default_int, events), checked)
   map(
       \(p) -> finish_input(fst(fst(p)), snd(fst(p)), snd(p), record),
       zip(pairs, checked),
@@ -608,30 +624,37 @@ fn finish_input(
 ) : (String, Inferred) ! {Solve(Sol), TcFail, Fresh} =
   (
       seed.decl.name,
-      finish_body(seed, evidence, input.scope, record, input.ctors.ordered),
+      finish_defaulted(
+          seed,
+          evidence,
+          input.scope,
+          record,
+          input.ctors.ordered,
+        ),
     )
 
 -- | Check declaration groups in dependency order.
 pub fn check_components(groups, env, ctors) =
-  check_groups(groups, env, index_ctors(ctors))
+  check_groups(groups, env, index_ctors(ctors), false)
 
 fn check_groups(
   groups : List(List((Decl, Bool))),
   env : List(EnvEntry),
-  ctors : Constructors
+  ctors : Constructors,
+  record : Bool
 ) : List((String, Result(Inferred, TcError))) ! {Fresh} =
   match groups of
     [] => []
     group :: rest =>
       let eligible = filter(can_check, group)
-      match run_tc(\() -> infer_component(eligible, env, ctors)) of
+      match (run_tc(\() -> infer_component(eligible, env, ctors, record))) of
         Err(err) =>
           let failures = map(\(p) -> (fst(p).name, Err(err)), eligible)
-          append(failures, check_groups(rest, env, ctors))
+          append(failures, check_groups(rest, env, ctors, record))
         Ok(done) =>
           let next = foldl(\(acc, p) -> publish(fst(p), snd(p), acc), env, done)
           let entries = map(\(p) -> (fst(p), Ok(snd(p))), done)
-          append(entries, check_groups(rest, next, ctors))
+          append(entries, check_groups(rest, next, ctors, record))
 
 -- | A declaration paired with the scope in which to check it.
 pub type SourceDecl = SourceDecl {
@@ -648,7 +671,16 @@ pub fn support_solutions(
   ctors : List(CtorInfo),
   base : List(EnvEntry)
 ) : List((String, Result(Inferred, TcError))) ! {Fresh} =
-  check_components(components(decls), indexed_globals(base), ctors)
+  support_nodes(decls, ctors, base, false)
+
+-- | Retain expression types only when requested by the library reference.
+pub fn support_nodes(decls, ctors, base, record) =
+  check_groups(
+      components(decls),
+      indexed_globals(base),
+      index_ctors(ctors),
+      record,
+    )
 
 -- | Extend the environment with a successfully inferred scheme.
 pub fn publish_solution(

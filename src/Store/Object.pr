@@ -2,10 +2,10 @@
 -- positions distinct from semantic component classes. Reject unsupported
 -- node kinds instead of trusting a digest embedded in an object.
 import Control.State (State, get, put, run_state, eval_state)
-import Refusal (Refusal, reject, attempt)
+import Common.Refusal (Refusal, reject, attempt)
 import Wire (Bytes, bytes_of_buf, wire_tag, bytes_buf)
 import Data.Bytes (bytes_length, bytes_index, bytes_slice, bytes_to_string)
-import Content (framed)
+import Common.Content (framed)
 import Semantic.Group (GroupMember, addresses, group_scheme)
 import Data.List (..)
 import Data.Foldable (length)
@@ -442,6 +442,10 @@ fn computation_parts(t : Table, tag : Int) =
     n if n == apply_tag => Text("<App>") :: comp(t, 0) :: vector(t)
     n if n == conditional_tag =>
       [Text("<If>"), operand(t), comp(t, 0), comp(t, 0)]
+    _ => operation_parts(t, tag)
+
+fn operation_parts(t : Table, tag : Int) =
+  match tag of
     n if n == primitive_tag =>
       let Some(op) = nth(number(), prims) else reject("invalid primitive")
       [Text("<Prim>{framed(op)}"), operand(t), operand(t)]
@@ -454,6 +458,10 @@ fn computation_parts(t : Table, tag : Int) =
       Text("<Case>") :: operand(t) :: Text("\{") :: arms(t, bounded(max_fields))
     n if n == unary_tag =>
       [Text("<FloatBuiltin>{framed(token(float_tags))}"), operand(t)]
+    _ => effect_parts(t, tag)
+
+fn effect_parts(t : Table, tag : Int) =
+  match tag of
     n if n == perform_tag =>
       Text("<Do>") :: Operation(string_field()) :: vector(t)
     n if n == handler_tag => read_handler(t, false)
@@ -748,13 +756,13 @@ pub fn lineage_claim_of(bytes, subject) =
     eval_state(Cursor { bytes = bytes, pos = 0, fields = None }) fn
       read_certificate(subject)
 
--- | Only a completed rehash can issue a lineage claim.
-pub fn lineage_bytes(subject, compiler, rows : List((String, String))) =
+-- | Distinguish a completed rehash from an independently replayed run.
+pub fn lineage_bytes(subject, compiler, replayed, rows : List((String, String))) =
   let header = [
       text_field(scheme),
       integer_field(certificate_kind),
       text_field(subject),
-      integer_field(lineage_claim),
+      integer_field(if replayed then replay_claim else lineage_claim),
       text_field(scheme),
       text_field(compiler),
       integer_field(length(rows)),

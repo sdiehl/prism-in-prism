@@ -968,3 +968,19 @@ test fn generated_solutions_never_export_local_binders() =
   match (quickcheck(gen_one_of(0, [1, 2, 3, 4, 5, 6, 7, 8]), prop_scope)) of
     Passed(_) => ()
     Failed(_, _, _, _) => fail()
+
+test fn public_types_hide_independent_effect_tails() =
+  let io = row_open([label0("IO")], TailMeta(900))
+  expect_equal(
+      "() -> Unit ! \{IO\}",
+      show_vty(VThunk(CFun([], CRet(VUnit, io)))),
+    )
+  let shared = row_open([], TailMeta(901))
+  let callback = VThunk(CFun([VMeta(42)], CRet(VInt, shared)))
+  let apply = VThunk(CFun([callback], CRet(VInt, shared)))
+  expect_equal("((a) -> Int ! \{| e0\}) -> Int ! \{| e0\}", show_vty(apply))
+
+test fn signature_constraints_share_variable_names() =
+  let body = VTuple([VMeta(23), VMeta(9)])
+  let scheme = Scheme { tyvars = [], rowvars = [], body = body }
+  expect_equal("(a, b) given Eq(b)", show_signature(scheme, [("Eq", VMeta(9))]))

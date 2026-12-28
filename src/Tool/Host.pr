@@ -1,4 +1,5 @@
 -- | Host utilities are always invoked with literal argv, never a shell command.
+import Reports.Process (failure)
 import Proc (Command, command, run_proc, collect, text, check)
 import Toolchain (locate, describe)
 import Shell (search_path)
@@ -30,6 +31,12 @@ pub fn c_compiler() : Result(String, String) =
     Ok(p) => Ok(path_str(p))
     Err(e) => Err(describe(e))
 
+-- | An unconfigured program on the search path.
+pub fn search_tool(name : String) : Result(String, String) =
+  match locate(name, "", [name], search_path(getenv("PATH"))) of
+    Ok(p) => Ok(path_str(p))
+    Err(e) => Err(describe(e))
+
 -- | Run a child and retain diagnostics on failure.
 pub fn run(cmd : Command) =
   let output = run_proc(\() -> collect(cmd))
@@ -40,8 +47,8 @@ pub fn run(cmd : Command) =
         None => Err("invalid output from {cmd.program}")
     Err(status) =>
       match text(output.err) of
-        Some(s) => Err("{cmd.program} {show(status)} {s}")
-        None => Err("{cmd.program} {show(status)}")
+        Some(s) => Err("{failure(cmd.program, status)} {s}")
+        None => Err(failure(cmd.program, status))
 
 -- | Invoke a host tool by absolute path.
 pub fn utility(program, arguments) = run(command(program, arguments))

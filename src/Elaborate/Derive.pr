@@ -5,7 +5,7 @@ import Core (..)
 import Elaborate.Traverse (Traversal, traversal)
 import Data.List (..)
 import Data.Foldable (any, elem, length)
-import Deriving (display_span)
+import Frontend.Deriving (display_span)
 import Elaborate.Build (
   comp, bind_result, operands, pure_bool, pure_int, pure_text
 )
@@ -15,7 +15,7 @@ import Elaborate.Dictionary (
   join_parts, delimited, invoke
 )
 import Infer.Module (derive_classes)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
 

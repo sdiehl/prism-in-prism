@@ -5,7 +5,7 @@ import Optimize.Graph (Missing)
 import Lower.Drive (done, jump)
 import Lower.Steps (finish)
 import Lower.Terms (bound, ref, Term)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 
 -- | A word is a source result. A step is a command for the trampoline.
 pub type ResultForm = WordResult | StepResult deriving (Eq, Show)

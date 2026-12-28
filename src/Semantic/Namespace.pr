@@ -1,7 +1,7 @@
 -- | The worker emits only closed project functions. Rebuild the complete
 -- kind-tagged namespace from those and the implicit library.
 import Semantic.Prelude (implicit_rows)
-import Content (digest, framed)
+import Common.Content (digest, framed)
 import Store.Object (decode_definition, scheme)
 import Data.Bytes (hex_decode)
 import Wire (bytes_buf)
@@ -12,7 +12,7 @@ import Data.List (map, append, filter, concat_map, nth, partition)
 import Data.Foldable (length)
 import Data.Char (is_alnum)
 import Data.String (starts_with, ends_with, str_slice, split, str_join)
-import Refusal (reject, or_reject)
+import Common.Refusal (reject, or_reject)
 
 let newline = 10
 

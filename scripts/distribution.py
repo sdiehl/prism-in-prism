@@ -18,7 +18,12 @@ def assemble(prefix):
     prefix.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=prefix.parent) as tmp:
         work = Path(tmp)
-        src = ROOT / "src"
+        project = work / "project"
+        src = project / "src"
+        shutil.copytree(ROOT / "src", src)
+        for name in ("prism.pr", "prism.lock"):
+            shutil.copyfile(ROOT / name, project / name)
+        shutil.copytree(ROOT / "vendor", project / "vendor")
         image = work / "image"
         tools = image / "bin"
         tools.mkdir(parents=True)

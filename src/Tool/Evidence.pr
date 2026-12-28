@@ -8,7 +8,7 @@ import Data.Maybe (unwrap_or)
 import Data.String (trim)
 import Tool.Host (setting, utility)
 import Json (Json, JArr, JObj, JInt, JStr, JNull, decode, encode, json_children)
-import Content (digest)
+import Common.Content (digest)
 
 -- | A missing measurement stays absent in a report.
 pub fn field(doc, key) =

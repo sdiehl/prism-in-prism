@@ -24,6 +24,10 @@ pub fn select_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
     [] if op == "PrintNl" => (CallWords("prism_print_nl", xs), None)
     [] if op == "ReadInt" => (CallWords("prism_prim_read_int", xs), None)
     [] if op == "ReadLine" => (CallWords("prism_prim_read_line", xs), None)
+    _ => output_primitive(op, xs)
+
+fn output_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
+  match xs of
     [x] if op == "Print" || op == "PrintS" =>
       (CallWords("prism_print_int", xs), Some(x))
     [x] if op == "PrintF" => (CallDouble("prism_print_float", x), Some(x))
@@ -33,6 +37,10 @@ pub fn select_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
     [_] if op == "RefNew" => (CallWords("prism_ref_new", xs), None)
     [x] if op == "RefGet" => (CallWords("prism_ref_get", xs), Some(x))
     [cell, _] if op == "RefSet" => (CallWords("prism_ref_set", xs), Some(cell))
+    _ => numeric_primitive(op, xs)
+
+fn numeric_primitive(op : String, xs : List(a)) : (Step(a), Option(a)) =
+  match xs of
     [x] if op == "ToFloat" => (CallWords("prism_int_to_float", xs), Some(x))
     [x] if op == "Truncate" => (ToInteger(TowardZero, x), Some(x))
     [x] if op == "FloorToInt" => (ToInteger(Downward, x), Some(x))

@@ -1,8 +1,8 @@
 -- | Keep source-bearing errors which would otherwise be lost when a
 -- pattern, named argument or derivation expands into ordinary declarations.
 import Infer.Module (structural_class)
-import Deriving (written_class)
-import Reports (Problem, located)
+import Frontend.Deriving (written_class)
+import Reports.Problem (Problem, located)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_universe, expr_children)
 import Infer.Scoped (captures)

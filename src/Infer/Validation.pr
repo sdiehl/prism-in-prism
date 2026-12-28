@@ -2,14 +2,14 @@
 -- code generation is required. Only materialize layouts for inspected types.
 import Elaborate.Coverage (match_gap)
 import Elaborate.Types (layouts, core_type)
-import HIR (checked_body, Term)
+import Infer.HIR (checked_body, Term)
 import Syntax.Ast (..)
 import Data.List (map)
 import Data.Map (map_values, map_from_list)
 import Infer.Environment (CtorInfo)
 import Data.Foldable (any)
-import Reports (located)
-import Refusal (Refusal, attempt, refuse)
+import Reports.Problem (located)
+import Common.Refusal (Refusal, refuse)
 import Solve (VMeta, VVar)
 import Infer.Instance (Inferred)
 import Infer.Declaration (SourceDecl)
@@ -17,18 +17,18 @@ import Infer.Declaration (SourceDecl)
 fn inspect(term : Term, data, owner) : Unit ! {Refusal} =
   match (term.expr.node, term.children) of
     (EMatch(_, arms), scrutinee :: _) =>
-      match attempt(\() -> core_type(scrutinee.ty)) of
-        Ok(ty) =>
-          match match_gap(data, ty, term.expr.span, arms) of
-            Some((code, span)) =>
-              let msg =
-                if code == "E4000" then
-                  "unreachable match arm"
-                else
-                  "non-exhaustive match"
-              refuse(located(code, msg, owner, span))
-            None => ()
-        Err(_) => ()
+      let ty = core_type(scrutinee.ty)
+      match match_gap(data, ty, term.expr.span, arms) of
+        Some((code, span)) =>
+          let msg =
+            if code == "E4000" then
+              "unreachable match arm"
+            elif code == "E4001" then
+              "non-exhaustive match"
+            else
+              "cannot establish coverage for this pattern and its inferred type"
+          refuse(located(code, msg, owner, span))
+        None => ()
     (ECall(_, _), [head, arg]) =>
       match (head.expr.node, arg.ty) of
         (EMarker(_), VVar(_)) | (EMarker(_), VMeta(_)) =>
@@ -57,14 +57,9 @@ fn distinct_ctors(cs : List(CtorInfo)) =
     map_values(map_from_list(map(\(c) -> ((c.parent, c.symbol), c), cs)))
   map_values(map_from_list(map(\(c) -> ((c.parent, c.name), c), symbols)))
 
--- | Partial evidence is left to the existing elaboration checks.
+-- | Validate the checked body using the same evidence as elaboration.
 pub fn validate_body(source : SourceDecl, info : Inferred, owner) =
   if any(\(n) -> relevant(fst(n)), info.nodes) then
-    match attempt(\() -> checked_body(source, info)) of
-      Err(_) => ()
-      Ok(body) =>
-        match (attempt(
-              \() -> layouts([], distinct_ctors(source.ctors.ordered), [info]),
-            )) of
-          Err(_) => ()
-          Ok(data) => inspect(body.body, data, owner)
+    let body = checked_body(source, info)
+    let data = layouts([], distinct_ctors(source.ctors.ordered), [info])
+    inspect(body.body, data, owner)

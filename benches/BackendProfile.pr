@@ -1,8 +1,8 @@
 -- Replay a frozen lowered capture through the same passes as Driver.
-import LoweredWire (lift_program)
+import Lowered.Wire (lift_program)
 import Runtime.Layout (runtime_layout)
-import Refusal (attempt, or_reject, reject)
-import Ownership (prepare, insert_program, reuse_program, verify_program)
+import Common.Refusal (attempt, or_reject, reject)
+import Ownership.Pipeline (prepare, insert_program, reuse_program, verify_program)
 import Ownership.Calls (eligible)
 import Ownership.Borrow (infer, infer_rounds)
 import Json (decode, json_error_message)

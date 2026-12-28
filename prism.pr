@@ -22,7 +22,7 @@ fn config() : Project =
           ),
         pinned_dependency(
             "diagnostic",
-            "prism-core-hash-v2:ec79f7e15f3f21d41b4d62760d2a48281ef995b490f368b1de4b4c04244ebcac",
+            "prism-core-hash-v2:7161108817e2f684ea0557588f60f04cee656f0101583e6693dece724580b6b1",
           ),
         pinned_dependency(
             "terminal",

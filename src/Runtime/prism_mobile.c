@@ -6,6 +6,12 @@
 #include "prism_int.h"
 #include "prism_mem.h"
 #include "prism_string.h"
+#if !defined(__wasm__)
+#include <unistd.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
 
 enum { MALFORMED = 2, FOREIGN = 3, UNSUPPORTED = 4, UNCERTIFIED = 5 };
 enum { HEX_LEN = 64, WORD = 8 };
@@ -22,7 +28,25 @@ _Static_assert(sizeof(long) == WORD, "mobility requires the Prism word ABI");
  * unaligned offsets. The schema from the receiver determines every read. */
 static const unsigned char magic[] = {'P', 'R', 'M', 'O', 'V', 'E', 2, 0};
 enum { HEADER = sizeof(magic) + 2 + 2 * HEX_LEN + 3 * WORD };
-static uint64_t serial;
+
+/* Preserve the nonzero wire word. Independent senders (including forked
+ * children) start at independent offsets, then advance without repeats. */
+static uint64_t next_serial(void) {
+#if CPU
+    static pid_t sender;
+    static uint64_t serial;
+    pid_t pid = getpid();
+    if (pid != sender) {
+        uint64_t initial;
+        if (getentropy(&initial, sizeof initial)) return 0;
+        serial = initial;
+        sender = pid;
+    }
+    return serial == UINT64_MAX ? 0 : ++serial;
+#else
+    return 0;
+#endif
+}
 
 static long refuse(long code) {
     long reason = prism_int_of_long(code);
@@ -170,11 +194,13 @@ long prism_mobile_seal(long table, long bundle, long work) {
     const long *cell = (long *)work;
     long count = cell[PRISM_ARITY_W], tag = cell[PRISM_TAG_W];
     const char *kinds = schema(table, tag, count);
-    if (!CPU || !kinds || prism_str_len_bytes(bundle) != HEX_LEN || serial == UINT64_MAX)
+    if (!CPU || !kinds || prism_str_len_bytes(bundle) != HEX_LEN)
         return refuse(UNSUPPORTED);
     long size = fields(cell, kinds, NULL);
     if (size < 0 || __builtin_add_overflow(size, HEADER + HEX_LEN, &size))
         return refuse(UNSUPPORTED);
+    uint64_t serial = next_serial();
+    if (!serial) return refuse(UNSUPPORTED);
     long envelope = prism_buf_new(size, 0);
     unsigned char *base = (unsigned char *)prism_buf_ptr(envelope);
     unsigned char *p = base;
@@ -186,7 +212,7 @@ long prism_mobile_seal(long table, long bundle, long work) {
     p += HEX_LEN;
     digest(prism_str_data(table), prism_str_len_bytes(table), p);
     p += HEX_LEN;
-    put(&p, ++serial);
+    put(&p, serial);
     put(&p, tag);
     put(&p, count);
     fields(cell, kinds, p);

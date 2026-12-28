@@ -1,7 +1,7 @@
 import Core (CoreFn, Comp, TUnit, Return, UnitVal)
 import Lower.Analysis (analyze_with, unknown)
 import Lower.Convention (..)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Test (expect_equal)
 import Data.List (map)
 

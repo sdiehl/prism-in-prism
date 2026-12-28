@@ -1,8 +1,8 @@
 -- | Reuse a verified definition table across independent, bounded runs.
 import Core (CoreFn)
-import CoreWire (Verified, verified_entries)
+import Core.Wire (Verified, verified_entries)
 import Data.List (map)
-import Evaluate (Execution, function_table, run_pinned)
+import Core.Evaluate (Execution, function_table, run_pinned)
 import Execution.Trace (Input)
 
 -- | The table cannot be constructed from unchecked definitions.

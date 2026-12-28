@@ -1,6 +1,6 @@
 -- | Share deterministic closure and literal numbering across live and replayed programs.
 import Lowered (..)
-import Refusal (Refusal)
+import Common.Refusal (Refusal)
 import Data.Map (
   map_from_list, map_lookup, map_insert, map_empty, map_to_list, map_values,
   map_lookup_default

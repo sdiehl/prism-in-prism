@@ -66,6 +66,25 @@ class Successor(unittest.TestCase):
                 successor.assemble(root, root / "unused")
             self.assertFalse((root / "unused").exists())
 
+    def test_predecessor_layouts(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "bin"
+            tools.mkdir()
+            driver = tools / "prism"
+            for magic in (b"\x7fELF", b"\xcf\xfa\xed\xfe"):
+                driver.write_bytes(magic)
+                self.assertEqual(successor.predecessor_driver(driver), (driver, True))
+                self.assertEqual(successor.predecessor_driver(root), (driver, True))
+            driver.write_text("#!/bin/sh\n")
+            with self.assertRaisesRegex(ValueError, "native Prism"):
+                successor.predecessor_driver(driver)
+            with self.assertRaisesRegex(ValueError, "missing predecessor"):
+                successor.predecessor_driver(root)
+            for role in ("compiler", "frontend"):
+                (tools / role).touch()
+            self.assertEqual(successor.predecessor_driver(root), (driver, False))
+
     def test_rebuild_ignores_modes_and_mtimes_but_not_content(self):
         with TemporaryDirectory() as tmp:
             src = Path(tmp)

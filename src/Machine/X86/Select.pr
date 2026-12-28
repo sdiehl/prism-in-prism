@@ -9,7 +9,7 @@ import Machine.Scan (Hardware, Spill, Bank, home)
 import Machine.Select (
   Asm, Frame, issue_item, collect, layout, float_registers, word_arguments
 )
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Data.List (sort_by, split_at, map)
 import Data.Foldable (length)
 

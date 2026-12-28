@@ -1,5 +1,5 @@
 -- | Recompute the linked identities both at elaboration and on disk reads.
-import Content (digest, framed)
+import Common.Content (digest, framed)
 import Data.List (..)
 import Data.Map (
   map_lookup, map_lookup_default, map_from_list, map_insert, map_empty,
@@ -9,7 +9,7 @@ import Data.Foldable (length)
 import Data.Graph (graph_scc, graph_from_edges)
 import Data.Index (index_by)
 import Semantic.Group (GroupMember, addresses)
-import Refusal (reject)
+import Common.Refusal (reject)
 
 -- | Worker transport with normalized bodies.
 pub let object_schema = "prism.core-objects/1"

@@ -2,7 +2,7 @@
 -- conventions. Recognize operation semantics by binder identity and the
 -- shape of the verified clauses, independent of effect and operation names.
 import Core (..)
-import CoreWire (Verified, verified_entries, reverify)
+import Core.Wire (Verified, verified_entries, reverify)
 import Control.Fresh (Fresh, fresh)
 import Control.State (State, get, put, run_state)
 import Data.Name (bound_name)
@@ -15,7 +15,7 @@ import Optimize.Facts (cheap, refers, inspect, uses, immediate_node)
 import Optimize.Specialize (closed)
 import Optimize.Substitute (scope, Simplify)
 import Optimize.Traverse (rewrite_fn)
-import Refusal (Refusal)
+import Common.Refusal (Refusal)
 import Syntax.Source (Span)
 
 type OpKey = OpKey(String, String, List(CoreType)) deriving (Eq)

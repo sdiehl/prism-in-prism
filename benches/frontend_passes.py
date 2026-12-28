@@ -26,11 +26,11 @@ from native_bootstrap import PHASES, environment, link_tools
 from rebuild import counters, digest, tree_digest
 
 DRIVER = [
-    ("config_request", "Worker.request"),
-    ("native_request", "Worker.request"),
+    ("config_request", "Driver.Worker.request"),
+    ("native_request", "Driver.Worker.request"),
     ("transfer", "Backend.Capture.capture"),
     ("decode", "Backend.Pipeline.emit_native_ir"),
-    ("ownership", "Ownership.own_native"),
+    ("ownership", "Ownership.Pipeline.own_native"),
     ("llvm", "Backend.Emit.emit_module"),
     ("render", "LLVM.Print.render"),
     ("linker", "Backend.Pipeline.link_ir"),
@@ -38,8 +38,8 @@ DRIVER = [
 # First entry through the named function starts an interval. The two library
 # passes straddle the retry of prelude inference. Config skips native output.
 BOUNDARIES = [
-    ("load", "Parser.parse_source_items"),
-    ("imports", "Resolve.read_sources"),
+    ("load", "Frontend.Parser.parse_source_items"),
+    ("imports", "Frontend.Resolve.read_sources"),
     ("signatures", "Infer.infer_sources"),
     ("prelude", "Infer.Project.infer_program"),
     ("library_seed", "Infer.Module.library_pass"),
@@ -54,20 +54,20 @@ BOUNDARIES = [
     ("inference", "Infer.Project.check_group"),
     ("methods", "Infer.Project.emit_project"),
     ("layouts", "Elaborate.elaborate_module"),
-    ("hir_headers", "HIR.build_hir"),
+    ("hir_headers", "Infer.HIR.build_hir"),
     ("bodies", "Elaborate.function_body"),
     ("link", "Elaborate.link_methods"),
-    ("optimize", "Native.selected_core"),
-    ("core", "CoreWire.checked_document"),
-    ("core_encoding", "CoreWire.encode_document"),
+    ("optimize", "Driver.Native.selected_core"),
+    ("core", "Core.Wire.checked_document"),
+    ("core_encoding", "Core.Wire.encode_document"),
     ("lower", "Lower.lower_module"),
-    ("config_projection", "Configure.projection"),
+    ("config_projection", "Driver.Configure.projection"),
 ]
 # Effect lowering returns pending work to the driver. Even source-level pure
 # functions may finish after their LLVM return, so use the next consumer to
 # close each interval. A transition is valid only from the named phase(s).
 TRANSITIONS = [
-    ("lex_tables", "Lexer.tokenize", ["load", "imports", "desugar"]),
+    ("lex_tables", "Frontend.Lexer.tokenize", ["load", "imports", "desugar"]),
     ("lex", "Syntax.Lex.lx_loop", ["lex_tables"]),
     ("layout", "Syntax.Layout.layout_tokens", ["lex"]),
     # ly_step consumes the first gap before ly_prev_line. The second
@@ -79,8 +79,8 @@ TRANSITIONS = [
     ("layout", "Syntax.Layout.ly_run", ["gap_and_resume"]),
     ("parse", "Syntax.Parse.parse_program_tokens", ["layout"]),
     ("quotes", "Desugar.Reflect.splice_quotes", ["parse"]),
-    ("desugar", "Desugar.expand_items", ["quotes"]),
-    ("imports", "Resolve.imports", ["desugar"]),
+    ("desugar", "Frontend.Desugar.expand_items", ["quotes"]),
+    ("imports", "Frontend.Resolve.imports", ["desugar"]),
     ("lower_encoding", "Json.encode", ["lower"]),
 ]
 

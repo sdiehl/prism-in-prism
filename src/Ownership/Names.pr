@@ -2,7 +2,7 @@
 import Data.Maybe (option_to_list)
 import Lowered (..)
 import Control.Fresh (Fresh, gensym, run_fresh)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Data.List (map, zip, append, concat_map)
 
 fn resolve(env, x) =

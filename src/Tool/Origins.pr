@@ -5,7 +5,7 @@ import Data.String (split, starts_with, str_slice)
 import Json (
   Json, JInt, JStr, JObj, JArr, JNull, json_children, json_rebuild, encode
 )
-import Content (digest)
+import Common.Content (digest)
 import Tool.Evidence (field)
 
 let slash_byte = 47

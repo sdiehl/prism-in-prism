@@ -1,7 +1,7 @@
 -- | Definition addresses from verified, pre-optimization Core. Decline
 -- missing source contracts and unsupported calling conventions explicitly.
 import Core (..)
-import Distinct (distinct)
+import Common.Distinct (distinct)
 import Semantic.Shape (constructor_names)
 import Store.Tags (builtin_tags, float_tags)
 import Store.Object (
@@ -29,7 +29,7 @@ import Data.String (str_join, str_slice)
 import Data.Set (set_from_list, set_member)
 import Data.Index (index_by)
 import Elaborate.Calls (direct_calls)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Syntax.Ast (
   Decl, Param, Sp, Expr, EMatch, EHandle, HReturn, PTuple, PVar, PBool, PCtor
 )

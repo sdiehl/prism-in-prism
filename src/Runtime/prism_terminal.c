@@ -7,6 +7,8 @@
 #include "linenoise.h"
 #include <errno.h>
 #include <signal.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +33,10 @@ static long entered(const char *line, size_t len, int remember) {
 
 /* A guest may inherit stdin immediately afterwards. Even one byte of
  * stdio read-ahead here could steal the start of its input. */
-static void cancel_read(int sig) { (void)sig; }
+/* A live guest can be interrupted between printing its prompt and
+ * requesting input. */
+static volatile sig_atomic_t cancelled;
+static void cancel_read(int sig) { (void)sig; cancelled = 1; }
 
 static long plain(void) {
     size_t used = 0, cap = 256;
@@ -43,6 +48,19 @@ static long plain(void) {
     int restore = isatty(STDIN_FILENO) && sigaction(SIGINT, &action, &old) == 0;
     long answer;
     for (;;) {
+        if (restore) {
+            struct pollfd fd = { .fd = STDIN_FILENO, .events = POLLIN };
+            if (cancelled) {
+                answer = failure(INTERRUPTED);
+                break;
+            }
+            int ready = poll(&fd, 1, 50);
+            if (!ready || (ready < 0 && errno == EINTR)) continue;
+            if (ready < 0) {
+                answer = failure(INPUT_ERROR);
+                break;
+            }
+        }
         char c;
         ssize_t n = read(STDIN_FILENO, &c, 1);
         if (n < 0) {
@@ -68,6 +86,7 @@ static long plain(void) {
         }
         line[used++] = c;
     }
+    cancelled = 0;
     if (restore) sigaction(SIGINT, &old, NULL);
     free(line);
     return answer;
@@ -103,29 +122,52 @@ static char *hint(const char *line, int *color, int *bold) {
     return NULL;
 }
 
-long prism_terminal_read(long prompt, long candidates) {
+/* Only the calling thread allocates Prism values and updates history.
+ * The editor thread owns copies of the prompt and completion strings. */
+static pthread_t editor;
+static long pending, serial;
+static char *edited;
+static int edit_errno;
+
+static int editable(void) {
     const char *term = getenv("TERM");
     struct winsize size;
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) ||
-        (term && (!strcasecmp(term, "dumb") || !strcasecmp(term, "cons25") ||
-                  !strcasecmp(term, "emacs"))) ||
-        ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) || !size.ws_col) {
-        size_t n = prism_str_len_bytes(prompt);
-        if (fwrite(prism_str_data(prompt), 1, n, stdout) != n || fflush(stdout))
-            return failure(INPUT_ERROR);
-        return plain();
-    }
-    if (fflush(stdout)) return failure(INPUT_ERROR);
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+           (!term || (strcasecmp(term, "dumb") && strcasecmp(term, "cons25") &&
+                      strcasecmp(term, "emacs"))) &&
+           !ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) && size.ws_col;
+}
+
+static void handle_interrupt(void) {
+    cancelled = 0;
+    struct sigaction action = {0};
+    action.sa_handler = cancel_read;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+}
+
+static char *prepare(long prompt, long candidates) {
     char *label = prism_str_cstr(prompt);
     choices = prism_str_cstr(candidates);
     linenoiseSetCompletionCallback(complete);
     linenoiseSetHintsCallback(hint);
     linenoiseSetFreeHintsCallback(free);
     linenoiseSetMultiLine(1);
+    return label;
+}
+
+static void *edit(void *label) {
     errno = 0;
-    char *line = linenoise(label);
-    int reason = errno;
+    edited = linenoise(label);
+    edit_errno = errno;
     free(label);
+    return NULL;
+}
+
+static long collect(void) {
+    char *line = edited;
+    int reason = edit_errno;
+    edited = NULL;
     free(choices);
     choices = NULL;
     if (!line) return failure(reason == EAGAIN ? INTERRUPTED :
@@ -133,4 +175,45 @@ long prism_terminal_read(long prompt, long candidates) {
     long answer = entered(line, strlen(line), 1);
     linenoiseFree(line);
     return answer;
+}
+
+/* A zero ticket means that the caller should use a blocking read.
+ * The ABI tags the returned integer and untags the argument of finish. */
+long prism_terminal_begin(long prompt, long candidates) {
+    if (pending || !editable() || fflush(stdout)) return 0;
+    handle_interrupt();
+    char *label = prepare(prompt, candidates);
+    if (pthread_create(&editor, NULL, edit, label)) {
+        free(label);
+        free(choices);
+        choices = NULL;
+        return 0;
+    }
+    serial = serial == 0x7fffffff ? 1 : serial + 1;
+    pending = serial;
+    return pending;
+}
+
+long prism_terminal_finish(long ticket) {
+    if (!pending || ticket != pending || pthread_join(editor, NULL))
+        return failure(INPUT_ERROR);
+    pending = 0;
+    return collect();
+}
+
+long prism_terminal_read(long prompt, long candidates) {
+    if (pending || fflush(stdout)) return failure(INPUT_ERROR);
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return plain();
+    /* Guest input is separate from command editing and history. */
+    if (!prism_str_len_bytes(prompt) && !prism_str_len_bytes(candidates))
+        return plain();
+    handle_interrupt();
+    if (!editable()) {
+        size_t n = prism_str_len_bytes(prompt);
+        if (fwrite(prism_str_data(prompt), 1, n, stdout) != n || fflush(stdout))
+            return failure(INPUT_ERROR);
+        return plain();
+    }
+    edit(prepare(prompt, candidates));
+    return collect();
 }

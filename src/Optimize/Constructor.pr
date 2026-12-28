@@ -3,13 +3,13 @@
 -- Both loops use ordinary owned products so reuse needs no writable holes.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
-import CoreWire (Verified, verified_entries, reverify)
+import Core.Wire (Verified, verified_entries, reverify)
 import Data.Foldable (elem, length)
 import Data.List (..)
 import Data.Name (bound_name)
 import Lower.Analysis (Analysis, analyze_with, non_suspending)
 import Optimize.Facts (refers, inspect, uses)
-import Refusal (Refusal)
+import Common.Refusal (Refusal)
 import Syntax.Source (Span)
 
 type Spine = Spine {

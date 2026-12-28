@@ -22,6 +22,19 @@ def exercise(image, root):
             raise AssertionError((args, p.returncode, p.stdout[:300], p.stderr[:500]))
         return p.stdout
 
+    # Refusal must precede publication, including journal removal.
+    link = root / "linked-parent"
+    link.symlink_to(store, target_is_directory=True)
+    stage = root / "replacement"
+    stage.write_bytes(b"new")
+    dest = store / "existing"
+    dest.write_bytes(b"old")
+    for args in (["replace", stage, link / dest.name], ["forget", link / dest.name]):
+        result = subprocess.run([image / "bin/store-host", *args], capture_output=True)
+        assert result.returncode == 1 and dest.read_bytes() == b"old"
+        assert stage.read_bytes() == b"new"
+    dest.unlink()
+
     def age(layer, char, content):
         path = store / shard(layer, char * 64)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,8 +93,53 @@ def exercise(image, root):
     if os.uname().machine in ("aarch64", "arm64"):
         assert b"identical across LLVM, native" in run("store", "attest", source.name)
     run("docs", source.name, "-o", "docs")
+    run("docs", source.name, "-o", "docs", "--verify-manifest")
+    viewer = root / "viewer"
+    viewer.write_text('#!/bin/sh\nprintf %s "$1" > viewed\n')
+    viewer.chmod(0o755)
+    env["BROWSER"] = str(viewer)
+    run("docs", source.name, "-o", "docs", "--open")
+    assert (root / "viewed").read_text() == "docs/index.md"
+    stale = root / "stale.pr"
+    stale.write_text("-- | Example.\n-- ```prism\n-- 1 + 1\n-- ```\n-- ```output\n-- 999\n-- ```\npub fn noop(x) = x\n")
+    original = stale.read_bytes()
+    run("docs", "--test", stale.name, fails=True)
+    assert stale.read_bytes() == original
+    for accept in ("--accept", "--bless"):
+        stale.write_bytes(original)
+        run("docs", "--test", accept, stale.name, fails=True)
+        assert stale.read_bytes() == original.replace(b"999", b"2")
+    run("docs", "--test", stale.name)
+    stale.write_text("-- | Test.\n-- ```prism\n-- # import Data.List (head)\n-- println(head([1,2]))\n-- ```\n-- ```output\n-- Some(1)\n-- ```\npub fn noop(x) = x\n")
+    run("docs", "--test", stale.name)
+    for name in ["Foo", "Bar"]:
+        (root / (name + ".pr")).write_text(f"pub fn {name.lower()}(x : Int) = x + 1\n")
+        run("index", "--as-library", name + ".pr", "-o", name + ".json")
+    run("index", "--merge", "Foo.json", "Bar.json", "--no-source", "--title", "Both", "-o", "both.json")
+    merged = json.loads((root / "both.json").read_bytes())
+    assert merged["envelope"]["title"] == "Both"
+    assert [row["id"] for row in merged["defs"]] == ["Foo.foo", "Bar.bar"]
+    assert all(row["source"] is None for row in merged["defs"] + merged["modules"])
+    run("index", "--merge", "Foo.json", "Foo.json", fails=True)
+    summary = run("index", "--diff", "Foo.json", "Bar.json")
+    assert b"1 moved" in summary and b"Bar.bar  (was Foo.foo)" in summary
+    delta = json.loads(run("index", "--diff", "Foo.json", "Bar.json", "-o", "-"))
+    assert delta["envelope"]["counts"]["moved"] == 1
+    assert delta["entries"][0]["old_id"] == "Foo.foo"
     doc = "docs/docs.prl"
     graph = json.loads((root / doc).read_bytes())
+    # Relocation is transparent, but a same-length stdlib change invalidates the graph.
+    lib = root / "relocated"
+    shutil.copytree(image / "lib", lib)
+    env["PRISM_LIB"] = str(lib) + "/"
+    run("docs", source.name, "-o", "docs", "--verify-manifest")
+    unit = lib / "std/Data/List.pr"
+    unit.write_bytes(unit.read_bytes() + b"\n-- a\n")
+    run("docs", source.name, "-o", "docs", "--verify-manifest", fails=True)
+    run("docs", source.name, "-o", "different")
+    unit.write_bytes(unit.read_bytes()[:-2] + b"b\n")
+    run("docs", source.name, "-o", "different", "--verify-manifest", fails=True)
+    del env["PRISM_LIB"]
     same = json.loads(run("diff", doc, doc, "--json"))
     assert same["preserved"] and not any(same[k] for k in ("moved", "added", "removed"))
     artifact = next(n["payload"]["path"] for n in graph["nodes"] if n["kind"] == "artifact")
@@ -97,6 +155,7 @@ def exercise(image, root):
     page = root / "docs" / artifact
     original = page.read_bytes()
     page.write_bytes(original + b"!")
+    run("docs", source.name, "-o", "docs", "--verify-manifest", fails=True)
     run("lineage", "verify", doc, fails=True)
     run("lineage", "check-cert", "proof", doc, fails=True)
     page.unlink()

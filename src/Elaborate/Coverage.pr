@@ -152,8 +152,7 @@ fn built(
         None => None
     None => None
 
--- None when the pattern cannot be read against the type, in which case
--- the match is left unjudged.
+-- None means a pattern could not be read against its inferred type.
 fn shaped(data : List(DataDef), ty : CoreType, p : Pat) : Option(Shape) =
   match p of
     PWild | PVar(_) => Some(Anything)
@@ -203,7 +202,7 @@ fn scan(
       match (all_present(
             map(\(p) -> shaped(data, ty, p), alternatives_of(a.pat.node)),
           )) of
-        None => None
+        None => Some(("E1998", a.pat.span))
         Some(shapes) =>
           if not(any(\(s) -> reaches(above, [s]), shapes)) then
             Some(("E4000", a.pat.span))

@@ -3,7 +3,7 @@
 -- function resolve here. References to symbols are left to the linker.
 import Machine.Arm64 (field, pow2, b)
 import Machine.IR (Data, Datum, WordDatum, TextDatum)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Data.List (reverse, foldl)
 import Data.Foldable (length)
 import Data.Map (map_empty, map_insert, map_lookup, map_member)

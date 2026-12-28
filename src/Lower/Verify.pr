@@ -20,7 +20,7 @@ import Data.Map (map_empty, map_lookup, map_insert, map_member)
 import Data.Set (set_from_list, set_member)
 import Data.Index (index_by)
 import Data.Foldable (length)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 
 type Shape
   = Unknown

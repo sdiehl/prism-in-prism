@@ -2,7 +2,7 @@
 -- the arguments it gives the data types and effects declared in the same
 -- file. Every occurrence of a variable demands one kind from its position;
 -- two occurrences that disagree reject the signature.
-import Reports (Problem, located)
+import Reports.Problem (Problem, located)
 import Syntax.Ast (..)
 import Data.List (
   map, filter, concat_map, append, foldl, zip, reverse, partition

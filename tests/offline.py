@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
@@ -20,16 +21,20 @@ def trial(work, source, image, full):
             (tools / name).symlink_to(path)
     env = dict(HOME=str(work), TMPDIR=str(work), PATH=str(tools), LC_ALL="C", TZ="UTC")
 
-    def run(*args, reject=False):
+    def run(*args, reject=False, timeout=1500):
         result = subprocess.run([image / "bin/prism", *args], cwd=project, env=env,
-                                capture_output=True, timeout=1500)
+                                capture_output=True, timeout=timeout)
         print(*args, result.returncode, result.stderr.decode(errors="replace")[-900:], flush=True)
         if bool(result.returncode) != reject:
             raise AssertionError((args, result.stdout[-500:], result.stderr[-1000:]))
         return result
 
     if full:
-        run("test")
+        # Apply the same per-module stress budgets and case inventory as
+        # the installed runner gate. Only native tools are on the child PATH.
+        subprocess.run([sys.executable, "scripts/successor_tests.py",
+                        image / "bin/prism", "1", "1", "--batch-size", "12"],
+                       cwd=project, env=env, check=True, timeout=1500)
         stamp = project / "src/Stage0.pr"
         original = stamp.read_bytes()
         for value in (b'"offline-edit"', b"unknown_offline_name", None):
@@ -45,7 +50,8 @@ def trial(work, source, image, full):
             else:
                 expected = b"offline-edit" if value else (project / "compiler-version").read_bytes().strip()
                 assert subprocess.check_output([exe, "--version"], env=env).strip() == b"prism " + expected
-    run("bootstrap")
+    # Allow one build budget per compiler generation on shared runners.
+    run("bootstrap", timeout=2 * 1500)
     stage, = (project / "target").glob("prism-bootstrap.*/stage3")
     return {name + suffix: hashlib.sha256((stage / (name + suffix)).read_bytes()).hexdigest()
             for name in ("frontend", "compiler") for suffix in (".core", ".lowered", ".ll", "")}

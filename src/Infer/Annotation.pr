@@ -1,7 +1,7 @@
 -- | Translate written signatures, aliases and constructor fields into solver types.
 
-import Desugar (lower_helpers)
-import Distinct (distinct)
+import Frontend.Desugar (lower_helpers)
+import Common.Distinct (distinct)
 import Control.Fresh (Fresh)
 import Control.Solve (Solve)
 import Data.Char (is_upper)
@@ -11,7 +11,7 @@ import Data.Name (Binder, fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children)
 import Solve (..)
-import Unboxed (unboxed_tuple, unboxed_record)
+import Core.Unboxed (unboxed_tuple, unboxed_record)
 import Infer.Environment (
   want_annotation_row, CtorInfo, EnvEntry, mono, env_put, env_put_operation,
   string_member, int_member, type_scope
@@ -955,7 +955,7 @@ fn written_row_residuals_go(
 ) : List(Int) ! {Solve(Sol)} =
   match rows of
     [] => reverse(seen)
-    (name, seed) :: rest =>
+    (_, seed) :: rest =>
       let solved = zonk_row(row_open([], seed))
       match solved.tail of
         TailMeta(residual) =>

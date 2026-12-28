@@ -10,7 +10,7 @@ import tempfile
 def exercise(image, directory):
     exe = image / "bin/prism"
     cache = directory / "checks"
-    env = dict(os.environ, PRISM_CHECK_CACHE=str(cache), PRISM_HOME=str(image))
+    env = dict(os.environ, PRISM_CHECK_CACHE=str(cache), PRISM_HOME="")
     env.pop("PRISM_FRONTEND", None)
 
     def run(*args):
@@ -121,7 +121,9 @@ def exercise(image, directory):
         assert cached.returncode == 0 and cached.stderr == cold.stderr, cached
     quiet = run("check", "--no-warn-shadowing")
     assert quiet.returncode == 0 and not quiet.stderr, quiet
-    assert json.loads(run("check", "--json").stdout) == []
+    diagnostic, = json.loads(run("check", "--json").stdout)
+    assert diagnostic["severity"] == "warning" and diagnostic["code"] == "W0001"
+    assert json.loads(run("check", "--json", "--no-warn-shadowing").stdout) == []
     main.write_text("fn main() = let fresh_name = 3 in fresh_name\n")
     clean = run("check")
     assert clean.returncode == 0 and not clean.stderr, clean
@@ -142,7 +144,7 @@ def manifests(image, directory):
     text = "import Metadata (label)\n" + (MANIFEST % "").replace('"app"', 'label()')
     manifest.write_text(text)
     cache = directory / "manifest checks"
-    env = dict(os.environ, PRISM_CHECK_CACHE=str(cache), PRISM_HOME=str(image))
+    env = dict(os.environ, PRISM_CHECK_CACHE=str(cache), PRISM_HOME="")
     env.pop("PRISM_FRONTEND", None)
 
     def run(*args):

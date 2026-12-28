@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 static FILE *diagnostic;
@@ -69,6 +70,7 @@ static _Noreturn void host_exit(int code);
 
 #undef prism_print_float
 extern void live_print_float(long);
+extern long prism_show_float(long);
 enum operation {
     COUNT = 1,
     ARG,
@@ -173,7 +175,113 @@ static void field(span s) {
         put(s);
     }
 }
+/* A debugger reads this private projection only after replay validates
+ * the entire stream. Do not copy file contents, argv or environment data. */
+static FILE *timeline, *projection;
+
+static void event_row(enum operation op, span value) {
+    if (!timeline || op == RETURN)
+        return;
+    fprintf(timeline, "{\"op\":\"%s\",\"preview\":\"", names[op]);
+    const unsigned char *data = value.data;
+    for (size_t i = 0; i < value.len; i++) {
+        unsigned char c = data[i];
+        if (c < 32 || c == '"' || c == '\\')
+            fprintf(timeline, "\\u%04x", (unsigned)c);
+        else
+            fputc(c, timeline);
+    }
+    fputs("\"}\n", timeline);
+}
+
+/* Durable logs commit one observation at a time. A torn final append is
+ * discarded. An external write between execution and commit can be repeated. */
+static int durable;
+static size_t committed;
+static void persist(span s) {
+    size_t off = 0;
+    while (off < s.len) {
+        ssize_t n = write(tape.fd, (const char *)s.data + off, s.len - off);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            refuse("log write failed");
+        off += n;
+    }
+}
+static void checkpoint(void) {
+    unsigned char b[8];
+    long n = (long)(tape.size - committed);
+    long hash = prism_blake3_bytes(tape.data + committed, n);
+    persist(number(b, n));
+    persist(number(b, ~n));
+    persist((span){tape.data + committed, (size_t)n});
+    persist(text(hash));
+    prism_rc_dec(hash);
+    if (fsync(tape.fd))
+        refuse("log commit failed");
+    committed = tape.size;
+}
+static void resume_log(const char *path, span program) {
+    static const char format[] = "prism.durable/1\n";
+    struct stat st;
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        st.st_nlink != 1 || (st.st_mode & 077) || flock(fd, LOCK_EX | LOCK_NB) ||
+        fstat(fd, &st) || st.st_size > 5L * LIMIT)
+        refuse("expected a private unlocked durable log");
+    tape.fd = fd;
+    durable = 1;
+    size_t size = (size_t)st.st_size, off = 0;
+    unsigned char *raw = malloc(size ? size : 1);
+    if (!raw)
+        refuse("log allocation failed");
+    while (off < size) {
+        ssize_t got = read(fd, raw + off, size - off);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            refuse("log read failed");
+        off += got;
+    }
+    size_t header = sizeof format - 1;
+    /* No effect runs before the header is durable. Only complete an
+     * interrupted creation if every surviving byte matches this program. */
+    unsigned char expected[sizeof format - 1 + DIGEST];
+    memcpy(expected, format, header);
+    memcpy(expected + header, program.data, DIGEST);
+    if (memcmp(raw, expected, size < sizeof expected ? size : sizeof expected))
+        refuse("durable program or library mismatch");
+    if (size < sizeof expected) {
+        persist((span){expected + size, sizeof expected - size});
+        if (fsync(fd))
+            refuse("log creation failed");
+    } else {
+        off = sizeof expected;
+        while (size - off >= 16) {
+            long n = integer((span){raw + off, 8});
+            if (n < 26 || n > LIMIT || integer((span){raw + off + 8, 8}) != ~n)
+                refuse("invalid durable frame length");
+            if (size - off < 16 + (size_t)n + DIGEST)
+                break;
+            unsigned char *data = raw + off + 16;
+            long hash = prism_blake3_bytes(data, n);
+            if (memcmp(prism_str_data(hash), data + n, DIGEST))
+                refuse("durable checksum mismatch");
+            prism_rc_dec(hash);
+            put((span){data, (size_t)n});
+            off += 16 + (size_t)n + DIGEST;
+        }
+        if (off != size && (ftruncate(fd, (off_t)off) || lseek(fd, 0, SEEK_END) < 0))
+            refuse("cannot recover incomplete log");
+    }
+    free(raw);
+    committed = tape.size;
+    tape.replay = committed != 0;
+}
 static void request(enum operation op, span a, span b) {
+    if (durable && tape.cursor == committed)
+        tape.replay = 0;
     ++tape.event;
     tape.current = op;
     unsigned char tag = op;
@@ -188,17 +296,32 @@ static void request(enum operation op, span a, span b) {
         put((span){&tag, 1});
     field(a);
     field(b);
+    if (projection && op == PRINT && a.len)
+        fwrite(a.data, 1, a.len, projection);
+    if (projection && op == NEWLINE)
+        fputc('\n', projection);
+    if (timeline && op != FLOAT && op != LINE && op != INTEGER)
+        event_row(op, op == PRINT || op == STDERR_TEXT ? a :
+                  op == NEWLINE ? (span){"\n", 1} : empty);
 }
 enum outcome { OK, ERROR_RESULT, HALT };
 static void answer(unsigned char kind, span s) {
     put((span){&kind, 1});
     field(s);
+    /* Stream writes must be flushed before their observations commit. */
+    if (durable && (tape.current < PRINT || tape.current > STDERR_TEXT))
+        checkpoint();
 }
 
 /* The digest covers the domain/version, fixed-width program pin, and all
  * frames. A partial recording has no valid footer and is never resumed. */
 static void seal(void) {
-    if (tape.replay) {
+    if (durable) {
+        if (tape.replay && tape.cursor != tape.size)
+            refuse("unused durable observations");
+        if (close(tape.fd))
+            refuse("log close failed");
+    } else if (tape.replay) {
         if (tape.cursor != tape.size)
             refuse("unused observations");
     } else {
@@ -217,6 +340,13 @@ static void seal(void) {
         if (fsync(tape.fd) || close(tape.fd))
             refuse("trace commit failed");
     }
+    if (timeline) {
+        if (ferror(timeline) || fclose(timeline))
+            refuse("debug stream write failed");
+        timeline = NULL;
+    }
+    if (projection && (ferror(projection) || fclose(projection)))
+        refuse("stdout projection failed");
     free(tape.data);
 }
 static span response(int *error) {
@@ -265,12 +395,31 @@ int main(int argc, char **argv) {
     if (argc < 4 || strlen(argv[3]) != DIGEST)
         refuse("missing program pin");
     span header = {magic, sizeof magic - 1}, program = {argv[3], DIGEST};
-    if (!strcmp(argv[1], "replay")) {
+    if (!strcmp(argv[1], "replay") || !strcmp(argv[1], "debug")) {
+        if (!strcmp(argv[1], "debug")) {
+            if (argc != 5)
+                refuse("missing debug stream");
+            int fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0 || !(timeline = fdopen(fd, "w")))
+                refuse("cannot create debug stream");
+            argc--;
+        }
         tape.replay = 1;
         load_trace(argv[2]);
         expect(header, "unsupported trace version");
         expect(program, "program or library mismatch");
-    } else if (!strcmp(argv[1], "record")) {
+    } else if (!strcmp(argv[1], "durable")) {
+        resume_log(argv[2], program);
+    } else if (!strcmp(argv[1], "record") || !strcmp(argv[1], "record-graph")) {
+        if (!strcmp(argv[1], "record-graph")) {
+            if (argc < 5)
+                refuse("missing stdout projection");
+            int fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0 || !(projection = fdopen(fd, "wb")))
+                refuse("cannot create stdout projection");
+            memmove(argv + 4, argv + 5, (size_t)(argc - 4) * sizeof(*argv));
+            argc--;
+        }
         tape.fd = open(argv[2], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (tape.fd < 0)
             refuse("cannot create new trace");
@@ -317,6 +466,15 @@ static long input(enum operation op, span key, long arg) {
         if (op == LINE)
             fflush(stdout);
         span result = response(NULL);
+        if (durable && op == RANDOM)
+            (void)live_rand();
+        if (timeline && op == LINE && prism_utf8_valid(result.data, (long)result.len))
+            event_row(op, result);
+        if (timeline && op == INTEGER) {
+            char digits[32];
+            int n = snprintf(digits, sizeof digits, "%ld", integer(result));
+            event_row(op, (span){digits, (size_t)n});
+        }
         if (op == COUNT || op == EXISTS || op == WALL || op == MONO || op == RANDOM)
             return integer(result);
         if (op == INTEGER || op == ENTROPY)
@@ -411,7 +569,7 @@ long prism_prim_entropy(void) { return input(ENTROPY, empty, 0); }
 void prism_srand(long seed) {
     unsigned char b[8];
     unit(SEED, number(b, seed), empty);
-    if (!tape.replay)
+    if (durable || !tape.replay)
         live_seed(seed);
 }
 
@@ -442,8 +600,23 @@ long prism_write_file(long path, long s) { return mutation(WRITE, path, s); }
 long prism_append_file(long path, long s) { return mutation(APPEND, path, s); }
 long prism_prim_write_bytes(long path, long b) { return mutation(WRITE_BYTES, path, b); }
 long prism_remove_file(long path) {
-    unit(REMOVE, text(path), empty);
-    return tape.replay ? 0 : live_remove(path);
+    request(REMOVE, text(path), empty);
+    if (tape.replay) {
+        if (response(NULL).len)
+            refuse("invalid remove result");
+        return 0;
+    }
+    long result = live_remove(path);
+    answer(OK, empty);
+    return result;
+}
+static int emit_output(void) { return !timeline && !(durable && tape.replay); }
+static void flush_output(FILE *stream) {
+    if (durable) {
+        if (fflush(stream))
+            refuse("stream flush failed");
+        checkpoint();
+    }
 }
 void prism_print_int(long w) {
     if (!w)
@@ -455,24 +628,48 @@ void prism_print_int(long w) {
         unit(PRINT, text(s), empty);
         prism_rc_dec(s);
     }
-    live_print(w);
+    if (emit_output()) {
+        live_print(w);
+        flush_output(stdout);
+    }
 }
 void prism_print_float(long w) {
     unsigned char b[8];
     unit(FLOAT, number(b, w), empty);
-    live_print_float(w);
+    if (projection) {
+        long shown = prism_show_float(w);
+        span digits = text(shown);
+        fwrite(digits.data, 1, digits.len, projection);
+        prism_rc_dec(shown);
+    }
+    if (timeline) {
+        long shown = prism_show_float(w);
+        event_row(FLOAT, text(shown));
+        prism_rc_dec(shown);
+    } else if (emit_output()) {
+        live_print_float(w);
+        flush_output(stdout);
+    }
 }
 void prism_print_nl(void) {
     unit(NEWLINE, empty, empty);
-    live_newline();
+    if (emit_output()) {
+        live_newline();
+        flush_output(stdout);
+    }
 }
 long prism_eprint(long w) {
     unit(STDERR_TEXT, text(w), empty);
-    return live_eprint(w);
+    if (!emit_output())
+        return 0;
+    long result = live_eprint(w);
+    flush_output(stderr);
+    return result;
 }
 long prism_exit(long code) {
     unsigned char b[8];
     unit(EXIT, number(b, code), empty);
+    int status = timeline ? 0 : (int)code;
     seal();
-    exit((int)code);
+    exit(status);
 }

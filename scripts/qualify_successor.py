@@ -8,7 +8,7 @@ import subprocess
 from frozen_stage import seat
 from native_bootstrap import CC, PHASES, ROOT, environment, link_tools
 from rebuild import digest, tree_digest
-from successor import stamp
+from successor import stamp, predecessor_driver, pinned_resources
 
 CHOICE = Path("tests/lowering/cases/BoxedChoice.pr")
 
@@ -41,11 +41,11 @@ def verify(project, log, status):
 
 
 def freeze(project):
-    for name in ("src", "vendor"):
+    for name in ("src", "vendor", "terminal", "single"):
         shutil.copytree(ROOT / name, project / name)
-    for name in ("prism.pr", "prism.lock", CHOICE):
+    for name in ("prism.pr", "prism.lock", "scripts/prism", CHOICE):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / name, project / name)
+        shutil.copy2(ROOT / name, project / name)
     return stamp(project / "src/Stage0.pr")
 
 
@@ -59,17 +59,22 @@ def main():
     out = args.output.resolve()
     previous = args.previous.resolve(strict=True)
     cc = shutil.which(CC)
-    sources = (previous, ROOT / "src", ROOT / "vendor")
+    sources = (previous, ROOT / "src", ROOT / "vendor", ROOT / "terminal", ROOT / "single")
     if not cc or any(out.is_relative_to(path) for path in sources):
         parser.error("need a C compiler and a fresh output outside copied inputs")
-    for tool in ("prism", "compiler", "frontend"):
-        if not (previous / "bin" / tool).is_file():
-            parser.error(f"missing predecessor tool {tool}")
+    driver, unified = predecessor_driver(previous)
     out.mkdir(parents=True)
     image = out / "image"
-    shutil.copytree(previous, image)
     frozen = out / "inputs"
     version = freeze(frozen)
+    if unified:
+        # The bootstrap command uses embedded data. Keep a separate frozen
+        # copy of the pinned inputs for the subsequent release link.
+        (image / "bin").mkdir(parents=True)
+        shutil.copy2(driver, image / "bin/prism")
+        pinned_resources(image, frozen)
+    else:
+        shutil.copytree(previous, image)
     tools = link_tools(out)
     rows = {}
     report = dict(version=version, image=tree_digest(image), inputs=tree_digest(frozen),

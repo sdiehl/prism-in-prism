@@ -1,10 +1,10 @@
 -- | Emit a checked document at each pass boundary for the differential harness.
 import Core (CoreFn, Operation, DataDef)
-import CoreWire (document)
+import Core.Wire (document)
 import Control.Fresh (Fresh)
 import Data.List (foldl)
 import Optimize (pipeline, run_pass, optimize)
-import Refusal (Refusal)
+import Common.Refusal (Refusal)
 import Syntax.Source (Span)
 
 -- | Keep the input as the first line so the two builds share the frontend.

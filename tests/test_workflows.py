@@ -3,7 +3,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "differential"))
-from workflows import Case, phases, valid
+from retirement import digest
+from workflows import Case, compatible, phases, valid
 
 
 class WorkflowOracle(unittest.TestCase):
@@ -25,6 +26,19 @@ class WorkflowOracle(unittest.TestCase):
         self.assertTrue(valid(case, observation))
         changed["src/target/keep"] = None
         self.assertFalse(valid(case, observation))
+
+    def test_secondary_file_edits_must_match(self):
+        case = Case("multiple", "fmt src/Main.pr src/Other.pr")
+        formatted = ("file", digest(b"fn main() = println(42)\n"))
+        before = dict(status=0, stdout="", changes={"src/Main.pr": formatted, "src/Other.pr": formatted})
+        after = dict(before, changes={**before["changes"], "src/Other.pr": None})
+        self.assertTrue(compatible(case, before, before))
+        self.assertFalse(compatible(case, before, after))
+
+    def test_wrong_diagnostic_is_a_failure(self):
+        case = Case("absent", "docs a.pr --check", fails=True)
+        error = dict(status=1, stderr="missing", stderr_preview="E7401", stdout="", changes={})
+        self.assertFalse(compatible(case, error, dict(error, stderr_preview="E9996")))
 
     def test_refusal_must_not_modify_input(self):
         case = Case("invalid", "fmt src/Main.pr", fails=True)

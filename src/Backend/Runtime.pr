@@ -14,7 +14,7 @@ import Runtime.Primitive (
 )
 import Data.List (map, zip_with)
 import Data.Map (map_lookup)
-import Refusal (or_reject)
+import Common.Refusal (or_reject)
 import Data.Foldable (length)
 import Lowered (PassWord, Untag, Unbox, Builtin, text_comparison)
 

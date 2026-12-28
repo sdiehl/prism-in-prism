@@ -2,9 +2,9 @@
 -- | is checked.
 import Syntax.Ast (..)
 import Data.List (map, filter, concat_map, reverse, append, is_nil)
-import Data.Foldable (elem, find, any)
+import Data.Foldable (elem, find)
 import Data.String (str_join)
-import Reports (located)
+import Reports.Problem (located)
 import Infer.Kinds (kind_faults)
 
 -- The effect names held back for a capability the language does not ship.
@@ -74,21 +74,8 @@ fn alias_cycle(items : List(Item)) : List(String) =
 pub fn declaration_faults(items : List(Item)) : List(String) =
   append(
       concat_map(reserved_effect, items),
-      append(
-          alias_cycle(items),
-          append(kind_faults(items), concat_map(untraversed, items)),
-        ),
+      append(alias_cycle(items), kind_faults(items)),
     )
-
--- A traversal derivation still written on a type with constructors is one
--- the derivation pass declined to expand.
-fn untraversed(i : Item) : List(String) =
-  match i of
-    IData { name = name, ctors = ctors, derivs = ds, .. } if not(is_nil(ctors)) && any(\(d : Deriving) -> d.name == "Plate", ds) =>
-      [
-          "cannot derive `Plate` for `{name}`: a field may hold a `{name}` that no traversal can reach",
-        ]
-    _ => []
 
 -- | Report the declaration where the cyclic walk starts.
 pub fn alias_problem(items : List(Item)) =

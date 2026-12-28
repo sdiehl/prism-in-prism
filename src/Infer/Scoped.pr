@@ -7,11 +7,12 @@ import Data.Map (
   map_empty, map_lookup, map_insert, map_member, map_delete, map_to_list,
   map_values, map_from_list
 )
-import Data.Foldable (length, any)
+import Data.Foldable (length, any, elem)
+import Frontend.Desugar (bound)
 import Data.List (map, concat_map, append, drop, zip, foldl, is_nil, nth, range)
 import Syntax.Ast (..)
 import Syntax.Walk (expr_children, expr_universe)
-import Reports (Problem, problem, located)
+import Reports.Problem (Problem, problem, located)
 
 let noescape_fact : String = "noescape"
 
@@ -715,7 +716,7 @@ fn audit(
   match found of
     CalleeKnown(name, supplied) =>
       if any(scoped_param, drop(supplied, params_of(world, name))) then
-        tell(problem("check", "`{name}`: {lost_contract}"))
+        tell(located("check", "`{name}`: {lost_contract}", "", e.span))
         found
       else
         found
@@ -734,11 +735,56 @@ fn item_ctors(i : Item) : List(String) =
 fn audit_decl(world : World, decl : Decl) : Callee ! {Writer(Problem)} =
   audit(world, bind_params(map_empty, decl.params), decl.body)
 
+-- Count uses along a path, not across mutually exclusive alternatives.
+fn uses(name : String, e : Sp(Expr)) : Int =
+  match e.node of
+    EVar(n) =>
+      if name == n then
+        1
+      else
+        0
+    EIf(c, a, b) => uses(name, c) + max(uses(name, a), uses(name, b))
+    EMatch(value, arms) =>
+      let branches = map(\(a) -> arm_uses(name, a), arms)
+      uses(name, value) + foldl(\(n, m) -> max(n, m), 0, branches)
+    _ =>
+      let children = zip(expr_children(e), bound(e))
+      foldl(
+          \(n, p) -> if elem(name, snd(p)) then n else n + uses(name, fst(p)),
+          0,
+          children,
+        )
+
+fn arm_uses(name : String, a : Arm) : Int =
+  if elem(name, pattern_binders(a.pat)) then
+    0
+  else
+    let count =
+      match a.guard of
+        None => 0
+        Some(g) => uses(name, g)
+    count + uses(name, a.body)
+
+fn once_faults(decl : Decl, p : Param) =
+  match p.ty of
+    Some(TyUsage(_, facts)) if elem("once", facts) && uses(p.name, decl.body) > 1 =>
+      [
+          located(
+              "E6059",
+              "parameter `{p.name}` may be used more than once in `{decl.name}`",
+              "",
+              decl.body.span,
+            ),
+        ]
+    _ => []
+
 -- | Every scoped callback of a file that lets its value outlive the call.
 -- | Helpers and constructors of `library` are followed like the file's own,
 -- | and a name the file declares again is the file's.
 pub fn scoped_faults(items : List(Item), library : List(Item)) : List(Problem) =
   let decls = concat_map(item_decl, items)
+  let linear =
+    concat_map(\(d) -> concat_map(\(p) -> once_faults(d, p), d.params), decls)
   let visible = append(concat_map(item_decl, library), decls)
   if any(\(d : Decl) -> any(scoped_param, d.params), visible) then
     let world = World {
@@ -746,6 +792,9 @@ pub fn scoped_faults(items : List(Item), library : List(Item)) : List(Problem) =
       ctors = concat_map(item_ctors, append(library, items)),
       known = map_empty
     }
-    snd(run_writer(\() -> map(\(d) -> audit_decl(world, d), decls)))
+    append(
+        linear,
+        snd(run_writer(\() -> map(\(d) -> audit_decl(world, d), decls))),
+      )
   else
-    []
+    linear

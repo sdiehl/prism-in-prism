@@ -8,7 +8,7 @@ import Json (encode, decode, JArr, JStr, JObj)
 import Tool.Evidence (field)
 import Tool.Host (setting)
 import Tool.Package (on_disk, sources_near)
-import Worker (config_artifact)
+import Driver.Worker (config_artifact)
 
 let colon = 58
 

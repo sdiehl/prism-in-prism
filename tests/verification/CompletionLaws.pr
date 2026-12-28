@@ -8,7 +8,7 @@ import Lower.Drive (layouts, done, chain, pending, push, jump)
 import Lower.Reduce (reduce)
 import Lower.Verify (verify)
 import Lower.Steps (helpers, continue_packet, queue_layout)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Test (expect_equal)
 
 fn check(t) =

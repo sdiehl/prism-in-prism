@@ -1,7 +1,7 @@
 -- | Follow values backwards from the checked sealing primitive. Only the
 -- source lambdas that reach it can be entries in the landing table.
 import Core (..)
-import CoreWire (checked_document)
+import Core.Wire (checked_document)
 import Data.Traversal (collect_map)
 import Data.Name (bound_name, name_id)
 import Data.List (map, append, concat_map, flatten, zip, is_nil)
@@ -12,7 +12,7 @@ import Data.Set (set_member, set_insert, set_empty, set_from_list)
 import Data.Index (group_by)
 import Data.Foldable (any, length)
 import Data.String (str_join)
-import Refusal (Refusal, attempt, reject)
+import Common.Refusal (Refusal, attempt, reject)
 import Data.Maybe (option_to_list)
 
 -- | Source binders are scoped to one definition, even after specialization.

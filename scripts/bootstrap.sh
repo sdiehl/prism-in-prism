@@ -25,6 +25,7 @@ for stage in 1 2; do
     tree="$work/build$stage"
     mkdir -p "$tree/home" "$tree/tmp"
     cp -R src prism.pr prism.lock vendor "$tree/"
+    cp tests/differential/CoreWire.pr "$tree/src/"
     cp -R "$checkout/lib" "$tree/lib"
     (
         cd "$tree"

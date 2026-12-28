@@ -1,17 +1,17 @@
 -- | Command surface for staged single-declaration patches.
 import Store.Native (native_store, native_impact)
 import Json (JStr, JObj, encode)
-import Patch (
+import Semantic.Patch (
   extract_term, render, fetch, impact, create, create_from, apply, commit,
   discard
 )
 import Filesystem (run_filesystem)
-import Refusal (attempt, reject)
+import Common.Refusal (attempt, reject)
 import Tool.Host (utility)
 import Data.String (trim)
 
--- The stage ref is keyed by the resolved path, as the reference keys it.
-fn settled(file : String) : String =
+-- | The stage ref is keyed by the resolved path, as the reference keys it.
+pub fn settled(file : String) : String =
   let tool =
     if file_exists("/bin/realpath") then
       "/bin/realpath"

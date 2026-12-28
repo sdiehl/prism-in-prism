@@ -3,7 +3,7 @@ import Core (..)
 import Lower.Analysis (
   Analysis, analyze_with, unknown, needs_cleanup, deepen, deepened, recursive
 )
-import Policy (Route, Stepwise, Bounded)
+import Driver.Policy (Route, Stepwise, Bounded)
 import Lower.Mobility (Mobility, analyze_mobility, slots)
 import Data.Set (set_member)
 import Lower.Verify (verify, Checked)
@@ -27,12 +27,12 @@ import Lower.Steps (
   perform, ensure, helpers, install, forward, matching, caught, accept,
   resume_now, queue_layout, finish
 )
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Data.Name (Name, bound_name, name_id)
 import Data.List (..)
 import Data.Map (map_lookup, map_from_list)
 import Data.Foldable (length, elem)
-import CoreWire (Verified, verified_entries)
+import Core.Wire (Verified, verified_entries)
 
 type Context = Context {
   facts: Analysis,
@@ -201,6 +201,7 @@ fn immediate(ctx : Context, c : Comp) : Term ! {Refusal} =
         NegLong(x)
     PrintInt(v) => io("Print", [atom(ctx, v)])
     PrintText(v) => io("PrintS", [atom(ctx, v)])
+    DeferredFault(msg) => FailWith(WText(msg))
     Newline => io("PrintNl", [])
     Trap(Var(n, TString, _)) => io("Fatal", [ref(variable(n))])
     Trap(v) => FailWith(atom(ctx, v))

@@ -1,4 +1,4 @@
-import Primitives (primitive_types)
+import Runtime.Primitives (primitive_types)
 import Solve (..)
 import Test (expect_equal)
 

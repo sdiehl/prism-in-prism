@@ -4,7 +4,7 @@ import Temp (with_temp_dir)
 import Path (path, parent, join, relative, path_str)
 import Tool.Host (setting)
 import Tool.Package (on_disk, target)
-import Worker (candidate_artifact)
+import Driver.Worker (candidate_artifact)
 
 -- Keep the caller’s source and import context unchanged during both judgments.
 fn candidate_bundle(file : String, input : String) =

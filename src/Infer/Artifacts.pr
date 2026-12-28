@@ -1,16 +1,15 @@
 -- | Check exported Rust artifacts and report independent schemes and coverage.
 
-import Coverage (..)
-import Refusal (Refusal, attempt, reject)
+import Common.Refusal (Refusal, attempt, reject)
 import Data.Result (map_result)
-import Resolve (ModuleSource)
+import Frontend.Resolve (ModuleSource)
 import Control.Fresh (Fresh, gensym, run_fresh)
 import Data.Set (set_from_list)
 import Test (expect_equal)
 import Data.List (..)
 import Data.String (str_join)
 import Syntax.Ast (..)
-import Primitives (primitive_types)
+import Runtime.Primitives (primitive_types)
 import Syntax.Codec (
   CodecError, decode_resolved, decode_surface, decode_tc_input,
   codec_error_message

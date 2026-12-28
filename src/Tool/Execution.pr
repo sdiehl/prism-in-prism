@@ -34,6 +34,14 @@ pub fn launch(binary : String, arguments : List(String)) =
   else
     Ok(status)
 
+-- | Example runs always get an explicit input stream.
+pub fn launch_example(binary, fixture) =
+  let code = system("exec {quoted(binary)} < {quoted(fixture)}")
+  if code == 0 then
+    Ok(())
+  else
+    Err("example exited {code}")
+
 -- | The seed's read_line cannot distinguish an empty line from EOF.
 pub fn stdin_text() =
   scratch() fn(dir)

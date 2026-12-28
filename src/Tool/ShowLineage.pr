@@ -1,6 +1,7 @@
 -- | Read only the supplied sidecar. Rendering never opens paths named in it.
 import Data.Bytes (read_bytes, bytes_to_string)
 import Data.Sha256 (sha256_hex)
+import Tool.Lineage (run_graph)
 import Tool.Atomic (publish_bytes)
 import Store.Object (lineage_bytes, lineage_claim_of, scheme)
 import Stage0 (compiler_version)
@@ -12,7 +13,7 @@ import Data.Map (
   map_to_list
 )
 import Data.List (concat_map, filter_map, map, filter, is_nil, foldl, sort_by)
-import Data.String (str_join, ends_with, str_slice)
+import Data.String (starts_with, str_join, ends_with, str_slice)
 import Json (JArr, JStr, JObj, JInt, JNull, encode)
 import Tool.Evidence (field, packet)
 
@@ -61,6 +62,10 @@ fn render(node) =
     _ if kind == "docs-generator" => "docs-generator: {get("format")}\n"
     _ if kind == "doctest" =>
       "doctest: {get("location")} {get("output_scheme")}:{get("output_digest")}\n"
+    _ => render_run(kind, get, hash)
+
+fn render_run(kind, get : (String) -> String, hash : String) =
+  match kind of
     _ if kind == "argv" => "argv: {get("args")}\n"
     _ if kind == "env-read" =>
       "env-read: {get("name")} = {get("value_scheme")}:{get("value_digest")}\n"
@@ -223,6 +228,7 @@ fn materialized(n) =
   let k = value(n, "kind")
   k == "input-file"
     || k == "artifact"
+    || k == "trace" && value(field(n, "payload"), "digest_scheme") == "blake3"
     || k == "file-write" && value(field(n, "payload"), "mode") == "write"
 
 fn verify_files(dir, files) =
@@ -257,7 +263,10 @@ pub fn verify_lineage(file, cert) =
     Err("refusing to overwrite {cert}")
   else
     let evidence = rehash_rows(nodes)
-    publish_bytes(cert, lineage_bytes(subject(raw), compiler_version, evidence))
+    publish_bytes(
+        cert,
+        lineage_bytes(subject(raw), compiler_version, false, evidence),
+      )
 
 fn subject(bytes) = "sha256:{sha256_hex(bytes)}"
 
@@ -289,6 +298,84 @@ fn replay_rows(nodes) =
       ("stdout-bytes", value(field(output, "payload"), "bytes")),
       ("input-files", show(length(of_kind("input-file")))),
     ])
+
+-- Sidecar paths are untrusted. Apply the same no-symlink containment
+-- rule as rehashing before invoking the trace-only worker.
+fn local_file(dir : String, name : String) =
+  let prefix = "{dir}/"
+  let rel =
+    if starts_with(prefix, name) then
+      str_slice(name, byte_len(prefix), byte_len(name))
+    else
+      name
+  let cmd =
+    command("{getenv("PRISM_HOME")}/bin/store-host", ["regular", dir, rel])
+  let result =
+    run_proc(\() -> collect({ cmd | stdout_policy = Capture(max_capture) }))
+  let Ok(_) = check(result) else Err("unsafe or missing replay file {name}")
+  Ok("{dir}/{rel}")
+
+fn replay_inputs(nodes) =
+  let select = \(kind) -> filter(\(n) -> value(n, "kind") == kind, nodes)
+  let [trace] = select("trace") else Err("expected one native trace")
+  let [args_node] = select("argv") else Err("missing recorded arguments")
+  let JArr(words) = field(field(args_node, "payload"), "args")
+  else
+    Err("invalid recorded arguments")
+  let argv =
+    filter_map(\(arg) -> match arg of { JStr(w) => Some(w), _ => None }, words)
+  Ok((value(field(trace, "payload"), "path"), argv))
+
+fn replay_paths(dir, request, trace_path) =
+  let entry = value(field(request, "payload"), "entry")
+  -- An absolute entry is provenance only. Replay its colocated copy,
+  -- checked against the trace pin, never the original absolute path.
+  let local_entry =
+    if starts_with("/", entry) then
+      str_slice(entry, byte_len(folder(entry)) + 1, byte_len(entry))
+    else
+      entry
+  let source = local_file(dir, local_entry)?
+  let path = local_file(dir, trace_path)?
+  Ok((entry, source, path))
+
+fn replay_graph(file, request, nodes, reexecute) =
+  let dir = folder(sidecar(file))
+  let (trace_path, argv) = replay_inputs(nodes)?
+  let (entry, source, path) = replay_paths(dir, request, trace_path)?
+  let output = reexecute(source, path)?
+  run_graph(entry, path, sidecar(file), argv, output)
+
+fn certify_replay(cert : String, nodes, raw) =
+  let rows = replay_rows(nodes)?
+  let saved =
+    if cert /= "" then
+      if file_exists(cert) then
+        Err("refusing to overwrite {cert}")
+      else
+        publish_bytes(
+            cert,
+            lineage_bytes(subject(raw), compiler_version, true, rows),
+          )
+    else
+      Ok(())
+  finish_replay(saved)
+
+-- | Reexecute a recorded run and optionally certify the matching graph.
+pub fn replay_lineage(file, cert, reexecute) =
+  let ((request, nodes, _), raw) = recorded(file)?
+  let Some(body) = bytes_to_string(raw) else Err("invalid lineage text")
+  let original = packet(body)?
+  let regenerated = replay_graph(file, request, nodes, reexecute)?
+  if encode(original) /= regenerated then
+    Err("replay disagrees with recorded inputs, trace or stdout")
+  else
+    certify_replay(cert, nodes, raw)
+
+fn finish_replay(result) =
+  result?
+  println("lineage verified by replay")
+  Ok(())
 
 -- | Check the binding and evidence, never execute the recorded program.
 pub fn check_certificate(cert, file) =

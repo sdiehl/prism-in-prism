@@ -4,7 +4,7 @@ import Syntax.Ast (
   IDecl, PathUpdate, POSet, PSField, Sp, Expr, EPathUpdate, EList, ECall, EVar,
   EStr
 )
-import Parser (parse_written)
+import Frontend.Parser (parse_written)
 import Data.List (map, filter, reverse)
 import Data.Foldable (elem)
 import Data.String (split, str_join, starts_with, trim, slice_bytes)

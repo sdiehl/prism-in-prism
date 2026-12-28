@@ -1,9 +1,10 @@
 -- | Builders that preserve source evaluation order.
 import Core (..)
+import Infer.IntegerRange (fits_immediate)
 import Control.Fresh (Fresh)
 import Data.List (..)
 import Elaborate.Types (bound_at)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 
 -- | Attach a result type to a Core node.
 pub fn comp(ty : CoreType, node : CompNode) = Comp { result = ty, node = node }
@@ -14,8 +15,14 @@ pub fn pure_text(s : String) : Comp = comp(TString, Return(TextVal(s)))
 -- | A computation that only returns a boolean.
 pub fn pure_bool(b : Bool) : Comp = comp(TBool, Return(BoolVal(b)))
 
--- | A computation that only returns an integer.
-pub fn pure_int(n : Int) : Comp = comp(TInt, Return(IntVal(n)))
+-- | Materialize an exact integer. Only tagged immediates fit in IntVal.
+pub fn pure_int(n : Int) : Comp =
+  if fits_immediate(n) then
+    comp(TInt, Return(IntVal(n)))
+  else
+    comp(TInt, BuiltinCall(runtime("BigLit", [TString], TInt), [
+        TextVal(show(n)),
+      ]))
 
 -- | A computation that only returns unit.
 pub let pure_unit : Comp = comp(TUnit, Return(UnitVal))

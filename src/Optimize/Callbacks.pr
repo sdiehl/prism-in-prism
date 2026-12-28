@@ -17,6 +17,7 @@ import Optimize.Traverse (rewrite_fn)
 import Syntax.Source (Span)
 
 type Plan = Plan {
+  fusion: Bool,
   index: Map(String, Definition),
   functions: FunctionIndex,
   analysis: Analysis
@@ -506,7 +507,7 @@ fn combine(p : Plan, c : Comp) : Comp ! {State(Copies)} =
   let Bind(a, _, b) = c.node else c
   let Direct(first, _, _, _, _) = a.node else c
   let Direct(second, _, _, _, _) = b.node else c
-  if first == second then
+  if first == second || not(p.fusion) then
     c
   else
     combine_pair(p, c, first, second)
@@ -602,12 +603,20 @@ fn visit(
 
 -- | Return the checked-program candidate and workers requiring step calls.
 pub fn callbacks(entries : List((CoreFn, Span))) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
+  callbacks_with(entries, true)
+
+-- | Specialize callbacks under the selected optimization policy.
+pub fn callbacks_with(
+  entries : List((CoreFn, Span)),
+  fusion : Bool
+) : (List((CoreFn, Span)), List(String)) ! {Fresh} =
   let fs = map(fst, entries)
   match function_index(fs) of
     Err(_) => (entries, [])
     Ok(index) =>
       let ds = map(describe, entries)
       let plan = Plan {
+        fusion = fusion,
         functions = index,
         analysis = from_facts(map(\(d) -> (d.fn_body.name, d.facts), ds)),
         index = definition_index(ds)

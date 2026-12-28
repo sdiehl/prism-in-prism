@@ -1,7 +1,12 @@
 -- | Compare independent observations. No claim is published on a failed run.
 import Proc (run_proc, command, collect, check, Capture, max_capture)
-import Path (path)
-import Worker (artifact_within)
+import Path (path, file_name)
+import Data.String (starts_with, ends_with, split, str_join, str_slice, chars)
+import Data.Char (is_alnum, is_upper)
+import Data.Foldable (all)
+import Tool.Atomic (publish_text)
+import Tool.Package (physical, folder)
+import Driver.Worker (artifact_within)
 import Json (encode, JObj, JStr, JBool)
 import Tool.Package (Target)
 import Tool.Host (ensure_dir)
@@ -41,9 +46,11 @@ fn compare(aim : Target, lib, current, previous : String) =
         || buf_eq(read_file_bytes(other), read_file_bytes(current))) then
       Err("expected a distinct installed frontend under {previous}")
     else
-      let left = artifact_within(current, "infer", aim.entry, lib, aim.roots)?
-      let right = artifact_within(other, "infer", aim.entry, lib, aim.roots)?
-      if left == right then
+      -- The human-readable report can hide a quantified ambient row.
+      -- Compare the same structural scheme packets as the parity suite.
+      let left = artifact_within(current, "schemes", aim.entry, lib, aim.roots)?
+      let right = artifact_within(other, "schemes", aim.entry, lib, aim.roots)?
+      if left /= "" && left == right then
         Ok(())
       else
         Err("bootstrap: inferred declarations disagree")
@@ -51,7 +58,14 @@ fn compare(aim : Target, lib, current, previous : String) =
     Ok(())
 
 -- | Print only after both checks succeed.
-pub fn compare_seed(aim : Target, lib, current, previous : String, json) =
+pub fn compare_seed(
+  aim : Target,
+  source : String,
+  lib,
+  frontends : (String, String),
+  json
+) =
+  let (current, previous) = frontends
   compare(aim, lib, current, previous)?
   let mode =
     if previous == "" then
@@ -60,9 +74,50 @@ pub fn compare_seed(aim : Target, lib, current, previous : String, json) =
       "verified Core and matching inferred declarations"
   if json then
     Ok(println(encode(JObj([
-        ("file", JStr(aim.entry)),
+        ("file", JStr(source)),
         ("ok", JBool(true)),
         ("checked", JStr(mode)),
       ]))))
   else
-    Ok(println("{aim.entry}: {mode}"))
+    Ok(println("{source}: {mode}"))
+
+fn module_part(name) =
+  match chars(name) of
+    first :: rest =>
+      is_upper(ord(first)) && all(\(c) -> is_alnum(ord(c)) || c == '_', rest)
+    _ => false
+
+fn module_target(
+  aim : Target,
+  root : String,
+  dir : String,
+  base : String,
+  home : String
+) =
+  let Ok(p) = path(aim.entry) else Err("invalid module path")
+  let Some(name) = file_name(p) else Err("expected a module")
+  let full = "{home}/{name}"
+  let prefix = "{base}/"
+  if not(starts_with(prefix, full) && ends_with(".pr", full)) then
+    Err("{full} is outside --library-root {root}")
+  else
+    let parts = split(
+        ord('/'),
+        str_slice(full, byte_len(prefix), byte_len(full) - byte_len(".pr")),
+      )
+    if not(all(module_part, parts)) then
+      Err("invalid module path {full}")
+    else
+      let check = "{dir}/LibraryCheck.pr"
+      let key = str_join(".", parts)
+      publish_text(check, "import {key}\nfn main() = ()\n")?
+      Ok(Target { entry = check, roots = base :: aim.roots })
+
+-- | Import through the supplied root so nested modules see their siblings.
+pub fn library_target(aim : Target, root, dir : String) =
+  if root == "" then
+    Ok(aim)
+  else
+    let base = physical(".", root)?
+    let home = physical(".", folder(aim.entry))?
+    module_target(aim, root, dir, base, home)

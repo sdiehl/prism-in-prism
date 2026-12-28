@@ -1,5 +1,5 @@
 -- | Canonical component ordering shared by typed definitions and store reads.
-import Content (framed, digest)
+import Common.Content (framed, digest)
 import Data.List (map, sort_by)
 import Data.Map (map_lookup, map_insert, map_empty)
 import Data.Maybe (unwrap_or)

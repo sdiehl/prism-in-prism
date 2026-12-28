@@ -1,13 +1,14 @@
 """Compare independent source inference with the checked Rust declarations."""
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from accounting import inventory, stage_sources
+from accounting import inventory, reference, stage_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT.parent / "prism"
@@ -38,14 +39,18 @@ def compare(path):
             [BINARY, "schemes", "--lib", lib, path.resolve()], cwd=empty,
             env={"PATH": empty}, text=True)
 
-    def reference(phase, source):
-        return json.loads(subprocess.check_output([sys.argv[1], "dump", phase, source]))
-
     expected = Counter()
-    inventory(path, lib, reference, expected)
+    _, _, _, generated = inventory(path, lib, reference, expected)
+    # Instance methods have no scheme packet. The remaining generated
+    # helpers are private to this compiler and have no Rust counterpart.
+    helpers = Counter(f"{owner}.{name}" for owner, name in generated if "." not in name)
+    assert not helpers & expected
+    expected.update(helpers)
     actual = Counter(line.partition("\t")[0] for line in packets.splitlines())
     if expected != actual:
         sys.exit(f"{path}: missing {expected - actual}, unexpected {actual - expected}")
+    packets = "".join(line for line in packets.splitlines(keepends=True)
+                      if line.partition("\t")[0] not in helpers)
     subprocess.run([ORACLE, path], input=packets, text=True, check=True)
     return dict(line.split("\t") for line in packets.splitlines())
 
@@ -84,7 +89,10 @@ def check_store_wire():
         client = work / "src/StoreWire.pr"
         shutil.copyfile(Path(__file__).with_name(client.name), client)
         tool = work / "roundtrip"
-        subprocess.run([sys.argv[1], client, "-o", tool], check=True)
+        # Rust still generates and decodes the independent reference objects.
+        host = os.environ.get("PRISM_HOST")
+        builder = [host, "build", "--backend-opt", "0"] if host else [sys.argv[1]]
+        subprocess.run([*builder, client, "-o", tool], check=True, timeout=300)
         example = work / "all-tags"
         h = subprocess.check_output([ORACLE, example, "--store-example"], text=True).strip()
         files[f"objects/{h[:2]}/{h[2:]}"] = example.read_bytes().hex()
@@ -178,8 +186,12 @@ def compare_diagnostics(generated):
                 [BINARY, "check-json", "--lib", RUST / "lib", path.resolve()],
                 cwd=empty, env={"PATH": empty}, text=True)
         diagnostic, = json.loads(payload)
-        if raw_error and diagnostic["message"] != raw_error:
-            sys.exit(f"{path}: expected syntax detail {raw_error!r}, got {diagnostic!r}")
+        if raw_error:
+            raw = subprocess.run([BINARY, path.resolve()], text=True, capture_output=True)
+            if raw.returncode != 1 or raw.stderr != f"{path.resolve()}: {raw_error}\n":
+                sys.exit(f"{path}: expected surface detail {raw_error!r}, got {raw!r}")
+            if not diagnostic["message"] or "at bytes" in diagnostic["message"]:
+                sys.exit(f"{path}: expected a readable diagnostic, got {diagnostic!r}")
         primary = diagnostic["primary"]
         actual = f"{diagnostic['code']} at bytes {primary['start']}..{primary['end']}"
         if (actual != expected or Path(primary["file"]) != path.resolve()

@@ -4,8 +4,9 @@ import Store.Index (object_path)
 import Store.Object (scheme)
 import Tool.Package (
   editable_manifest, folder, Member, Vendored, package_root, vendor_source,
-  bundle_inputs
+  bundle_inputs, release_inputs
 )
+import Tool.Registry (signed_release)
 import Tool.Packages (store_path)
 import Tool.Atomic (publish_text)
 import Tool.Host (ensure_dir, holdings)
@@ -20,7 +21,7 @@ import Project.Resolve (Need)
 import Project.Vendor (
   Lock, Locked, bundle_of_text, lock_of_text, module_file, is_digest
 )
-import Refusal (attempt, or_reject, reject)
+import Common.Refusal (attempt, or_reject, reject)
 import Syntax.Format (format)
 import Path (path, stem)
 
@@ -199,7 +200,7 @@ fn projection(dir : String, name : String, canon, h) =
       )
     Ok(())
 
-fn add_digest(home : String, file, h : String) =
+fn add_digest(home : String, file, h : String, signed_name : String) =
   let offline = "{home}/vendor/{h}.bundle"
   let source =
     if file_exists(offline) then
@@ -208,7 +209,9 @@ fn add_digest(home : String, file, h : String) =
       object_path(store_path(), h)
   let fallback = str_slice(h, 0, prefix_size)
   let name =
-    if file_exists(source) then
+    if signed_name /= "" then
+      signed_name
+    elif file_exists(source) then
       let text = read_file(source)
       if digest_hex(hash_text(text)) /= h then
         reject("bundle digest mismatch")
@@ -227,19 +230,26 @@ fn add_digest(home : String, file, h : String) =
     else
       lock.runtime
   let top = Need(name, h)
+  if signed_name /= "" || file_exists(source) then
+    let closure = release_inputs(home, store_path(), top, runtime)
+    install(home, store_path(), map(carried, closure))
   update_pin(file, lockfile, rendered(lock, top, runtime), top, true)
   println("added {name} {h}")
 
--- | Only content pins are resolvable without an authenticated release index.
+-- | Resolve names only through authenticated local metadata. Explicit
+-- hashes remain usable without a registry or network access.
 pub fn add_package(spec) =
   let h =
     if is_digest(spec) then
       spec
     else
       unwrap_or("", pin_digest(spec))
-  if not(is_digest(h)) then
-    Err("expected a content pin; signed git resolution unavailable")
-  else
-    let home = package_root(".")?
-    let file = editable_manifest(home)?
-    attempt(\() -> add_digest(home, file, h))
+  let release =
+    if is_digest(h) then
+      Ok(("", h))
+    else
+      signed_release(spec)
+  let (name, digest) = release?
+  let home = package_root(".")?
+  let file = editable_manifest(home)?
+  attempt(\() -> add_digest(home, file, digest, name))

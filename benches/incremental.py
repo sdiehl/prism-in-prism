@@ -30,14 +30,14 @@ def measure(image, archive, work):
         print(f"{label:12} {elapsed:.3f}s vs {baseline:.3f}s clean  "
               f"{warm.stderr.decode().splitlines()[0]}", flush=True)
 
-    resolve = root / "src/Resolve.pr"
+    resolve = root / "src/Frontend/Resolve.pr"
     text = resolve.read_text()
     compare("initial", "full cold")
     compare("repeat", "hit")
     edited = text.replace('"durable"', '"other_driver"', 1)
     assert edited != text
     resolve.write_text(edited)
-    compare("private", "unchanged interfaces Resolve")
+    compare("private", "unchanged interfaces Frontend.Resolve")
     signature = edited.replace("pub fn intercepts_output(modules : List(ModuleSource)) : Bool",
                                "pub fn intercepts_output(modules : List(ModuleSource))")
     assert signature != edited

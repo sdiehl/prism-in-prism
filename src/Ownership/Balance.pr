@@ -7,7 +7,7 @@ import Data.List (append, filter)
 import Data.Map (map_lookup)
 import Data.Foldable (length)
 import Data.Set (set_member)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 
 -- Field counts come from the dominating match. A token carries that
 -- bound even when its consumers are in mutually exclusive branches.

@@ -5,7 +5,7 @@ import Control.Fresh (Fresh)
 import Data.Map (map_lookup, map_empty, map_insert, map_member)
 import Data.List (..)
 import Data.Foldable (length, elem, all)
-import Unboxed (unboxed_product)
+import Core.Unboxed (unboxed_product)
 
 -- | Namespace for lexical Core binders.
 pub type LocalSpace = LocalTag
@@ -165,6 +165,9 @@ pub type CompNode
   | BuiltinCall(BuiltinOp, List(Value))
   | Trap(Value)
   | Newline
+  -- A run-only bottom. Reaching it terminates execution without performing
+  -- a user operation or adding Exn to the surrounding signature.
+  | DeferredFault(String)
 
 -- | A function with its binders, signature and checked body. The row is
 -- the one its callers see, and the body may perform less.
@@ -810,6 +813,7 @@ fn check_node(
     Mask(ops, body) =>
       let (result, row) = check_comp(scope, body)
       (result, masked_row(ops, row))
+    DeferredFault(_) => (expected, [])
     Trap(v) =>
       let t = value_type(scope, v)
       if not(t == TInt || t == TString) then
@@ -899,7 +903,7 @@ fn check_switch(
 -- A direct call instantiates the callee's declared row and parameters.
 fn direct_type(
   scope : Scope,
-  target : CoreFn,
+  target : CoreSignature,
   chosen : (List(CoreType), List(List(CoreEffect))),
   args : List(Value),
   row : List(CoreEffect)
@@ -920,7 +924,7 @@ fn direct_type(
       map(\(x) -> specialize_type(sub, rows, x.ty), target.params),
       args,
     )
-  specialize_type(sub, rows, target.body.result)
+  specialize_type(sub, rows, target.result)
 
 -- A pure returned closure can inhabit a handler answer with a wider
 -- latent row. Its argument and result types still have to agree.
@@ -1024,17 +1028,41 @@ fn check_field(pair : (CoreType, Option(Local))) : List(Local) ! {InvalidCore} =
       [x]
 
 -- | Sibling signatures validated for unique names, in lookup order only.
-opaque type FunctionIndex = FunctionIndex(Map(String, CoreFn))
+pub type CoreSignature = CoreSignature {
+  name: String,
+  rows: List(Int),
+  variables: List(Int),
+  params: List(Local),
+  row: List(CoreEffect),
+  result: CoreType
+}
 
-fn find_function(fs : FunctionIndex, name : String) : CoreFn ! {InvalidCore} =
+-- | The checker only needs the contract. In particular a session value
+-- must not retain its original computation or repeat its effects.
+pub fn core_signature(f : CoreFn) =
+  CoreSignature {
+    name = f.name,
+    rows = f.rows,
+    variables = f.variables,
+    params = f.params,
+    row = f.row,
+    result = f.body.result
+  }
+
+opaque type FunctionIndex = FunctionIndex(Map(String, CoreSignature))
+
+fn find_function(
+  fs : FunctionIndex,
+  name : String
+) : CoreSignature ! {InvalidCore} =
   let FunctionIndex(table) = fs
   match map_lookup(name, table) of
     None => reject_core(UnknownFunction(name))
     Some(f) => f
 
 fn add_signatures(
-  fs : List(CoreFn),
-  table : Map(String, CoreFn)
+  fs : List(CoreSignature),
+  table : Map(String, CoreSignature)
 ) : Result(FunctionIndex, CoreError) =
   match fs of
     [] => Ok(FunctionIndex(table))
@@ -1046,7 +1074,11 @@ fn add_signatures(
 
 -- | Check duplicate names once, retaining the program list for emission.
 pub fn function_index(fs : List(CoreFn)) : Result(FunctionIndex, CoreError) =
-  add_signatures(fs, map_empty)
+  fragment_index([], fs)
+
+-- | Include external signatures when checking an open fragment.
+pub fn fragment_index(imports : List(CoreSignature), fs : List(CoreFn)) =
+  add_signatures(append(imports, map(core_signature, fs)), map_empty)
 
 -- | Recheck every nested result annotation, including suspended bodies.
 pub fn verify_function(f : CoreFn) : Result(CoreType, CoreError) = verify_in([f], f)

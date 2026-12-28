@@ -5,6 +5,7 @@ cli_pages.py separately checks the complete public explanation catalog.
 """
 import argparse
 from dataclasses import dataclass
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -153,6 +154,61 @@ def valid(case, record):
     return not changed
 
 
+def compatible(case, left, right):
+    if not valid(case, right) or left["status"] != right["status"]:
+        return False
+    if case.command == "docs" and case.label == "write":
+        # Compiler identity changes the manifest. All other edits must match.
+        def pages(record):
+            return {k: v for k, v in record["changes"].items() if k != "api/docs.prl"}
+        return pages(left) == pages(right) and left["stdout"] == right["stdout"]
+    if left["changes"] != right["changes"]:
+        return False
+    if case.fails:
+        code = {"docs": "E7401", "fmt": "E7100"}.get(case.command)
+        if code and code in left["stderr_preview"] and code not in right["stderr_preview"]:
+            return False
+    if case.command == "report" and case.label == "error":
+        return True  # valid() checks the exact failed phase and diagnostic code.
+    return left["stdout"] == right["stdout"]
+
+
+def layouts():
+    for line in Path(__file__).with_name("format.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        yield row["case"], row["source"], row["formatted"]
+    # Generate the Cartesian product instead of shipping 288 repetitive rows.
+    prefixes = product(("", "pub "), ("", "test "), ("", "total ", "assume total "),
+                       ("", "replayable "), ("", "fip ", "fbip "))
+    for prefix, claim in product(prefixes, ("", " @ noalloc", " @ bounded_stack", " @ linear")):
+        source = "".join(prefix) + f"fn f(x : Int) : Int{claim} = x\n"
+        yield "fmt_modifiers::every_modifier_combination_round_trips#" + source.strip(), source, source
+
+
+def formatter_snapshots(tool):
+    """Check bytes and idempotence in two invocations for the entire corpus."""
+    rows = list(layouts())
+    if len(rows) != 469 or len({key for key, _, _ in rows}) != len(rows):
+        raise ValueError("incomplete or duplicate formatter inventory")
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = root / "cases"
+        folder.mkdir()
+        cases = {}
+        for index, (key, text, want) in enumerate(rows):
+            path = folder / f"Case{index}.pr"
+            path.write_bytes(text.encode())
+            cases[path] = key, want.encode()
+        for args in (["fmt", "cases"], ["fmt", "--check", "cases"]):
+            result = run([tool, *args], root)
+            if result.returncode:
+                raise ValueError((args, result.returncode, result.stderr[:500]))
+            for path, (key, expected) in cases.items():
+                if path.read_bytes() != expected:
+                    raise ValueError((key, path.read_bytes()[:240], expected[:240]))
+    return len(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -180,7 +236,7 @@ def main():
             try:
                 right = execute(app, case, ref)
                 row["installed"] = right
-                row["passed"] = valid(case, right)
+                row["passed"] = compatible(case, left, right)
                 diff = [k for k in ("status", "stdout", "stderr", "changes") if left[k] != right[k]]
                 row.update(differences=diff, verdict="different" if diff else "matched")
             except (subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
@@ -190,7 +246,7 @@ def main():
     summary = {k: ("missing" if k not in present else "matched" if set(v) == {"matched"}
                    else "partial") for k, v in rows.items()}
     failures = [name for name, row in cases.items() if not row["passed"]]
-    receipt = dict(failures=failures, reference=identity(ref), installed=identity(app), cases=cases, summary=summary)
+    receipt = dict(formatter_snapshots=formatter_snapshots(app), failures=failures, reference=identity(ref), installed=identity(app), cases=cases, summary=summary)
     args.receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(summary)
     print(f"{len(cases)-len(failures)}/{len(cases)} workflows passed", failures)

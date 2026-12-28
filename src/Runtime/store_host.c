@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include <time.h>
 
-static void fail(const char *name) {
+static _Noreturn void fail(const char *name) {
     perror(name);
     exit(1);
 }
@@ -30,10 +30,44 @@ static int flush(const char *name, const struct stat *st, int kind, struct FTW *
     return 0;
 }
 
-static void parent(char *file) {
+/* Pin the directory before any visible mutation. In particular a symlink
+ * refusal must leave both the old file and its replacement untouched. */
+static int open_parent(char *file, const char **leaf) {
     char *slash = strrchr(file, '/');
+    *leaf = slash ? slash + 1 : file;
     if (slash) *slash = 0;
-    flush(!slash ? "." : *file ? file : "/", NULL, FTW_DP, NULL);
+    const char *path = !slash ? "." : *file ? file : "/";
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0) fail(path);
+    return dir;
+}
+
+static void sync_parent(int dir, const char *message) {
+    if (fsync(dir) || close(dir)) fail(message);
+}
+
+static void replace_file(char *stage, char *dest) {
+    const char *from, *to;
+    int dst = open_parent(dest, &to);
+    int src = open_parent(stage, &from);
+    int fd = openat(src, from, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) fail(from);
+    if (!S_ISREG(st.st_mode)) {
+        errno = EINVAL;
+        fail(from);
+    }
+    if (fstatat(dst, to, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            errno = EINVAL;
+            fail(to);
+        }
+        if (fchmod(fd, st.st_mode & 0777)) fail(from);
+    } else if (errno != ENOENT) fail(to);
+    if (fsync(fd) || close(fd)) fail(from);
+    if (renameat(src, from, dst, to)) fail(to);
+    close(src);
+    sync_parent(dst, "replacement committed, durability uncertain");
 }
 
 /* Open relative to a pinned directory. Never follow a sidecar's links. */
@@ -106,6 +140,18 @@ static void census(const char *root, const char *days) {
     }
 }
 
+void prism_lock_store(const char *index_path, int inherit) {
+    /* Rust writers use flock on this same inode. Inherit the descriptor
+     * through exec so even SIGKILL releases the lock without unlinking it. */
+    int dir = open(index_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0) fail(index_path);
+    int lock = openat(dir, "lock", O_WRONLY | O_CREAT | O_NOFOLLOW | (inherit ? 0 : O_CLOEXEC), 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) fail("store writer lock");
+    close(dir);
+    umask(077);
+    if (setenv("PRISM_LOCKED_INDEX", index_path, 1)) fail("store writer");
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "inventory")) {
         census(argv[2], argv[3]);
@@ -140,19 +186,14 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "replace")) {
-        struct stat st;
-        if (lstat(argv[3], &st) == 0) {
-            if (!S_ISREG(st.st_mode) || chmod(argv[2], st.st_mode & 0777)) fail(argv[3]);
-        } else if (errno != ENOENT) fail(argv[3]);
-        if (lstat(argv[2], &st)) fail(argv[2]);
-        flush(argv[2], &st, FTW_F, NULL);
-        if (rename(argv[2], argv[3])) fail(argv[3]);
-        parent(argv[3]);
+        replace_file(argv[2], argv[3]);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "forget")) {
-        if (unlink(argv[2])) fail(argv[2]);
-        parent(argv[2]);
+        const char *leaf;
+        int dir = open_parent(argv[2], &leaf);
+        if (unlinkat(dir, leaf, 0)) fail(leaf);
+        sync_parent(dir, "removal committed, durability uncertain");
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "sync")) {
@@ -164,20 +205,13 @@ int main(int argc, char **argv) {
             } else {
                 flush(argv[i], &st, FTW_F, NULL);
             }
-            parent(argv[i]);
+            const char *leaf;
+            sync_parent(open_parent(argv[i], &leaf), argv[i]);
         }
         return 0;
     }
     if (argc < 4 || strcmp(argv[1], "lock")) return 2;
-    /* Rust writers use flock on this same inode. Inherit the descriptor
-     * through exec so even SIGKILL releases the lock without unlinking it. */
-    int dir = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (dir < 0) fail(argv[2]);
-    int lock = openat(dir, "lock", O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) fail("store writer lock");
-    close(dir);
-    umask(077);
-    if (setenv("PRISM_LOCKED_INDEX", argv[2], 1)) fail("store writer");
+    prism_lock_store(argv[2], 1);
     execv(argv[3], argv + 3);
     fail(argv[3]);
 }

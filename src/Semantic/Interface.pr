@@ -8,7 +8,7 @@ import Data.List (map, concat_map, foldl, append, sort_by)
 import Data.Map (map_from_list, map_lookup_default)
 import Data.Foldable (elem)
 import Data.String (str_slice, starts_with, split)
-import Refusal (reject)
+import Common.Refusal (reject)
 
 let word_bytes = 8
 

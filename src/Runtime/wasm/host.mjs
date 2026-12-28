@@ -37,7 +37,7 @@ const now = [
 // Run to completion and return the exit code. `write(fd, bytes)` receives a
 // copy it may keep. `read(bytes)` fills a span of standard input and returns
 // how many bytes it wrote, zero at the end.
-export async function run(program, runtime, { args = [], env = {}, write, read = () => 0 }) {
+export async function run(program, runtime, { args = [], env = {}, write, read = () => 0, memorySize }) {
   const complain = (message) => {
     write(2, new TextEncoder().encode(`fatal: ${message}\n`));
     return FAULT;
@@ -58,7 +58,8 @@ export async function run(program, runtime, { args = [], env = {}, write, read =
     },
   };
 
-  const [compiled, base] = await Promise.all([program, runtime].map((b) => WebAssembly.compile(b)));
+  const compile = b => b instanceof WebAssembly.Module ? b : WebAssembly.compile(b);
+  const [compiled, base] = await Promise.all([program, runtime].map(compile));
   try {
     const support = await WebAssembly.instantiate(base, {
       host,
@@ -86,5 +87,8 @@ export async function run(program, runtime, { args = [], env = {}, write, read =
     if (e instanceof RangeError) return complain("stack overflow");
     if (e instanceof WebAssembly.RuntimeError) return complain(e.message);
     throw e;
+  } finally {
+    // Linear memory can grow but never shrinks over the lifetime of a run.
+    if (memory) memorySize?.(memory.buffer.byteLength);
   }
 }

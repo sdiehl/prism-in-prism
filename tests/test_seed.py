@@ -9,6 +9,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import seed
+import inputs
 
 
 class Seed(unittest.TestCase):
@@ -20,6 +21,15 @@ class Seed(unittest.TestCase):
             for module in ("Data/Provenance", "Data/TreeDiff", "Filesystem", "Temp", "Glob", "Toolchain"):
                 self.assertTrue((root / "lib/std" / (module + ".pr")).is_file())
                 self.assertFalse((root / "modules" / (module + ".pr")).exists())
+
+    def test_formatter_matches_current_library(self):
+        with TemporaryDirectory() as tmp:
+            std = Path(tmp)
+            shutil.copytree(ROOT / "src/Syntax", std / "Syntax")
+            inputs.check_formatter(std)
+            (std / "Syntax/Format/Pat.pr").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "refresh compiler formatter"):
+                inputs.check_formatter(std)
 
     def test_inputs(self):
         with TemporaryDirectory() as tmp:

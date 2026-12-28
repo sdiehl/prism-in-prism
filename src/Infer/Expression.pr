@@ -10,14 +10,14 @@ import Data.List (..)
 import Data.Name (Name, fresh_binder, bound_name, name_id)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import IntegerRange (fits_signed, fits_unsigned)
+import Infer.IntegerRange (fits_signed, fits_unsigned)
 import Solve (..)
-import Unboxed (unboxed_tuple, unboxed_record, unboxed_fields)
+import Core.Unboxed (unboxed_tuple, unboxed_record, unboxed_fields)
 import Json (JStr)
 import Infer.Environment (
   want_t1_binding, want_record_constructor, want_t1_operation, InstanceInfo,
-  Mutable, Global, EnvEntry, BValue, BCells, BGiven, BOperation, mono,
-  lookup_scheme, instance_get, env_put, local_put, env_put_instance,
+  Mutable, Global, EnvEntry, BDeferredHoles, BValue, BCells, BGiven, BOperation,
+  mono, lookup_scheme, instance_get, env_put, local_put, env_put_instance,
   env_put_operation, env_put_frame, visible_ctor, held_metas, Inputs,
   InferScope, with_bindings, cell_ops, frame_args, string_member, int_member,
   Goal, index_ctors, family, scope_items, scope_classes, class_items,
@@ -334,12 +334,11 @@ fn check_expr(
       let rigid = fresh_rigid(b.hint)
       let opening = subst_ty(subst_empty, bound_name(b), VVar(rigid))
       check_expr(sp, apply_v(opening, body), ambient, scope)
-      let scope = name_id(rigid)
       check_scoped(
           sp,
           append(tys, free_ty_metas_v(body)),
           append(rows, free_row_metas_v(body)),
-          scope,
+          name_id(rigid),
         )
     _ =>
       let found = infer_mode(sp, Some(expected), ambient, scope)
@@ -716,7 +715,18 @@ fn infer_loop(
         tell(Applied("Bool"))
   tell(Applied("Lam"))
   control_open(skips)
-  let _ignored = synth_expr(body, ambient, scope)
+  let inner =
+    if exits || skips then
+      row_open(ambient.labels, fresh_row_meta())
+    else
+      ambient
+  let _ignored = synth_expr(body, inner, scope)
+  if exits || skips then
+    let handled = append(
+        if exits then ["Break"] else [],
+        if skips then ["Continue"] else [],
+      )
+    row_absorb(ambient, discharge_layer(zonk_row(inner), handled))
   control_close(skips)
   control_close(exits)
   match cond of
@@ -844,13 +854,20 @@ fn infer_for(
       inner
   let done = HReturn(gensym("@"), generated(EUnit))
   control_open(exits)
+  let driver_row =
+    if exits then
+      row_open(ambient.labels, fresh_row_meta())
+    else
+      ambient
   let result = infer_handle(
       run,
       [HOnce(emit, [name], action), done],
       (false, action.span),
-      ambient,
+      driver_row,
       with_bindings(scope, env_put_operation(emit, op, scoped)),
     )
+  if exits then
+    row_absorb(ambient, remove_layer(zonk_row(driver_row), "Break"))
   control_close(exits)
   -- The loop is recorded as the handlers it stands for, over the stream
   -- operation the source can also name.
@@ -1277,6 +1294,14 @@ fn infer_node(
   scope : InferScope
 ) : VTy ! {Infer} =
   match sp.node of
+    EHole(name) =>
+      if (any(
+            \(binding) -> match binding of { BDeferredHoles => true, _ => false },
+            scope.env,
+          )) then
+        fresh_ty_meta()
+      else
+        fail_at("E1021", sp.span, "typed hole ?{name}")
     EInt(text, suffix) =>
       match (extent_literal(text, suffix, expected, scope.constructors.ordered)) of
         Some((ctor, size, dim)) =>
@@ -1363,6 +1388,11 @@ fn infer_control(
     EWhile(cond, body) => infer_loop(Some(cond), body, ambient, scope)
     ELoop(body) => infer_loop(None, body, ambient, scope)
     EBreak | EContinue =>
+      let name =
+        match sp.node of
+          EBreak => "Break"
+          _ => "Continue"
+      row_absorb(ambient, row_closed([label0(name)]))
       tell(Applied("Call"))
       tell(Applied("Var"))
       fresh_ty_meta()

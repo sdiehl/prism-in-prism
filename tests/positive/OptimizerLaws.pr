@@ -1,5 +1,5 @@
 import Ownership.Names (unique)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Data.Map (map_empty)
 import Lowered (..)
 import Optimize.Graph (graph, Summary, proven, callers)

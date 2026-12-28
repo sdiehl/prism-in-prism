@@ -9,7 +9,7 @@ import Machine.Object (
 import Machine.Arm64 as A
 import Machine.Scan (Home, Hardware, Spill, Bank, home)
 import Machine.Select (Frame, layout, word_arguments)
-import Refusal (Refusal, reject, or_reject)
+import Common.Refusal (Refusal, reject, or_reject)
 import Data.List (sort_by, split_at, foldl, map, reverse, filter, range)
 import Data.Foldable (length)
 import Data.Set (set_empty, set_member, set_insert)

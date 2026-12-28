@@ -5,7 +5,7 @@ import Lower.Terms (
 )
 import Lower.Drive (layouts, done, jump)
 import Lower.Verify (verify)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Quickcheck (gen_int)
 import Test (expect_equal)
 import Test.Generator (campaign, Complete, Stopped)

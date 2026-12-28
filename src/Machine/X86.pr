@@ -5,7 +5,7 @@
 import Machine.IR (..)
 import Machine.Object (Octets, Linked, CallSite, JumpSite, AddressSite, Rel32)
 import Machine.Select (Asm, issue_item)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 
 -- | Append fixed instruction bytes.
 pub fn bytes(bs : List(Int)) : Unit ! {Asm} = issue_item(Octets(bs))

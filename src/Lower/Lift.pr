@@ -13,7 +13,7 @@ import Lowered.Collect (
   Collect, lift_body, lift_mobile, literal, application, runtime_call,
   collect_program
 )
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Data.Foldable (length)
 import Data.List (map)
 import Data.Map (map_from_list, map_lookup)

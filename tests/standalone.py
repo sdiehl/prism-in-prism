@@ -49,9 +49,9 @@ def check(image, work, rebuild):
     src = project / "src"
     src.mkdir(parents=True)
 
-    def cli(*args, success=True, extra=None, cwd=project):
+    def cli(*args, success=True, extra=None, cwd=project, timeout=240):
         result = subprocess.run(["prism", *args], cwd=cwd, env={**env, **(extra or {})},
-                                capture_output=True, timeout=240)
+                                capture_output=True, timeout=timeout)
         if (result.returncode == 0) != success:
             raise RuntimeError(f"{args}: {result.returncode} {result.stderr[-800:]!r}")
         if not success:
@@ -110,7 +110,8 @@ def check(image, work, rebuild):
     cli("check", success=False)
     cli("build", success=False)
     assert sorted(p.name for p in project.iterdir()) == ["a program", "src"]
-    assert b"no tests found" in cli("test", success=False)
+    assert not cli("test")
+    assert b"E7204" in cli("test", "--fail-if-no-tests", success=False)
     cli("test", "--timeout-ms", "0", success=False)
     member.write_text("pub fn answer() = 42\n")
     cases = project / "tests" / "nested dir"
@@ -139,7 +140,8 @@ test fn early_exit() = exit(0)
 test fn timeout() = spin(1)
 test fn survivor() = ()
 """)
-    failed = subprocess.run(["prism", "test", "tests", "--timeout-ms", "200"],
+    # Exercise the independent process deadline even on a fast native worker.
+    failed = subprocess.run(["prism", "test", "tests", "--timeout-ms", "200", "--max-steps", "10000000000"],
                             cwd=project, env=env, capture_output=True, timeout=120)
     assert failed.returncode == 1 and b"survivor" in failed.stdout
     assert b"DeadlineExceeded" in failed.stderr and b"3 failures across 5 tests" in failed.stderr
@@ -273,7 +275,8 @@ exec clang "$@"
         cli("build", "Choice.pr", "-o", output)
         assert subprocess.check_output([output], env=env).strip() == b"42"
     else:
-        assert b"@prismfn_main" in cli("dump", "llvm", "compiler/Compiler.pr")
+        # Lowering the entire compiler takes several minutes on hosted runners.
+        assert b"@prismfn_main" in cli("dump", "llvm", "compiler/Compiler.pr", timeout=900)
     print("standalone checks passed")
 
 

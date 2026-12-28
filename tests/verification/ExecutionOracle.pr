@@ -1,15 +1,15 @@
 -- | Keep the expected observation independent of all optimization passes.
 import Control.Fresh (Fresh, run_fresh)
 import Core (..)
-import CoreWire (verify_declarations)
-import Evaluate (MUnit, TraceMismatch)
+import Core.Wire (verify_declarations)
+import Core.Evaluate (MUnit, TraceMismatch)
 import Execution.Machine (prepare, execute)
 import Execution.Trace (
   LineInput, IntegerInput, NextLine, Unexpected, Consumed, Written
 )
 import Optimize (pipeline, run_pass)
 import Optimize.Substitute (Pass)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Syntax.Source (Span)
 import Test (expect_equal)
 

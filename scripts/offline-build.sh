@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/tools"
 cp -R "$2" "$work/previous"
 tar -xzf "$1" -C "$work"
-for name in ld as xcrun dsymutil llvm-ar ar; do
+for name in ld as xcrun dsymutil llvm-ar ar strip; do
     if tool=$(command -v "$name"); then
         ln -s "$tool" "$work/tools/$name"
     fi

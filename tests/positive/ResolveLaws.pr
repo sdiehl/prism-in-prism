@@ -1,6 +1,6 @@
 import Control.Fresh (run_fresh)
-import Parser (parse_source_items)
-import Resolve (module_scope, resolve_one)
+import Frontend.Parser (parse_source_items)
+import Frontend.Resolve (module_scope, resolve_one)
 import Syntax.Ast (..)
 import Test (expect_equal)
 

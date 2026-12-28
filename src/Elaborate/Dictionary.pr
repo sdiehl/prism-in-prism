@@ -2,7 +2,7 @@
 -- Eq superclass so equality keeps the instance's own semantics.
 import Control.Fresh (Fresh)
 import Core (..)
-import Distinct (distinct)
+import Common.Distinct (distinct)
 import Data.List (..)
 import Data.String (str_slice)
 import Data.Map (map_from_list, map_lookup)
@@ -14,7 +14,7 @@ import Elaborate.Build (
 )
 import Elaborate.Types (core_type, instantiation, bound_at, call_arguments)
 import Infer.Environment (Goal)
-import Refusal (Refusal, reject, attempt)
+import Common.Refusal (Refusal, reject, attempt)
 
 -- | A class method passed as dictionary evidence. A custom method keeps
 -- its parameter and result types, open at the class variable.

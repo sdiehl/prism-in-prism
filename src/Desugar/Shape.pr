@@ -1,6 +1,6 @@
 -- | The shape digest of a data declaration: its format, with the spelling of
 -- | type parameters erased to their positions.
-import Content (framed)
+import Common.Content (framed)
 import Syntax.Ast (..)
 import Data.List (map, foldr, append, position)
 import Data.String (str_join, str_slice)

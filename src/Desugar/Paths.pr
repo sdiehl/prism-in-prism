@@ -410,6 +410,25 @@ fn steps_known(built : List(Built), steps : List(PathStep)) : Bool =
         _ => false
     _ :: rest => steps_known(built, rest)
 
+-- Paths overlap if either ends before their first differing step.
+-- Indexed writes are sequenced, even if the two indices look alike.
+fn overlap(xs : List(PathStep), ys : List(PathStep)) : Bool =
+  match (xs, ys) of
+    ([], _) | (_, []) => true
+    (PSField(a) :: x, PSField(b) :: y) | (PSCase(a) :: x, PSCase(b) :: y) =>
+      a == b && overlap(x, y)
+    (PSEach :: x, PSEach :: y) | (PSWhere(_) :: x, PSWhere(_) :: y) =>
+      overlap(x, y)
+    _ => false
+
+-- | Detect overlapping paths in a record update.
+pub fn conflicting(ups : List(PathUpdate)) : Bool =
+  match ups of
+    [] => false
+    u :: rest =>
+      any(\(v : PathUpdate) -> overlap(u.path, v.path), rest)
+        || conflicting(rest)
+
 -- A single field assignment is already the form the checker reads.
 fn path_direct(u : PathUpdate) : Bool =
   match (u.path, u.op) of
@@ -431,7 +450,7 @@ fn path_rule(tree : Sp(Expr), built : List(Built)) : Option(Sp(Expr)) =
   let first = path_origin + tree.span.hi * minted_stride
   match tree.node of
     EPathUpdate(base, ups) =>
-      if all(path_direct, ups) then
+      if all(path_direct, ups) || conflicting(ups) then
         None
       elif all(\(u : PathUpdate) -> steps_known(built, u.path), ups) then
         Some(fst(settled(path_update(s, base, ups), first)))

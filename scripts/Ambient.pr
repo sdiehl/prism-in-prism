@@ -8,7 +8,7 @@ import Data.List (map, append, concat_map, filter_map, sort_by, foldl, filter)
 import Data.Foldable (length, elem)
 import Data.String (str_join, split, to_lower, str_slice, index_of_from)
 import Data.Map (map_from_list, map_lookup)
-import Content (digest, framed)
+import Common.Content (digest, framed)
 import Semantic.Group (group_scheme)
 
 let newline = 10

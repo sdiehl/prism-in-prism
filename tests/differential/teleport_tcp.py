@@ -121,6 +121,12 @@ def refusals(binary, digest):
     ]:
         refuse(binary, frame, failure)
     envelope = capture(binary)
+    # Restarting the sender must not repeat a delivery identity.
+    other = capture(binary)
+    start = len(b"PRMOVE\2\0") + 2 + 2 * 64
+    assert envelope[:start] == other[:start]
+    assert envelope[start + 8:-64] == other[start + 8:-64]
+    assert envelope[start:start + 8] != other[start:start + 8]
     refuse(binary, framed(envelope[:-1] + bytes([envelope[-1] ^ 1])), b"land Teleport.Malformed")
 
     # Recompute the public checksum so tests reach the checks underneath it.

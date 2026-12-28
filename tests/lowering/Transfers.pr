@@ -1,6 +1,6 @@
 -- Check the final credit schedule as well as its independent verifier.
 import Lowered (..)
-import Ownership (own_native)
+import Ownership.Pipeline (own_native)
 import Runtime.Layout (runtime_layout)
 
 fn owned(body) =

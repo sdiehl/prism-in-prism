@@ -2,8 +2,8 @@
 import Semantic.Namespace (namespace_root, query, artifacts)
 import Store.Project (refresh)
 import Filesystem (run_filesystem)
-import Refusal (attempt, reject)
-import Patch (semantic_proposal)
+import Common.Refusal (attempt, reject)
+import Semantic.Patch (semantic_proposal)
 import Data.List (filter)
 
 -- | Read or publish a complete checked project.

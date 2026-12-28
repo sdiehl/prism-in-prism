@@ -7,7 +7,7 @@ import Machine.Object (assemble, Mark, Octets, Rel32)
 import Machine.Select (collect, Asm, layout)
 import Machine.Scan (Bank, Hardware, Spill, home)
 import Machine.ELF (object_file, X86_64)
-import Refusal (Refusal, attempt)
+import Common.Refusal (Refusal, attempt)
 import Data.List (map, range)
 
 fn at(buf : Buf, start : Int, n : Int) =
@@ -129,7 +129,8 @@ test fn arguments_after_r9_use_the_incoming_stack() =
       convention = ordinary(9),
       blocks = [Block { label = "entry", body = [], term = Return(Reg(8)) }]
     }
-  let (frame, size) = layout(f, true, 6, Bank { first = 12, last = 15, temporaries = [] })
+  let (frame, size) =
+    layout(f, true, 6, Bank { first = 12, last = 15, temporaries = [] })
   expect_equal(frame.incoming, 3)
   expect_equal(frame.plan.saved, 4)
   expect_equal(home(frame.plan, 3), Hardware(15))

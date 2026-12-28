@@ -1,16 +1,20 @@
+import Json (encode, JArr, JStr, JInt)
 -- | Import and export interfaces, derive instances and check module bodies.
-
-import Reports (located)
+import Reports.Problem (located)
 import Syntax.Walk (expr_universe)
-import Refusal (Refusal, reject, or_reject)
-import Coverage (..)
-import Deriving (ctor_field_types)
-import Desugar (desugar_decl, lower_helpers)
-import Resolve (ModuleSource, Names, resolve_one)
+import Common.Refusal (Refusal, attempt, reject, or_reject)
+import Infer.Coverage (
+  Verdict, Checked, Rejected, Located, Skipped, MissingBinding, Finding,
+  ReportMode, ShowTypes, ShowSchemes, Interfaces, Reference, Audit, finding,
+  audit
+)
+import Frontend.Deriving (ctor_field_types)
+import Frontend.Desugar (desugar_decl, lower_helpers)
+import Frontend.Resolve (ModuleSource, Names, resolve_one)
 import Control.Fresh (Fresh)
 import Control.Solve (Solve)
 import Data.Map (map_from_list, map_lookup)
-import Data.Set (set_from_list, set_size)
+import Data.Set (set_from_list, set_size, set_member)
 import Data.Foldable (length, elem, any)
 import Data.List (..)
 import Data.Name (fresh_binder, bound_name)
@@ -34,7 +38,7 @@ import Infer.Eligibility (
 import Infer.Instance (Inferred, goal_of, candidates, solve_goal)
 import Infer.Declaration (
   annotated_seed, check_body, finish_body, wire_scheme, SourceDecl,
-  support_solutions, publish_solution
+  support_nodes, publish_solution
 )
 
 type ExportKind
@@ -633,10 +637,11 @@ fn data_issues(
       let key = nominal_name(cls, names)
       match (filter(\(c) -> declares_class(key, c), class_items(evidence, key))) of
         IClass { methods = ms, .. } :: _ =>
-          let names = map(\(d) -> d.name, ds)
-          let missing = filter(\(m) -> not(string_member(m.name, names)), ms)
+          let method_names = map(\(d) -> d.name, ds)
+          let missing =
+            filter(\(m) -> not(string_member(m.name, method_names)), ms)
           let errors = map(\(m) -> "missing method {name}.{m.name}", missing)
-          if not(length(names) == length(unique_strings(names))) then
+          if (not(length(method_names) == length(unique_strings(method_names)))) then
             Cons("duplicate method in {name}", errors)
           elif not(valid_head(head)) then
             Cons("invalid instance head for {name}", errors)
@@ -811,7 +816,8 @@ fn check_library(
     m :: rest =>
       let context = prepare_module(m, dependencies, wired, base, exports)
       let decls = item_decls(append(m.items, context.synonyms))
-      let solutions = support_solutions(decls, context.ctors, context.scope)
+      let solutions =
+        support_nodes(decls, context.ctors, context.scope, mode == Reference)
       let checked = foldl(publish_solution, context.scope, solutions)
       let next =
         match reports of
@@ -857,12 +863,17 @@ fn check_library(
 -- | Render a checking error for the source report.
 pub fn diagnostic(err : TcError) : String =
   match err of
-    FaultAt(code, lo, hi, reason) => "{reason} {code} at bytes {lo}..{hi}"
-    MissingOperator(lo, hi, cls, ty) =>
-      "no instance for {cls}({ty}) E3012 at bytes {lo}..{hi}"
-    MismatchAt(lo, hi, a, b) =>
-      "{show(Mismatch(a, b))} E1022 at bytes {lo}..{hi}"
-    _ => show(err)
+    MismatchAt(_, _, a, b) | Mismatch(a, b) =>
+      "type mismatch: expected {b}, got {a}"
+    FaultAt(_, _, _, detail) => detail
+    MissingOperator(_, _, cls, ty) => "no instance for {cls}({ty})"
+    GoalAt(_, _, cls) => "no instance for {cls}"
+    DimensionMismatch(a, b) => "dimensions {a} and {b} do not match"
+    RowMismatch(a, b) | RowMismatchAt(_, _, a, b) =>
+      "incompatible rows {a} and {b}"
+    OccursV(_, ty) => "infinite type involving {ty}"
+    OccursRow(_, row) => "infinite row involving {row}"
+    DuplicateLabel(label) => "duplicate label `{label}`"
 
 -- | Classify a failed declaration for coverage.
 pub fn failure_status(
@@ -885,25 +896,31 @@ pub type MethodScope = MethodScope {
   dependencies: List(ModuleSource)
 }
 
+-- Library inventory needs signatures only. Project checks pass the same
+-- typed-body validator used by ordinary functions, without a second solve.
+alias MethodCheck = Option((SourceDecl, Inferred) -> Verdict)
+
 -- | Check instance methods against their class signatures.
 pub fn check_methods(
   items : List(Item),
-  scope : MethodScope
+  scope : MethodScope,
+  validate : MethodCheck
 ) : List(Finding) ! {Fresh} =
   let classes = class_scope(scope.env, scope.dependencies)
-  concat_map(\(i) -> instance_findings(i, classes, scope), items)
+  concat_map(\(i) -> instance_findings(i, classes, scope, validate), items)
 
 fn instance_findings(
   i : Item,
   classes : List(Item),
-  scope : MethodScope
+  scope : MethodScope,
+  validate : MethodCheck
 ) : List(Finding) ! {Fresh} =
   match i of
     IInstance { name = n, cls = cls, decls = ds, .. } =>
       let symbol = nominal_name(cls, type_scope(scope.env))
       let candidates = filter(\(c) -> declares_class(symbol, c), classes)
       map(
-          \(d) -> Finding { name = "{n}.{d.name}", offset = d.span.lo, verdict = method_verdict(i, d, candidates, scope) },
+          \(d) -> Finding { name = "{n}.{d.name}", offset = d.span.lo, verdict = method_verdict(i, d, candidates, scope, validate) },
           ds,
         )
     _ => []
@@ -912,7 +929,8 @@ fn method_verdict(
   i : Item,
   d : Decl,
   classes : List(Item),
-  scope : MethodScope
+  scope : MethodScope,
+  validate : MethodCheck
 ) : Verdict ! {Fresh} =
   match (i, classes) of
     (
@@ -924,14 +942,31 @@ fn method_verdict(
           match resolve_method(d, scope.globals) of
             Err(msg) => Rejected(msg)
             Ok(decl) =>
+              let record =
+                match validate of
+                  None => false
+                  Some(_) => true
               let checked = run_tc(
-                  \() -> check_method(decl, (head, ctx), (param, m.ty), scope, false),
+                  \() -> check_method(decl, (head, ctx), (param, m.ty), scope, record),
                 )
-              method_result(checked, d)
+              match (checked, validate) of
+                (Ok(info), Some(check)) =>
+                  check(method_source(decl, scope), info)
+                _ => method_result(checked, d)
         _ => Rejected("unknown class method {d.name}")
     _ => Rejected("unknown instance class")
 
-fn resolve_method(
+fn method_source(decl : Decl, scope : MethodScope) =
+  SourceDecl {
+    decl = decl,
+    constant = false,
+    scope = scope.env,
+    ctors = index_ctors(scope.ctors),
+    display = Some(decl.name)
+  }
+
+-- | Use the same resolved method body for checking and verification.
+pub fn resolve_method(
   d : Decl,
   globals : Option(Names)
 ) : Result(Decl, String) ! {Fresh} =
@@ -960,6 +995,15 @@ fn method_result(result : Result(Inferred, TcError), d : Decl) : Verdict =
       Located(
           located("E3006", "method effects {b} exceed {a}", "", d.body.span),
         )
+    Err(MismatchAt(lo, hi, a, b)) =>
+      let site = { d.body.span | lo = lo, hi = hi }
+      Located(
+          located("E1022", "type mismatch: expected {b}, got {a}", "", site),
+        )
+    Err(Mismatch(a, b)) =>
+      Located(located("E1022", diagnostic(Mismatch(a, b)), "", d.body.span))
+    Err(FaultAt(code, lo, hi, message)) =>
+      Located(located(code, message, "", { d.body.span | lo = lo, hi = hi }))
     Err(err) => Rejected(diagnostic(err))
     Ok(_) => Checked
 
@@ -1031,7 +1075,7 @@ pub fn library_audit(
 ) : Audit ! {Fresh} =
   let (decls, solutions) = bodies
   let ctors = scope.ctors
-  let methods = check_methods(m.items, scope)
+  let methods = check_methods(m.items, scope, None)
   let index = map_from_list(solutions)
   let names = map(\(p) -> fst(p).name, decls)
   let issues =
@@ -1042,11 +1086,61 @@ pub fn library_audit(
   let ops = operation_table(m.items)
   let findings = map(\(p) -> library_finding(fst(p), index, ctors, ops), decls)
   let result = audit(m.path, m.items, append(findings, methods), issues)
-  if mode == ShowSchemes then
+  if mode == Reference then
+    let functions = concat_map(\(p) -> reference_row(m.path, p), solutions)
+    let bodies = attempt(\() -> method_bodies(m.items, scope))
+    let implementations =
+      match bodies of
+        Err(reason) => [encode(JArr([JStr(m.path), JStr(reason)]))]
+        Ok(ds) =>
+          concat_map(
+              \(impl) -> reference_row(m.path, ("{impl.owner}.{impl.method}", Ok(impl.info))),
+              ds,
+            )
+    { result | schemes = append(functions, implementations) }
+  elif mode == Interfaces then
+    let exposed = set_from_list(concat_map(public_name, m.items))
+    let lines = concat_map(\(p) -> interface_row(m.path, exposed, p), solutions)
+    { result | schemes = lines }
+  elif mode == ShowSchemes then
     let lines = concat_map(\(p) -> library_scheme(m.path, p), solutions)
     { result | schemes = lines }
   else
     result
+
+-- Keep each typed occurrence in its defining file's byte coordinates.
+fn reference_row(owner, p : (String, Result(Inferred, TcError))) =
+  match p of
+    (name, Ok(info)) =>
+      let home =
+        if owner == "<prelude>" then
+          "Base"
+        else
+          owner
+      let nodes = map(
+          \(node) -> let span = fst(node).span in JArr([JInt(span.lo), JInt(span.hi), JStr(show_vty(snd(node)))]),
+          info.nodes,
+        )
+      let goals = map(\(g) -> (g.cls, g.arg), info.predicates)
+      let signature = show_signature(info.scheme, goals)
+      [encode(JArr([JStr(home), JStr(name), JStr(signature), JArr(nodes)]))]
+    _ => []
+
+fn public_name(item : Item) =
+  match item of
+    IDecl { decl = d, vis = Some(_), .. } => [d.name]
+    _ => []
+
+fn interface_row(owner, exposed, p : (String, Result(Inferred, TcError))) =
+  match p of
+    (name, Ok(info)) if owner == "<prelude>" || set_member(name, exposed) =>
+      let home =
+        if owner == "<prelude>" then
+          "Base"
+        else
+          owner
+      ["{home}\t{name} : {show_scheme(info.scheme)}"]
+    _ => []
 
 fn library_finding(
   d : Decl,
@@ -1130,7 +1224,18 @@ pub fn prepare_module(
       names,
     )
   let (values, imported) = imported_scope(m.items, exports)
-  let outer = append(prelude_values(base), append(values, base))
+  let public_classes = set_from_list(
+      concat_map(
+          \(dep) -> map(\(name) -> (dep.path, name), concat_map(public_class, dep.items)),
+          dependencies,
+        ),
+    )
+  let inherited = filter_map(
+      \(e) -> match e.kind of { MethodExport(cls) if e.path == e.via && e.path /= m.path && set_member((e.path, cls), public_classes) => Some(import_value((e.name, e))), _ => None },
+      exports,
+    )
+  let outer =
+    append(prelude_values(base), append(values, append(base, inherited)))
   let (methods, faults) =
     class_signatures(m.items, Cons(BTypes(names), ctor_env(local, outer)))
   let scope = op_env(
@@ -1409,14 +1514,7 @@ fn method_body(
         Err(e) => reject(diagnostic(e))
         Ok(info) =>
           let key = "$instance.{n}.{d.name}"
-          let input =
-            SourceDecl {
-              decl = { decl | name = key },
-              constant = false,
-              scope = scope.env,
-              ctors = index_ctors(scope.ctors),
-              display = Some(key)
-            }
+          let input = method_source({ decl | name = key }, scope)
           Implementation {
             owner = n,
             standby = false,

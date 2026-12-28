@@ -77,6 +77,7 @@ pub type EnvEntry
   -- The tail contains only closed declarations. Lexical cells, solver
   -- metavariables and handler frames live strictly above this boundary.
   | BClosed
+  | BDeferredHoles
   | BGlobals(Map(String, EnvEntry))
   -- Inferred values from earlier groups. Misses fall through to this
   -- declaration's own module imports.
@@ -110,7 +111,9 @@ pub fn lookup_scheme(name : String, env : List(EnvEntry)) : Option(Scheme) =
             None
           else
             lookup_scheme(name, rest)
-        BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
+        BClosed | BDeferredHoles | BScope(
+          _
+        ) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
           lookup_scheme(name, rest)
         BPublished(values) =>
           match map_lookup(name, values) of
@@ -143,7 +146,9 @@ pub fn instance_get(
             Some(info)
           else
             instance_get(name, rest)
-        BClosed | BScope(_) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
+        BClosed | BDeferredHoles | BScope(
+          _
+        ) | BGiven(_) | BTypes(_) | BCells(_) | BPending(_) =>
           instance_get(name, rest)
         -- Instances are lexical. Published groups start the module scope,
         -- so no handler instance can occur below this boundary.

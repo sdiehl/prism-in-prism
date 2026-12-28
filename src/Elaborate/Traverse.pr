@@ -5,7 +5,7 @@ import Core (..)
 import Data.Foldable (any, elem, length)
 import Data.List (..)
 import Elaborate.Build (comp, operands)
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Syntax.Source (Span)
 
 -- Same bound as the reference derivation for expanding type arguments.

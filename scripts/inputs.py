@@ -31,12 +31,23 @@ def archive(source, target):
                             tar.addfile(info, stream)
 
 
+def check_formatter(std):
+    """The compiler vendors the closed formatter imports until the seed catches up."""
+    if not (std / "Syntax/Format/Inferred.pr").exists():
+        return  # The published predecessor predates the corrected formatter.
+    for name in ("Format", "Format/Decl", "Format/Expr", "Format/Pat", "Format/Inferred"):
+        module = Path("Syntax") / (name + ".pr")
+        if (std / module).read_bytes() != (seed.ROOT / "src" / module).read_bytes():
+            raise ValueError(f"refresh compiler formatter from {std / module}")
+
+
 def prepare(source, work):
     tree = work / "inputs"
     shutil.copytree(source / "lib", tree / "lib")
     modules = re.findall(r"^import ([\w.]+) ", (tree / "lib/prelude.pr").read_text(), re.M)
     (tree / "imports").write_text("\n".join(sorted(modules)))
     std = tree / "lib/std"
+    check_formatter(std)
     files = sorted(".".join(p.relative_to(std).with_suffix("").parts)
                    for p in std.rglob("*.pr"))
     if not files or len(files) != len(set(files)):

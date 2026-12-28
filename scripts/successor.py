@@ -12,6 +12,7 @@ from build import ROOT
 from native_bootstrap import link_tools, environment
 from runtime import CC, libraries, install_tools
 import seed
+import single_binary
 import inputs
 import semantic_prelude
 from rebuild import tree_digest
@@ -39,12 +40,42 @@ def stamp(path, *, independent=False):
     return version
 
 
-def assemble(previous, prefix, *, source=None):
+def predecessor_driver(previous):
+    """Accept a copied executable or an installation, including split stages."""
+    driver = previous if previous.is_file() else previous / "bin/prism"
+    if not driver.is_file():
+        raise ValueError(f"missing predecessor tool {driver}")
+    with driver.open("rb") as stream:
+        magic = stream.read(4)
+    if magic in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+        return driver, True
+    if previous.is_file() or not magic.startswith(b"#!"):
+        raise ValueError("expected a native Prism executable or split installation")
+    for name in ("compiler", "frontend"):
+        if not (previous / "bin" / name).is_file():
+            raise ValueError(f"missing predecessor tool {name}")
+    return driver, False
+
+
+def pinned_resources(image, project):
+    seed.sources("lib", image / "lib")
+    seed.packages(image / "lib/packages")
+    semantic_prelude.require_library(image / "lib")
+    shim = libraries(image / "runtime")
+    shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
+    shutil.copyfile(project / "prism.lock", image / "lib/compiler.lock")
+    shutil.copytree(ROOT / "terminal/System", image / "lib/packages/System", dirs_exist_ok=True)
+    return dict(library=seed.SEED_VERSION, seed=seed.SEED, lock=seed.LOCK,
+                packages=seed.BUNDLES, abi=seed.STANDARD, int_float=shim)
+
+
+def assemble(previous, prefix, *, source=None, single=False):
     if prefix.exists():
         raise ValueError(f"choose a new installation directory: {prefix}")
-    for tool in ("prism", "compiler", "frontend"):
-        if not (previous / "bin" / tool).is_file():
-            raise ValueError(f"missing predecessor tool {tool}")
+    driver, unified = predecessor_driver(previous)
+    single = single or (unified and source is None)
+    if single and source is not None:
+        raise ValueError("the single executable requires pinned runtime inputs")
     cc = shutil.which(CC)
     if not cc:
         raise ValueError(f"missing compiler {CC}")
@@ -56,32 +87,29 @@ def assemble(previous, prefix, *, source=None):
         image = work / "image"
         tools = image / "bin"
         tools.mkdir(parents=True)
-        shutil.copy2(ROOT / "scripts/prism", tools / "prism")
+        resources = work / "resources" if single else image
         version = stamp(project / "src/Stage0.pr", independent=source is not None)
         # Never inherit a development worker, library, or runtime override.
         env = environment(work, link_tools(work))
         env.pop("PRISM_FRONTEND")
         env["PRISM_CC"] = str(Path(cc).absolute())
-        predecessor = "0.38.0"  # Frozen self-hosted builder, independent of the library seed.
 
         def check_version(driver, version):
             expected = f"prism {version}\n".encode()
             if subprocess.check_output([driver, "--version"], cwd=project, env=env) != expected:
                 raise ValueError(f"expected prism {version} from {driver}")
 
-        driver = previous / "bin/prism"
-        check_version(driver, predecessor)
+        # Accept the frozen recovery image and the next self-hosted seed.
+        # Pin the actual version and tree digest in the build receipt.
+        stamp_bytes = subprocess.check_output([driver, "--version"], cwd=project, env=env)
+        if stamp_bytes not in (b"prism 0.38.0\n", b"prism 0.39.0\n", f"prism {version}\n".encode()):
+            raise ValueError(f"unsupported predecessor {stamp_bytes!r}")
+        predecessor = stamp_bytes.decode().split()[1]
         if source is None:
             for name in ("prism.pr", "prism.lock"):
                 shutil.copyfile(ROOT / name, project / name)
             shutil.copytree(ROOT / "vendor", project / "vendor")
-            seed.sources("lib", image / "lib")
-            seed.packages(image / "lib/packages")
-            shim = libraries(image / "runtime")
-            provenance = dict(library=seed.SEED_VERSION, seed=seed.SEED, lock=seed.LOCK,
-                              packages=seed.BUNDLES, abi=seed.STANDARD,
-                              int_float=shim)
-            semantic_prelude.require_library(image / "lib")
+            provenance = pinned_resources(resources, project)
         else:
             generated = work / "generated"
             inputs.regenerate(driver, source, generated, independent=True)
@@ -93,18 +121,32 @@ def assemble(previous, prefix, *, source=None):
             provenance["int_float"] = libraries(image / "runtime", source=frozen / "runtime")
         semantic_prelude.compatibility(project / "src/Semantic/Prelude.pr")
         provenance["legacy_rows"] = semantic_prelude.ROWS
-        shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
-        for unit, name in (("Main", "frontend"), ("Compiler", "compiler")):
-            subprocess.run([driver, "build", f"src/{unit}.pr", "--opt", "2",
-                            "--backend-opt", "0", "-o", tools / name],
-                           cwd=project, env=env, check=True)
-        install_tools(image, project / "src", env)
+        if single:
+            for directory in ("terminal", "single"):
+                shutil.copytree(ROOT / directory, project / directory)
+            binary = single_binary.build(project, resources, work / "unified", driver, cc)
+            single_binary.strip(binary)
+            binary.rename(tools / "prism")
+        else:
+            shutil.copy2(ROOT / "scripts/prism", tools / "prism")
+            shutil.copyfile(project / "src/Stage0.pr", image / "lib/packages/Stage0.pr")
+            # Compile against the library we ship, even with an older predecessor.
+            build_env = dict(env, PRISM_LIB=str(image / "lib"))
+            for unit, name in (("Main", "frontend"), ("Compiler", "compiler")):
+                subprocess.run([driver, "build", f"src/{unit}.pr", "--opt", "2",
+                                "--backend-opt", "0", "-o", tools / name],
+                               cwd=project, env=build_env, check=True)
+            install_tools(image, project / "src", env)
         check_version(tools / "prism", version)
         subprocess.run([tools / "prism", "check", "--no-cache", "src/Stage0.pr"],
                        cwd=project, env=env, check=True)
         receipt = dict(predecessor=predecessor, compiler=version, **provenance,
                        source=tree_digest(project / "src"), previous=tree_digest(previous),
-                       tools=tree_digest(tools), core_opt=2, backend_opt=0)
+                       tools=tree_digest(tools), core_opt=2, backend_opt=2 if single else 0)
+        if single:
+            receipt.update(layout="single", resources=tree_digest(resources),
+                           terminal=tree_digest(project / "terminal"),
+                           adapters=tree_digest(project / "single"))
         (image / "build.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         image.rename(prefix)
 
@@ -117,6 +159,8 @@ if __name__ == "__main__":
     build = sub.add_parser("build")
     build.add_argument("previous", type=Path)
     build.add_argument("prefix", type=Path)
+    build.add_argument("--single", action="store_true",
+                       help="produce bin/prism alone from a split predecessor")
     build.add_argument("--source", type=Path,
                        help="derive a new native library root from an offline source distribution")
     options = parser.parse_args()
@@ -124,4 +168,4 @@ if __name__ == "__main__":
         stamp(options.path)
     else:
         assemble(options.previous.resolve(strict=True), options.prefix.resolve(),
-                 source=options.source.resolve(strict=True) if options.source else None)
+                 single=options.single, source=options.source.resolve(strict=True) if options.source else None)

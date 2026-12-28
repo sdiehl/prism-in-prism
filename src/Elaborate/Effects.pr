@@ -7,12 +7,12 @@ import Data.Foldable (length, any, elem)
 import Data.Name (bound_name, name_id)
 import Elaborate.Build (comp, bind_result, operands, widen_closure, pure_unit)
 import Elaborate.Types (variables, core_type, recovered, value_rows, used_rows)
-import HIR (Term)
+import Infer.HIR (Term)
 import Infer.Instance (CellInfo, Alias)
 import Infer.Environment (
   EnvEntry, operation_get, loop_break_op, loop_continue_op
 )
-import Refusal (Refusal, reject)
+import Common.Refusal (Refusal, reject)
 import Solve (..)
 import Syntax.Ast (..)
 

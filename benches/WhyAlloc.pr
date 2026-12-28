@@ -8,18 +8,18 @@ import Compiler.Explain (
   Report, Site, Attempt, SelfHosted, explain, query, report_json, with_profile,
   rank_misses
 )
-import AllocationBody (action_body)
+import Lowered.AllocationBody (action_body)
 import Backend.Mangle (native_symbol)
 import Backend.Pipeline (verified_program)
 import Backend.Emit (emit_module)
 import Lowered (Entry)
-import LoweredWire (read_lowered, read_post_effect)
-import Ownership (own)
+import Lowered.Wire (read_lowered, read_post_effect)
+import Ownership.Pipeline (own)
 import Data.Foldable (find)
 import Data.String (trim)
 import Data.List (map, concat_map, map_accum)
 import Data.Bytes (string_to_bytes, write_bytes)
-import Refusal (attempt, reject, or_reject)
+import Common.Refusal (attempt, reject, or_reject)
 
 let observer = "prism_observe_cell"
 

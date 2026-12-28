@@ -3,7 +3,7 @@ import Lowered (..)
 import Ownership.Reuse (reuse)
 import Ownership.Borrow (Loans)
 import Ownership.Balance (balanced)
-import Refusal (attempt)
+import Common.Refusal (attempt)
 import Data.Map (map_empty)
 import Data.Set (set_from_list)
 

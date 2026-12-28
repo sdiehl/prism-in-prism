@@ -1,5 +1,5 @@
 import Core (..)
-import CoreWire (function_tokens)
+import Core.Wire (function_tokens)
 import Json (JArr, encode)
 import Test (expect_equal)
 

@@ -1,8 +1,8 @@
 -- | A dependency-addressed index of verified Core. This is a separate
 -- domain from store objects, whose published encoding is untyped.
-import Content (digest, framed)
+import Common.Content (digest, framed)
 import Core (CoreFn, Operation, DataDef)
-import CoreWire (
+import Core.Wire (
   CoreToken, Scalar, Slot, Target, Nominal, OperationRef, definition_tokens,
   predicate_tokens, operation_tokens, layout_tokens, verified_entries, Verified
 )
@@ -14,7 +14,7 @@ import Data.Map (
 import Data.String (str_join)
 import Semantic.Graph (Subject, schema, object_schema, link_subjects)
 import Json (encode)
-import Refusal (reject)
+import Common.Refusal (reject)
 
 -- Number identities in first-occurrence order within one definition.
 -- Callee identity is supplied by the graph, never its source spelling.

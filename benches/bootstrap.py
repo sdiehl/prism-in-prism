@@ -121,6 +121,8 @@ def frontend(verb, entry):
         shutil.copytree(ROOT / "src", work / "src")
         shutil.copytree(RUST / "lib", work / "lib")
         source = work / "src" / entry
+        if entry == "CoreWire.pr":
+            shutil.copyfile(ROOT / "tests/differential" / entry, source)
         env = {"PATH": str(work / "empty"), "HOME": str(work)}
         if verb == "rust-check":
             return [TARGET / "scheme-oracle", source, "--check"], env

@@ -233,6 +233,7 @@ fn node(s : Scope, n : CompNode, result : CoreType) : Comp ! {Fresh} =
     PrintInt(v) => make(PrintInt(value(s, v)))
     PrintText(v) => make(PrintText(value(s, v)))
     Trap(v) => make(Trap(value(s, v)))
+    DeferredFault(msg) => make(DeferredFault(msg))
     Newline => make(Newline)
 
 fn rewrite(s : Scope, c : Comp) : Comp ! {Fresh} =

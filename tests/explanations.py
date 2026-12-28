@@ -78,6 +78,18 @@ def exercise(image, work):
     assert trace["row"] == "absent" and not trace["truncated"]
     assert [s["kind"] for s in trace["steps"]] == ["row", "handled", "call", "perform"]
     assert [s["parent"] for s in trace["steps"]] == [-1, 0, 1, 2]
+    masked = work / "Masked.pr"
+    masked.write_text("""effect Ask
+  ask() : Int
+
+fn masked_call() = mask<Ask>(ask())
+fn main() = ()
+""")
+    steps = query("why-effect", "masked_call", "Ask", masked)["steps"]
+    assert [step["kind"] for step in steps] == ["row", "mask", "perform"], steps
+    assert steps[2]["parent"] == steps[1]["id"]
+    assert all(step["kind"] != "mask" for step in query("why-effect", "masked_call", "ask", masked)["steps"])
+
     def resumption(name, label, source):
         result = query("why-effect", name, label, source)
         assert not result["o2_truncated"]

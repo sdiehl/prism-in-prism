@@ -2,26 +2,38 @@
 -- Specialize unused ambient row tails to empty at this closed module boundary.
 import Control.Fresh (Fresh, fresh)
 import Core (..)
-import IntegerRange (fits_signed, fits_unsigned, fits_immediate)
-import EffectTrace (trace_effect)
-import Policy (Raw)
+import Elaborate.Session (snapshot)
+import Core.Display (session_core)
+import Infer.IntegerRange (fits_signed, fits_unsigned)
+import Core.EffectTrace (trace_effect)
+import Driver.Policy (Raw)
 import Elaborate.Visitors (resolve_visitors)
 import Semantic.Index (core_index)
 import Semantic.Identity (definition_address, semantic_bundle)
 import Elaborate.Calls (direct_calls)
-import Data.Map (map_empty, map_insert, map_lookup, map_from_list)
+import Data.Map (
+  map_member, map_map_values, map_to_list, map_empty, map_insert, map_lookup,
+  map_from_list
+)
 import Data.Set (set_member, set_from_list)
 import Elaborate.Traverse (Traversal, visit_call, traversal_functions)
 import Data.Name (bound_name, name_id)
-import CoreWire (document, checked_document, verify_module)
-import Execution.Report (observation)
-import Coverage (
+import Core.Wire (check_fragment, document, checked_document, verify_module)
+import Execution.Report (observation, run_example, step_ruler, timeline)
+import Infer.Coverage (
   ReportMode, Identify, SemanticIndex, SemanticBundle, TraceEffect,
-  CoreCoverage, EmitTrace, EmitOptimized, EmitNative, EmitMachine,
-  AllocationSites, EmitSelected, EmitConfig, ConfigProfile, ObserveEntry
+  CoreCoverage, EmitTrace, EmitPlan, EmitOptimized, EmitNative, EmitMachine,
+  LiveContext, AllocationSites, SessionCore, SessionValue, EmitSelected,
+  EmitConfig, ConfigProfile, ConfigRefusal, ObserveEntry, EmitHir, EmitBrowser,
+  RunExample, StepRuler, Timeline
 )
-import Configure (config_steps, config_entry, projection, profile_result)
-import Native (native_module, machine_module, selected_core, optimized_program)
+import Driver.Configure (
+  config_steps, config_entry, projection, profile_result, profile_fault
+)
+import Driver.Native (
+  native_module, machine_module, browser_module, selected_core, pass_documents,
+  optimized_program
+)
 import Optimize.Trace (trace_documents, optimized_document)
 import Data.List (..)
 import Data.Foldable (length, any, elem)
@@ -52,7 +64,9 @@ import Elaborate.Build (
   while_worker, never_name, never_call, never_worker, widen_closure,
   generalized, pure_bool, pure_int, pure_text, pure_unit
 )
-import HIR (Term, CheckedBody, HirDecl, ModuleInput, build_hir, checked_body)
+import Infer.HIR (
+  Term, CheckedBody, HirDecl, ModuleInput, build_hir, checked_body
+)
 import Elaborate.Types (
   checked_term, variables, effect_row, core_type, instantiation, value_rows,
   call_arguments, least_rows, respelled, layout, layouts, variant_named,
@@ -60,15 +74,17 @@ import Elaborate.Types (
 )
 import Elaborate.Pattern (Matrix, compile_match)
 import Infer.Instance (Inferred, parents)
-import Refusal (Refusal, attempt, refuse, invariant, unsupported_at)
-import Reports (owner_of, located, Site)
+import Common.Refusal (
+  Refusal, attempt, refuse, or_reject, invariant, unsupported_at
+)
+import Reports.Problem (owner_of, located, Site)
 import Core.Contracts (runtime_index)
 import Data.String (str_join)
 import Infer.Annotation (unique_strings, tyvars_of, rowvars_of)
 import Solve (..)
 import Syntax.Ast (..)
 import Syntax.Source (Span)
-import Unboxed (unboxed_fields)
+import Core.Unboxed (unboxed_fields)
 
 type Header = Header {
   predicates: List(Goal),
@@ -87,6 +103,7 @@ type Header = Header {
 }
 
 type Context = Context {
+  slots: Map(String, CoreSignature),
   site: Site,
   owner: Option(String),
   origin: Option((String, Int, Int)),
@@ -403,11 +420,26 @@ fn reference_value(
           let types = instantiation(ids, template, ty)
           comp(ty, Return(Var(bound_name(x.binder), ty, types)))
         _ => comp(x.ty, Return(use_local(x)))
+    None if map_member(key, ctx.slots) =>
+      let Some(f) = map_lookup(key, ctx.slots)
+      else
+        invariant(ctx.site, "missing session value")
+      let (types, rows) = call_arguments(
+          f.variables,
+          f.rows,
+          (
+              TThunk(TFunction([], [], f.result, [])),
+              TThunk(TFunction([], [], ty, [])),
+            ),
+          [],
+          [],
+        )
+      comp(ty, Direct(key, types, rows, [], []))
     None =>
       match variant_named(ctx.data, ty, key) of
         Some(v) => construct(ctx.site, v, ty, [])
         None =>
-          let TThunk(TFunction([], args, ret, observed)) = ty
+          let TThunk(TFunction([], args, ret, _)) = ty
           else
             let h = function_in(ctx, key)
             let (types, rows) =
@@ -564,8 +596,10 @@ fn computed(
     unsupported_at(ctx.site, "expected closure")
   let checked = zip_with(generalized, params, inputs)
   let x = local("callee", first.result)
+  -- An indirect call has the same callback convention as a direct call.
+  -- Widen only after opening the callee, when the domain is concrete.
   if is_nil(ids) then
-    operands(checked) fn(vs)
+    operands(zip_with(widen_closure, params, checked)) fn(vs)
       bind_result(first, x, apply_closure(ctx.site, x, vs))
   else
     let held = map(\(c : Comp) -> c.result, checked)
@@ -574,7 +608,8 @@ fn computed(
       bind_parameters(ids, types, TThunk(TFunction([], params, result, row)))
     let y = local("instance", ty)
     let value = comp(ty, Return(Var(bound_name(x.binder), ty, types)))
-    operands(checked) fn(vs)
+    let domain = map(\(t) -> bind_parameters(ids, types, t), params)
+    operands(zip_with(widen_closure, domain, checked)) fn(vs)
       bind_result(
           first,
           x,
@@ -615,7 +650,20 @@ fn callee(ctx : Context, head : Term) : Comp ! {Fresh, Refusal} =
         Some(x) =>
           match x.ty of
             TThunk(TFunction([], _, _, _)) => comp(x.ty, Return(use_local(x)))
-            _ => reference_value(ctx, key, direct_type(ctx.site, head.ty))
+            TThunk(TFunction(ids, args, result, row)) =>
+              -- The call site may include ambient effects. Infer the type
+              -- arguments from the domain and answer, then instantiate the
+              -- closure's own row along with them.
+              let signature = TThunk(TFunction([], args, result, []))
+              let types =
+                instantiation(ids, signature, direct_type(ctx.site, head.ty))
+              let ty = bind_parameters(
+                  ids,
+                  types,
+                  TThunk(TFunction([], args, result, row)),
+                )
+              comp(ty, Return(Var(bound_name(x.binder), ty, types)))
+            _ => invariant(ctx.site, "expected local function")
         None => reference_value(ctx, key, direct_type(ctx.site, head.ty))
     _ => lower(ctx, head)
 
@@ -782,6 +830,7 @@ fn named_call(
 ) : Comp ! {Fresh, Refusal} =
   match local_in(ctx.locals, key) of
     Some(_) => computed(ctx, head, inputs)
+    None if map_member(key, ctx.slots) => computed(ctx, head, inputs)
     None =>
       match variant_named(ctx.data, ty, key) of
         Some(v) => packed(ctx.site, { v | origin = ctx.origin }, ty, inputs)
@@ -796,7 +845,7 @@ fn named_call(
           let (types, checked) =
             call_types(ctx.site, target, actual, effect_row(latent))
           let type_args = zip(target.variables, types)
-          let (rows, ty) = least_rows((target.rows, target.params, target.result), type_args, map(\(arg) -> arg.result, inputs), (
+          let (rows, result_ty) = least_rows((target.rows, target.params, target.result), type_args, map(\(arg) -> arg.result, inputs), (
               checked,
               ty,
             ))
@@ -808,7 +857,7 @@ fn named_call(
             map(\(t) -> specialize_type(type_args, row_args, t), target.params)
           operands(zip_with(widen_closure, params, inputs)) fn(vs)
             comp(
-                ty,
+                result_ty,
                 Direct(
                     target.name,
                     types,
@@ -1031,12 +1080,7 @@ fn literal(
   n : Int
 ) : Comp ! {Fresh, Refusal} =
   if ty == TInt then
-    if not(fits_immediate(n)) then
-      comp(TInt, BuiltinCall(runtime("BigLit", [TString], TInt), [
-          TextVal(show(n)),
-        ]))
-    else
-      pure_int(n)
+    pure_int(n)
   elif ty == TFloat then
     comp(TFloat, BuiltinCall(parse_float(), [TextVal(show(n))]))
   elif ty == long_type && fits_signed(n) then
@@ -1296,6 +1340,8 @@ fn lower(parent : Context, e : Term) : Comp ! {Fresh, Refusal} =
     (EInt(text, _), []) =>
       literal(ctx.site, ctx.evidence, ty, integer(ctx.site, text))
     (EBool(b), []) => pure_bool(b)
+    (EHole(name), []) =>
+      comp(ty, DeferredFault("deferred hole ?{name} at byte {e.expr.span.lo}"))
     (EUnit, []) => pure_unit
     (EVar(key), []) => reference_value(ctx, key, ty)
     (EStr(s), []) => pure_text(s)
@@ -1420,7 +1466,9 @@ fn lower_control(
     _ => unsupported_at(ctx.site, "unsupported Core expression")
 
 type BodyScope = BodyScope {
+  slots: Map(String, CoreSignature),
   preserve_result: Bool,
+  display_result: Bool,
   tracing: Bool,
   methods: Map(String, DictMethod),
   visitors: List(Traversal),
@@ -1459,6 +1507,7 @@ fn lower_body(
   let ds = map(evidence_param, h.needs)
   let ctx =
     Context {
+      slots = scope.slots,
       site = Site { owner = owner_of(h.decl), range = h.body.expr.span },
       owner = if scope.tracing then Some(h.name) else None,
       origin = None,
@@ -1476,10 +1525,14 @@ fn lower_body(
     widen_closure(h.result, generalized(h.result, lower(ctx, h.body)))
   if not(same_type(answer.result, h.result)) then
     invariant(ctx.site, "Core result mismatch in {h.name}")
-  -- The native ABI discards the entry result. The report observes it.
+  -- Browser examples display pure expression results. Programs with console
+  -- effects supply their own transcript, even when main returns a value.
   let body =
     if (not(scope.preserve_result) && h.name == "main" && not(h.result == TUnit)) then
-      bind_result(answer, local("result", h.result), pure_unit)
+      if scope.display_result && is_nil(effects_of(answer)) then
+        direct_print(ctx.evidence, answer, true)
+      else
+        bind_result(answer, local("result", h.result), pure_unit)
     else
       answer
   (
@@ -1518,7 +1571,7 @@ fn check_item(owner : String, i : Item) : Unit ! {Refusal} =
       ..
     } | IClass { .. } | IInstance { .. } | ISynonym { .. } | ICanonical { .. } =>
       ()
-    IDecl { decl = d, declkind = kind, .. } if kind == "fn" || kind == "const" =>
+    IDecl { declkind = kind, .. } if kind == "fn" || kind == "const" =>
       -- The checker has validated contract expressions separately from the
       -- executable body. Compilation makes no claim that they hold.
       ()
@@ -1588,21 +1641,42 @@ fn unshadowed(input : ModuleInput) =
 -- | Lower the checked declarations of one module to Core.
 pub fn elaborate_module(
   input : ModuleInput,
-  mode : ReportMode
-) : String ! {Fresh, Refusal} =
+  mode : ReportMode,
+  live : Option(LiveContext)
+) : (String, List(CoreFn)) ! {Fresh, Refusal} =
   let every = append(input.implementations, input.methods)
   let implementations = map(\(m) -> widened(every, m), input.implementations)
   let methods = map(\(m) -> widened(every, m), input.methods)
   let shared = { input | implementations = implementations, methods = methods }
-  lowered(shared, mode)
+  lowered(shared, mode, live)
 
-fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
+fn hir_term(t : Term, indent : String) : String =
+  let at = t.expr.span
+  let label =
+    match t.expr.node of
+      EVar(key) => key
+      ECall(_, _) => "call"
+      _ => "expr"
+  let here = "{indent}[{at.lo}..{at.hi}] {label} : {show_vty(t.ty)}"
+  str_join("\n", Cons(here, map(\(c) -> hir_term(c, "{indent}  "), t.children)))
+
+fn hir_decl(d : HirDecl) =
+  let f = known(d)
+  "{f.name} : {show_scheme(f.info.scheme)}\n{hir_term(f.body, "  ")}"
+
+fn lowered(
+  input : ModuleInput,
+  mode : ReportMode,
+  live : Option(LiveContext)
+) : (String, List(CoreFn)) ! {Fresh, Refusal} =
   let ops = input.ops
   let wired = unshadowed(input)
   let items = input.items
   let owned = input.owned
   let methods = input.implementations
-  if mode == CoreCoverage then
+  if mode == EmitHir then
+    (str_join("\n\n", map(hir_decl, build_hir(input, false).inputs)), [])
+  elif mode == CoreCoverage then
     let cs = append(owned, wired)
     let names = unique_strings(map(\(c) -> c.parent, cs))
     let data = available_layouts(names, cs)
@@ -1636,7 +1710,9 @@ fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
     let fs = reverse(headers)
     let scope =
       BodyScope {
+        slots = map_empty,
         preserve_result = false,
+        display_result = false,
         tracing = false,
         methods = method_index(rules),
         visitors = visitors_of(derives),
@@ -1646,10 +1722,10 @@ fn lowered(input : ModuleInput, mode : ReportMode) : String ! {Fresh, Refusal} =
         rules = index_rules(rules),
         runtime = runtime_index()
       }
-    str_join("\n", reverse(body_lines(scope, fs, errors)))
+    (str_join("\n", reverse(body_lines(scope, fs, errors))), [])
   else
     let _checked = map(\(site) -> check_item(fst(site), snd(site)), items)
-    emit_module(input, mode)
+    emit_module(input, mode, live)
 
 fn method_header(seed : List(Rule), m : Implementation) : Header ! {Refusal} =
   header(seed, checked_body(m.input, m.info))
@@ -2056,11 +2132,38 @@ fn link_methods(
       )
     append(callers, link_methods(entries, rest, scope))
 
-fn emit_module(
-  input : ModuleInput,
-  mode : ReportMode
-) : String ! {Fresh, Refusal} =
-  let ops = input.ops
+-- Core retains the constructor but erases the newtype distinction.
+fn transparent_constructor(site : (String, Item)) =
+  let (owner, item) = site
+  match item of
+    IData { nt = true, ctors = [ctor], .. } =>
+      [if owner == "" then ctor.name else "{owner}.{ctor.name}"]
+    _ => []
+
+fn require_entry(fs : List(Header), mode : ReportMode) =
+  match filter(\(f) -> f.name == "main", fs) of
+    [f] if is_nil(f.params) => ()
+    _ if configuration_mode(mode) => ()
+    f :: _ =>
+      refuse(
+          located(
+              "elaborate",
+              "Core requires a main() without parameters",
+              "",
+              f.decl.span,
+            ),
+        )
+    [] =>
+      refuse(
+          located(
+              "elaborate",
+              "Core requires a main() without parameters",
+              "",
+              Span { lo = 0, hi = 0 },
+            ),
+        )
+
+fn module_rules(input : ModuleInput) =
   let items = input.items
   let checked = input.checked
   let owned = input.owned
@@ -2085,41 +2188,39 @@ fn emit_module(
     )
   let found =
     append(manual, append(map(\(s) -> s.rule, specs), map(fst, pending)))
-  let rules = with_visitors(
-      append(found, declared_rules(found, input)),
-      visitors_of(derives),
-    )
+  let rules =
+    with_visitors(append(found, declared_rules(found, input)), visitors)
+  (data, rules, implementations, specs, visitors, pending)
+
+fn emit_module(
+  input : ModuleInput,
+  mode : ReportMode,
+  live : Option(LiveContext)
+) : (String, List(CoreFn)) ! {Fresh, Refusal} =
+  let ops = input.ops
+  let (data, rules, implementations, specs, visitors, pending) =
+    module_rules(input)
   let hir = build_hir(input, false)
   let fs =
     append(implementations, map(\(d) -> header(rules, known(d)), hir.inputs))
   -- A library function is lowered when a lowered body calls it.
   let imports = map(\(d) -> header(rules, known(d)), hir.library)
-  match filter(\(f) -> f.name == "main", fs) of
-    [f] if is_nil(f.params) => ()
-    _ if configuration_mode(mode) => ()
-    f :: _ =>
-      refuse(
-          located(
-              "elaborate",
-              "Core requires a main() without parameters",
-              "",
-              f.decl.span,
-            ),
-        )
-    [] =>
-      refuse(
-          located(
-              "elaborate",
-              "Core requires a main() without parameters",
-              "",
-              Span { lo = 0, hi = 0 },
-            ),
-        )
+  require_entry(fs, mode)
   let indexed = index_rules(rules)
   let derived = map(\(s) -> derive_body(s, indexed), specs)
+  let (slots, retained) =
+    match live of
+      Some(state) =>
+        (map_map_values(\(v) -> v.signature, state.slots), state.retained)
+      None => (map_empty, map_empty)
   let scope =
     BodyScope {
-      preserve_result = mode == ObserveEntry,
+      slots = slots,
+      preserve_result = mode == ObserveEntry
+        || mode == RunExample
+        || mode == SessionValue
+        || mode == SessionCore(true),
+      display_result = mode == EmitBrowser,
       tracing = match mode of { AllocationSites(_, _) => true, _ => false },
       methods = method_index(rules),
       visitors = visitors,
@@ -2130,7 +2231,10 @@ fn emit_module(
       runtime = runtime_index()
     }
   let entries = append(
-      map(\(f) -> function_body(scope, f), fs),
+      map(
+          \(f) -> match map_lookup(f.name, retained) of { Some(body) => (body, f.decl.span), None => function_body(scope, f) },
+          fs,
+        ),
       append(derived, concat_map(traversal_functions, visitors)),
     )
   let helpers =
@@ -2147,7 +2251,22 @@ fn emit_module(
   let headers = append(fs, imports)
   let obligations = map(\(h : Header) -> (h.name, h.needs), headers)
   let resolved = resolve_visitors(program, obligations, visitors)
-  output_module(input, mode, data, resolved, headers)
+  match mode of
+    SessionCore(expression) =>
+      let functions = map(fst, resolved)
+      check_fragment(data, map(snd, map_to_list(slots)), functions)
+      (session_core(functions, map(\(h) -> h.name, fs), expression), [])
+    SessionValue =>
+      let functions = map(fst, resolved)
+      check_fragment(data, map(snd, map_to_list(slots)), functions)
+      ("", functions)
+    EmitMachine(_, _, _) =>
+      let closed =
+        match live of
+          Some(state) => snapshot(data, slots, state.values, resolved)
+          None => resolved
+      (output_module(input, mode, data, closed, headers), [])
+    _ => (output_module(input, mode, data, resolved, headers), [])
 
 fn link_loops(linked : List((CoreFn, Span))) =
   let loops = concat_map(
@@ -2197,6 +2316,8 @@ fn output_module(
           optimized_program(data, program),
           cell_names(input),
         )
+    EmitPlan(level, compare) =>
+      pass_documents(ops, data, program, level, compare)
     EmitTrace => trace_documents(ops, data, program)
     EmitOptimized => optimized_document(ops, data, program)
     EmitSelected(level) =>
@@ -2209,6 +2330,7 @@ fn output_module(
           data,
           program,
         )
+    EmitBrowser => browser_module(cell_names(input), ops, data, program)
     EmitMachine(level, route, save) =>
       machine_module(
           (level, route, save),
@@ -2226,6 +2348,29 @@ fn output_module(
           program,
         )
     ObserveEntry => observation(verify_module(data, program))
+    Timeline(request) =>
+      let verified = verify_module(data, program)
+      match (timeline(verified, checked_document(ops, data, verified), request)) of
+        Ok(text) => text
+        Err(msg) =>
+          refuse(located("execution", msg, "", Span { lo = 0, hi = 0 }))
+    RunExample | StepRuler =>
+      let verified = verify_module(data, program)
+      let result =
+        if mode == StepRuler then
+          step_ruler(verified)
+        else
+          let declarations = append(input.items, input.declarations)
+          run_example(
+              verified,
+              concat_map(transparent_constructor, declarations),
+            )
+      match result of
+        Ok(text) => text
+        Err(msg) =>
+          refuse(located("execution", msg, "", Span { lo = 0, hi = 0 }))
+    ConfigRefusal(entry, reason, shapes) =>
+      or_reject(profile_fault(map(fst, program), entry, reason, shapes))
     ConfigProfile(entry, format, budget, recipe, shapes) =>
       match (profile_result(map(fst, program), entry, format, budget, (
             recipe,
@@ -2246,7 +2391,7 @@ fn output_module(
 
 fn configuration_mode(mode) =
   match mode of
-    ConfigProfile(_, _, _, _, _) | EmitConfig => true
+    ConfigProfile(_, _, _, _, _) | ConfigRefusal(_, _, _) | EmitConfig => true
     _ => false
 
 fn cell_names(input : ModuleInput) : List(String) =

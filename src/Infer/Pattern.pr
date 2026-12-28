@@ -3,7 +3,9 @@
 import Control.Fresh (Fresh)
 import Control.Solve (Solve)
 import Data.List (..)
+import Data.Foldable (elem, find)
 import Syntax.Ast (..)
+import Syntax.Source (Span)
 import Solve (..)
 import Infer.Environment (
   want_constructor, want_record_constructor, CtorInfo, EnvEntry, mono,
@@ -36,8 +38,8 @@ pub fn infer_pat(
       unify_v(expected, VTuple(tys))
       infer_pats(items, tys, scope)
     PCtor(name, args) => infer_ctor_pat(name, args, expected, scope)
-    PRecord(name, fields, _rest) =>
-      infer_record_pat(name, fields, expected, scope)
+    PRecord(name, fields, rest) =>
+      infer_record_pat(name, fields, rest, (sp.span, expected), scope)
     POr(_) => tc_fail(Mismatch("expanded pattern", "alternatives"))
 
 -- One metavariable per tuple component, in component order. Spelled out for
@@ -129,12 +131,41 @@ fn infer_ctor_pat(
 fn infer_record_pat(
   name : String,
   fields : List(PatField),
-  expected : VTy,
+  rest : Bool,
+  target : (Span, VTy),
   scope : InferScope
 ) : List(EnvEntry) ! {Solve(Sol), TcFail, Fresh} =
+  let (at, expected) = target
   let (info, params) =
     opened_ctor(name, want_record_constructor, expected, scope)
-  infer_record_pat_fields(info.fields, params, fields, scope)
+  match (find(\(f : PatField) -> not(elem(f.name, info.fields)), fields)) of
+    Some(f) => fail_at("E4004", f.pat.span, "unknown field {f.name} on {name}")
+    None =>
+      validate_fields(name, fields, [])
+      if not(rest) then
+        let supplied = map(\(f : PatField) -> f.name, fields)
+        match find(\(n) -> not(elem(n, supplied)), info.fields) of
+          Some(n) =>
+            fail_at(
+                "E4009",
+                at,
+                "record pattern for {name} omits {n}. Add the field or use ..",
+              )
+          None => ()
+      infer_record_pat_fields(info.fields, params, fields, scope)
+
+fn validate_fields(
+  name : String,
+  fields : List(PatField),
+  seen : List(String)
+) : Unit ! {TcFail} =
+  match fields of
+    [] => ()
+    f :: rest =>
+      if elem(f.name, seen) then
+        fail_at("E6000", f.pat.span, "duplicate field {f.name} on {name}")
+      else
+        validate_fields(name, rest, f.name :: seen)
 
 fn pat_field_get(
   name : String,

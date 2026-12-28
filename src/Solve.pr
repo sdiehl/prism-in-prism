@@ -40,7 +40,9 @@ import Control.Solve (
   Solve, eval_solve, sv_assign, sv_equiv, sv_find, sv_fresh, sv_root, sv_union
 )
 import Control.Fresh (Fresh)
-import Data.String (str_join)
+import Syntax.Ast as A
+import Syntax.Format.Type (fmt_ty)
+import Syntax.Format.Inferred (fmt_inferred, fmt_mismatch)
 import Data.Char (is_lower)
 import Data.Name (Name, Binder, fresh_binder, bound_name, name_id)
 import Data.Foldable (length)
@@ -694,7 +696,8 @@ pub fn unify_v(left : VTy, right : VTy) : Unit ! {Solve(Sol), TcFail} =
     _ => mismatch(a, b)
 
 fn mismatch(a : VTy, b : VTy) : Unit ! {Solve(Sol), TcFail} =
-  tc_fail(Mismatch(show_vty(zonk_v(a)), show_vty(zonk_v(b))))
+  let (x, y) = fmt_mismatch(surface_type(zonk_v(a)), surface_type(zonk_v(b)))
+  tc_fail(Mismatch(x, y))
 
 fn unify_each(
   ctx_a : VTy,
@@ -718,7 +721,7 @@ pub fn unify_c(left : CTy, right : CTy) : Unit ! {Solve(Sol), TcFail} =
     (CFun(p1, b1), CFun(p2, b2)) =>
       unify_each(VThunk(left), VThunk(right), p1, p2)
       unify_c(b1, b2)
-    _ => tc_fail(Mismatch(show_cty(zonk_c(left)), show_cty(zonk_c(right))))
+    _ => mismatch(VThunk(left), VThunk(right))
 
 -- Row unification: after zonking and normalizing, unify the shared labels'
 -- arguments pairwise, then reconcile each side's leftover labels with the
@@ -751,7 +754,8 @@ fn unify_label_args(pairs : List((Label, Label))) : Unit ! {Solve(Sol), TcFail} 
       unify_label_args(rest)
 
 fn row_mismatch(a : Row, b : Row) : a ! {TcFail} =
-  tc_fail(RowMismatch(show_row(a), show_row(b)))
+  let (x, y) = fmt_mismatch(surface_type(VRow(a)), surface_type(VRow(b)))
+  tc_fail(RowMismatch(x, y))
 
 fn solve_row_tail(
   a : Int,
@@ -1087,71 +1091,72 @@ fn inst_tys(
       let m = fresh_ty_meta()
       inst_tys(rest, subst_ty(s, bound_name(b), m), body)
 
--- Stable pretty-printing: rigid identities render through deterministic
--- positional hints, metavariables by class id.
+-- Translate solver identities once. Formatting and residual effect policy
+-- live in Syntax.Format.Inferred, shared by signatures and expression types.
+fn surface_row(r : Row) : A.Row =
+  let labels =
+    map(\(l) -> A.EffLabel(l.name, map(surface_type, l.args)), r.labels)
+  let residual =
+    match r.tail of
+      TailClosed => None
+      TailVar(v) => Some("r{name_id(v)}")
+      TailMeta(i) => Some("m{i}")
+  A.Row(labels, residual)
 
--- | Render a value type in the surface syntax's spelling.
-pub fn show_vty(ty : VTy) : String =
-  match ty of
-    VInt => "Int"
-    VNat(n) => "{n}"
-    VFloat => "Float"
-    VBool => "Bool"
-    VUnit => "Unit"
-    VString => "String"
-    VApp(h, args) => "{show_vty(h)}({join_tys(args)})"
-    VCon(name, []) => name
-    VCon(name, args) => "{name}({join_tys(args)})"
-    VUsage(body, facts) => "{show_vty(body)} @ {str_join(", ", facts)}"
-    VRowForall(b, body) => "forall r{name_id(bound_name(b))}. {show_vty(body)}"
-    VForall(b, body) => "forall a{name_id(bound_name(b))}. {show_vty(body)}"
-    VTuple(items) => "({join_tys(items)})"
-    VRow(r) => show_row(r)
-    VThunk(c) => show_cty(c)
-    VVar(v) => "a{name_id(v)}"
-    VMeta(a) => "?{a}"
-
-fn join_tys(tys : List(VTy)) : String =
-  match tys of
-    [] => ""
-    [t] => show_vty(t)
-    t :: rest => "{show_vty(t)}, {join_tys(rest)}"
-
--- | Render a computation type as its result against its row.
-pub fn show_cty(c : CTy) : String =
+fn surface_comp(c : CTy) : A.Ty =
   match c of
-    CRet(v, r) => "{show_vty(v)} ! {show_row(r)}"
-    CFun(params, body) => "({join_tys(params)}) -> {show_cty(body)}"
+    CFun(ps, CRet(t, r)) =>
+      A.TyFun(map(surface_type, ps), surface_row(r), surface_type(t))
+    CFun(ps, next) =>
+      A.TyFun(map(surface_type, ps), A.Row([], None), surface_comp(next))
+    CRet(t, r) => A.TyFun([], surface_row(r), surface_type(t))
 
--- | Render a row in brace syntax, naming the tail when the row is open.
-pub fn show_row(r : Row) : String =
-  let inner = join_labels(r.labels)
-  match r.tail of
-    TailClosed => "\{{inner}\}"
-    TailVar(v) => "\{{inner} | r{name_id(v)}\}"
-    TailMeta(a) => "\{{inner} | ?{a}\}"
+fn surface_type(ty : VTy) : A.Ty =
+  match ty of
+    VInt => A.TyInt
+    VNat(n) => A.TyNat(n)
+    VFloat => A.TyFloat
+    VBool => A.TyBool
+    VUnit => A.TyUnit
+    VString => A.TyStr
+    VApp(h, ts) =>
+      match surface_type(h) of
+        A.TyVar(v) => A.TyApp(v, map(surface_type, ts))
+        other => A.TyCon(fmt_ty(other), map(surface_type, ts))
+    VCon(name, ts) => A.TyCon(name, map(surface_type, ts))
+    VUsage(body, facts) => A.TyUsage(surface_type(body), facts)
+    VRowForall(b, body) =>
+      A.TyForall(["r{name_id(bound_name(b))}"], surface_type(body))
+    VForall(b, body) =>
+      A.TyForall(["a{name_id(bound_name(b))}"], surface_type(body))
+    VTuple(items) => A.TyTuple(map(surface_type, items))
+    VRow(r) =>
+      match r.labels of
+        l :: _ if is_lower(char_at(l.name, 0)) || char_at(l.name, 0) == char_at("_", 0) =>
+          A.TyShape(surface_row(r))
+        _ => A.TyRowLit(surface_row(r))
+    VThunk(c) => surface_comp(c)
+    VVar(v) => A.TyVar("a{name_id(v)}")
+    VMeta(i) => A.TyVar("t{i}")
 
-fn join_labels(ls : List(Label)) : String =
-  match ls of
-    [] => ""
-    [l] => show_label(l)
-    l :: rest => "{show_label(l)}, {join_labels(rest)}"
+-- | Render a value type using local variable names.
+pub fn show_vty(ty : VTy) : String = fmt_inferred([], surface_type(ty), [])
 
-fn show_label(l : Label) : String =
-  match l.args of
-    [] => l.name
-    [dim] if is_lower(char_at(l.name, 0)) || char_at(l.name, 0) == char_at("_", 0) =>
-      "{l.name}: {show_vty(dim)}"
-    args => "{l.name}({join_tys(args)})"
+-- | Render a computation type.
+pub fn show_cty(c : CTy) : String = fmt_inferred([], surface_comp(c), [])
+
+-- | Render an effect row without closing its free tail.
+pub fn show_row(r : Row) : String = show_vty(VRow(r))
+
+-- | Predicates share their type variables with the declaration.
+pub fn show_signature(s : Scheme, goals : List((String, VTy))) : String =
+  let rows = map(\(b) -> "r{name_id(bound_name(b))}", s.rowvars)
+  let values = map(\(b) -> "a{name_id(bound_name(b))}", s.tyvars)
+  fmt_inferred(
+      append(rows, values),
+      surface_type(s.body),
+      map(\(g) -> (fst(g), surface_type(snd(g))), goals),
+    )
 
 -- | Render a scheme, quantifiers first.
-pub fn show_scheme(s : Scheme) : String =
-  match s.tyvars of
-    [] => show_vty(s.body)
-    vs => "forall {join_binders(vs)}. {show_vty(s.body)}"
-
-fn join_binders(bs : List(Binder(TyVarSpace))) : String =
-  match bs of
-    [] => ""
-    [b] => "a{name_id(bound_name(b))}"
-    b :: rest => "a{name_id(bound_name(b))} {join_binders(rest)}"
+pub fn show_scheme(s : Scheme) : String = show_signature(s, [])

@@ -1,5 +1,6 @@
 -- | Native LLVM link policy. Query the selected C driver instead of
 -- assuming that the compiler's own platform determines the object format.
+import Reports.Process (failure)
 import Proc (command, run_proc, collect, check, text, Outcome)
 import Data.String (contains, trim)
 
@@ -8,7 +9,7 @@ pub type LinkTarget = DarwinLink | LinuxLink | PortableLink deriving (Eq)
 
 -- | Classify the default triple reported by the C driver.
 pub fn link_target(triple : String) =
-  if contains("-apple-darwin", triple) then
+  if contains("-apple-", triple) then
     DarwinLink
   elif contains("-linux-", triple) then
     LinuxLink
@@ -42,5 +43,5 @@ pub fn link_result(cc : String, output : Outcome) =
     Ok(_) => Ok(())
     Err(status) =>
       match text(output.err) of
-        Some(msg) => Err("{cc} {show(status)} {msg}")
-        None => Err("{cc} {show(status)}")
+        Some(msg) => Err("{failure(cc, status)} {msg}")
+        None => Err(failure(cc, status))

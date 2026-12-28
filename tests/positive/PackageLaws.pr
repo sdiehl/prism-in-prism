@@ -147,7 +147,7 @@ test fn a_fault_names_the_dependencies_it_lies_under() =
 
 test fn a_dependency_from_git_or_with_a_malformed_pin_is_refused() =
   let asked = \(dep) -> dirs(on_table("/w/app", [("/w/app", package("app", [dep]))], \() -> members("/w/app")))
-  expect_equal([Err("dependency `far` comes from git, and only local paths and vendored pins are built"), Err("dependency `far`: prism-core-hash-v2:ABCD is not a pin to a lowercase digest"), Err("dependency `far`: abcd is not a pin to a lowercase digest")], [
+  expect_equal([Err("dependency far requires a locked git release"), Err("dependency `far`: prism-core-hash-v2:ABCD is not a pin to a lowercase digest"), Err("dependency `far`: abcd is not a pin to a lowercase digest")], [
       asked(git_dependency("far", "https://example.com/far", "v1")),
       asked(pinned_dependency("far", "prism-core-hash-v2:ABCD")),
       asked(pinned_dependency("far", "abcd")),

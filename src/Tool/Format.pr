@@ -5,10 +5,13 @@ import Tool.Sources (source_files)
 import Tool.Atomic (write_text_atomic)
 import Path (Path, path)
 import Syntax.Format (format)
+import Frontend.Parser (parse_file_items)
 
 fn stable_format(source : String, name : String) =
   match format(source) of
-    Err(_) => Err("{name}: does not parse")
+    Err(_) =>
+      let _parsed = parse_file_items(name, source, false)?
+      Err("{name}: formatter could not parse source [E7100]")
     Ok(canon) =>
       match format(canon) of
         Ok(again) if again == canon => Ok(canon)

@@ -8,7 +8,7 @@ import Tool.Host (utility)
 import Filesystem (run_filesystem)
 import Tool.Atomic (write_text_atomic)
 import Path (path)
-import Worker (cached_artifact, artifact_within)
+import Driver.Worker (cached_artifact, artifact_within)
 
 let newline_byte = 10
 
@@ -48,12 +48,12 @@ pub fn check_cache(lib : String) =
     match utility("/bin/pwd", ["-P"]) of
       Err(_) => None
       Ok(cwd) =>
-        let parts = [
-            cwd,
-            lib,
-            bytes_hash(read_bytes(compiler)),
-            bytes_hash(read_bytes(worker)),
-          ]
+        let identity = bytes_hash(read_bytes(compiler))
+        let parts =
+          if lib == getenv("PRISM_EMBEDDED_LIB") && lib /= "" then
+            [cwd, "embedded", identity]
+          else
+            [cwd, lib, identity, bytes_hash(read_bytes(worker))]
         match utility("/bin/mkdir", ["-p", "-m", "700", dir]) of
           Err(_) => None
           Ok(_) => Some(Cache(dir, parts))

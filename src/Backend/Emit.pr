@@ -21,7 +21,7 @@ import Data.Map (map_lookup_default)
 import Data.String (str_of_char)
 import Data.Foldable (length)
 import Data.Set (set_to_list, set_from_list)
-import Refusal (attempt, or_reject)
+import Common.Refusal (attempt, or_reject)
 
 fn lookup_word(env, name) =
   match assoc_get(env, name) of

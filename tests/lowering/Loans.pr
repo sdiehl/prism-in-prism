@@ -1,6 +1,6 @@
 -- Independent schedules must select identical parameter conventions.
 import Lowered (..)
-import Ownership (own_native)
+import Ownership.Pipeline (own_native)
 import Ownership.Borrow (infer, infer_rounds)
 import Ownership.Calls (eligible)
 import Runtime.Layout (runtime_layout)

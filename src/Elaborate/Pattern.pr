@@ -5,8 +5,8 @@ import Core (..)
 import Data.List (..)
 import Data.Foldable (length, all, any)
 import Elaborate.Coverage (coverage_shadowed)
-import HIR (Term)
-import Refusal (Refusal, reject)
+import Infer.HIR (Term)
+import Common.Refusal (Refusal, reject)
 import Syntax.Ast (..)
 
 type Clause = Clause {
